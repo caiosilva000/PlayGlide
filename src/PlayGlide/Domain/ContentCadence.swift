@@ -180,6 +180,9 @@ struct ContentCadence: Sendable {
     private(set) var previousSequence: Int64?
     private var lastAcceptedGap: Double?
     private var previousTransportTime: CMTime?
+    private var previousTransportArrival: Double?
+    private var burstDuplicateSequence: Int64?
+    private var recentContentTickGaps: [Int] = []
     private var previousContentArrival: Double?
     private var windowCadence: WindowCadence?
     private let preservingRepeatedTransport: Bool
@@ -256,6 +259,16 @@ struct ContentCadence: Sendable {
         let missed = previousSequence.map { sequence != $0 + 1 } ?? false
         let reversed = previousSequence.map { sequence <= $0 } ?? false
         previousSequence = sequence
+        let transportArrivalGap = arrival.flatMap { now in previousTransportArrival.map { now - $0 } }
+        previousTransportArrival = arrival
+        if discontinuity || missed || sceneCut {
+            burstDuplicateSequence = nil
+            recentContentTickGaps.removeAll(keepingCapacity: true)
+        } else if duplicate, let transportArrivalGap, transportArrivalGap >= 0,
+            transportArrivalGap < duration.seconds * 0.25
+        {
+            burstDuplicateSequence = sequence
+        }
         if discontinuity || reversed {
             resetReason = transportGap == nil ? .startup : .timelineDiscontinuity
             previousTime = time
@@ -324,6 +337,7 @@ struct ContentCadence: Sendable {
             slipOffset = .zero
             slipFramesRemaining = 0
             phaseSlipOffset = .zero
+            recentContentTickGaps.removeAll(keepingCapacity: true)
             windowCadence?.clearCandidate()
             return .keep(reset: true, interval: duration)
         }
@@ -338,10 +352,45 @@ struct ContentCadence: Sendable {
             pendingThirtySlipTicks = 0
         }
         let tick = duration.seconds
+        let recentBurst =
+            interactiveSixtyGuard && adaptiveHarmonicRate && slipAwareThirtyReturn && Self.isSixtyHzTransport(tick)
+            && (burstDuplicateSequence.map { sequence - $0 <= Int64(Self.maximumSlipSpan * 2) } ?? false)
+        if recentBurst, !inputSkipped, !sceneCut, Self.spansWholeTransportFrames(gapSeconds, tick: tick),
+            gapSeconds <= 4 * tick + Self.repeatTolerance
+        {
+            if recentContentTickGaps.count == Self.sixtyToThirtyConfirmationThreshold {
+                recentContentTickGaps.removeFirst()
+            }
+            recentContentTickGaps.append(Int((gapSeconds / tick).rounded()))
+        } else {
+            recentContentTickGaps.removeAll(keepingCapacity: true)
+        }
         if toleratingContentHitches, windowCadence == nil, !inputSkipped, !sceneCut,
             let nominal = nominalGap, let nominalPeriod
         {
             let tolerance = max(0.002, nominal * 0.15)
+            // A duplicate delivered back-to-back is direct evidence of transport batching.
+            // At 30 over 60 the card can deliver 4,1,1 as well as 3,1. Carry the
+            // outstanding timestamp displacement until the early copies pay it back.
+            if !recentContentTickGaps.isEmpty, abs(nominal - 2 * tick) <= tolerance,
+                cadenceChanged, slipOffset.seconds >= 0
+            {
+                let displacement = CMTimeAdd(slipOffset, CMTimeSubtract(gap, nominalPeriod))
+                if displacement.seconds > -tolerance {
+                    // Preserve the excess gap when a picture is genuinely missing. Keep the
+                    // established content period for the next reference pair.
+                    slipOffset = CMTimeMinimum(displacement, nominalPeriod)
+                    phaseSlipOffset = slipOffset
+                    slipFramesRemaining = Self.maximumSlipSpan
+                    hitchPeriod = nominalPeriod
+                    pendingHitchGap = nil
+                    pendingHitchRemaining = 0
+                    previousTime = time
+                    previousContentArrival = arrival
+                    interval = nominalPeriod
+                    return .keep(reset: false, interval: nominalPeriod)
+                }
+            }
             if CMTimeCompare(slipOffset, .zero) != 0 {
                 let slipSeconds = slipOffset.seconds
                 if abs(gapSeconds + slipSeconds - nominal) <= tolerance,
@@ -420,8 +469,15 @@ struct ContentCadence: Sendable {
                 let effectiveInterval =
                     isTwoTick && CMTimeCompare(carriedOffset, .zero) < 0 ? CMTimeAdd(gap, carriedOffset) : gap
                 let requiredConfirmations = interactiveSixtyGuard ? Self.sixtyToThirtyConfirmationThreshold : 2
-                if isTwoTick && pendingThirtySlipTicks == 0
-                    && pendingThirtyConfirmation + 1 >= requiredConfirmations
+                // A 4-tick gap may be followed by two short gaps or an actual dropped image.
+                // Count the recent span in addition to the consecutive confirmation path.
+                let expectedTicks = 2 * Self.sixtyToThirtyConfirmationThreshold
+                let observedThirty =
+                    recentContentTickGaps.count == Self.sixtyToThirtyConfirmationThreshold
+                    && (expectedTicks - 1...expectedTicks + 2).contains(recentContentTickGaps.reduce(0, +))
+                    && recentContentTickGaps.count(where: { $0 > 1 }) > Self.sixtyToThirtyConfirmationThreshold / 2
+                if isTwoTick && (observedThirty
+                    || (pendingThirtySlipTicks == 0 && pendingThirtyConfirmation + 1 >= requiredConfirmations))
                 {
                     pendingThirtyConfirmation = 0
                     pendingThirtySlipTicks = 0
@@ -431,6 +487,12 @@ struct ContentCadence: Sendable {
                     return .keep(reset: false, interval: effectiveInterval)
                 }
                 if isTwoTick {
+                    pendingThirtyConfirmation = min(requiredConfirmations - 1, pendingThirtyConfirmation + 1)
+                } else if recentBurst && slipAwareThirtyReturn && interactiveSixtyGuard
+                    && Self.isWholeTransportTicks(gapSeconds, tick: tick, count: 4)
+                    && pendingThirtySlipTicks == 0
+                {
+                    pendingThirtySlipTicks = 2
                     pendingThirtyConfirmation = min(requiredConfirmations - 1, pendingThirtyConfirmation + 1)
                 } else if isThreeTick && pendingThirtySlipTicks <= 0 {
                     // A +1 tick UVC burst slip (3...1 or closing 1...3) preserves the 2-tick 30 fps mean;
@@ -788,6 +850,18 @@ struct FrameTimeline: Sendable {
         return true
     }
 
+    private func selectionTolerance(for first: Item, at now: Double, refresh: Double?) -> Double {
+        guard first.live else { return 0 }
+        let base = min(first.latenessAllowance, refresh ?? first.latenessAllowance) / 2
+        guard let refresh, let lastLiveTakeTime,
+            abs(first.latenessAllowance - 2 * refresh) <= 0.001,
+            abs(now - lastLiveTakeTime - first.latenessAllowance) <= refresh / 4
+        else { return base }
+        // Keep the established two-refresh cadence through small deadline phase changes.
+        // Only the expected refresh gets the wider window; the previous refresh keeps its normal tolerance.
+        return base + refresh / 4
+    }
+
     /// Waiting only helps when no frame is queued yet (or the head is a late frame that a fresher
     /// original could still overtake). When `wakeHalfSlot` is enabled, a fresh frame in the half-slot
     /// selection window `(time, time + tolerance]` is already eligible for this refresh and cannot be
@@ -799,7 +873,7 @@ struct FrameTimeline: Sendable {
         guard first.live else { return false }
         if hasStableDueFrame(at: time) { return false }
         let refresh = refreshInterval.flatMap { $0.isFinite && $0 > 0 && $0 <= 0.1 ? $0 : nil }
-        let tolerance = min(first.latenessAllowance, refresh ?? first.latenessAllowance) / 2
+        let tolerance = selectionTolerance(for: first, at: time, refresh: refresh)
         if defersEarlyHalfSlot(first, at: time, refresh: refresh, tolerance: tolerance) { return false }
         if wakeHalfSlot && first.time > time && first.time <= time + tolerance { return false }
         return first.time <= time + tolerance
@@ -858,7 +932,7 @@ struct FrameTimeline: Sendable {
         guard let first = items.first else { return (nil, skipped, timedOut) }
         // Choose the nearest refresh slot for already-ready live images. A deadline
         // a fraction after this callback should not force another full refresh of waiting.
-        let tolerance = first.live ? min(first.latenessAllowance, refresh ?? first.latenessAllowance) / 2 : 0
+        let tolerance = selectionTolerance(for: first, at: now, refresh: refresh)
         guard first.time <= now + tolerance else { return (nil, skipped, timedOut) }
         if defersEarlyHalfSlot(first, at: now, refresh: refresh, tolerance: tolerance) {
             return (nil, skipped, timedOut)

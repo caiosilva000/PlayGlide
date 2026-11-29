@@ -804,10 +804,15 @@ actor FrameProcessor: VideoProcessingStage {
     }
 
     private func beginPair(_ frame: VideoFrame, anchor: Double, interval: Double, plan: ProcessingPlan) {
+        let learnsCaptureBursts =
+            settings.source == .captureCard && settings.presentationMode == .responsive
+            && plan.input.pixels >= InputPreset.uhd4K.size.pixels && plan.multiplier == 2
+            && ContentCadence.isSixtyHzTransport(frame.duration.seconds)
         activePair = presentation.beginPair(
             sequence: frame.sequence, pts: frame.presentationTime.seconds, anchor: anchor,
             interval: interval, multiplier: plan.multiplier,
-            bufferedFrames: settings.presentationMode.bufferedFrames, now: mediaHostTime())
+            bufferedFrames: settings.presentationMode.bufferedFrames, now: mediaHostTime(),
+            learnsCaptureBursts: learnsCaptureBursts)
     }
 
     private func packet(_ video: VideoFrame, original: VideoFrame, generated: Bool, plan: ProcessingPlan)

@@ -289,21 +289,30 @@ actor PipelineSession {
                         mailbox.mutate(generation) { if output.generated { $0.generated += 1 } }
                         mailbox.enqueue(output)
                     }
-                    let holdInterval = (cadence.schedulingInterval ?? interval).seconds
+                    let transportInterval = frame.duration.seconds
+                    let contentInterval = interval.seconds
+                    let schedulingInterval = cadence.schedulingInterval?.seconds
+                    let holdInterval = schedulingInterval ?? contentInterval
+                    let isSixtyHzTransport = ContentCadence.isSixtyHzTransport(transportInterval)
                     let passthroughNativeRate =
-                        (adaptiveHarmonicRate && ContentCadence.isSixtyHzTransport(frame.duration.seconds)
-                            && !(allow120HzCapture && FrameProcessor.sixtyToOneTwentyOnSixtyHzEnabled
-                                && activeSettings.hybridQuality == .fast720)
-                            && (holdInterval < frame.duration.seconds * 1.45
-                                || interval.seconds < frame.duration.seconds * 1.45))
-                        || (allow120HzCapture && ContentCadence.isOneTwentyHzTransport(frame.duration.seconds)
-                            && (holdInterval < frame.duration.seconds * 1.45
-                                || interval.seconds < frame.duration.seconds * 1.45))
+                        if activeSettings.interpolation == .triple && isSixtyHzTransport {
+                            FrameProcessor.shouldPassthroughHighRefresh(
+                                deltaSeconds: contentInterval, schedulingSeconds: schedulingInterval,
+                                transportSeconds: transportInterval, multiplier: activeSettings.interpolation.rawValue,
+                                inputSize: size, source: activeSettings.source, contentMode: activeSettings.contentMode,
+                                hybridQuality: activeSettings.hybridQuality, allow120HzCapture: allow120HzCapture)
+                        } else {
+                            (holdInterval < transportInterval * 1.45 || contentInterval < transportInterval * 1.45)
+                                && ((adaptiveHarmonicRate && isSixtyHzTransport
+                                    && !(allow120HzCapture && FrameProcessor.sixtyToOneTwentyOnSixtyHzEnabled
+                                        && activeSettings.hybridQuality == .fast720))
+                                    || (allow120HzCapture && ContentCadence.isOneTwentyHzTransport(transportInterval)))
+                        }
                     if let hold, !passthroughNativeRate || cadence.prewarmingReturnToThirty,
                         mailbox.presentationSurfaceIsStable(
                             generation, for: performanceHoldSettle, now: mediaHostTime())
                     {
-                        let targetInterval = cadence.prewarmingReturnToThirty ? interval.seconds : holdInterval
+                        let targetInterval = cadence.prewarmingReturnToThirty ? contentInterval : holdInterval
                         hold.hold(for: PerformanceHold.limit(contentInterval: targetInterval))
                     }
                 }

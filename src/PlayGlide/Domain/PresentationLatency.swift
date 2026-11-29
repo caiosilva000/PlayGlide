@@ -467,6 +467,7 @@ struct LivePairTiming: Sendable {
     let bootstrap: Bool
     var delay: Double
     var resumesAfterHold = false
+    var learnsCaptureBursts = false
     private(set) var requiredDelay = 0.0
     private(set) var outputs = 0
 
@@ -641,7 +642,7 @@ struct LivePresentationController: Sendable {
 
     mutating func beginPair(
         sequence: Int64, pts: Double, anchor: Double, interval: Double,
-        multiplier: Int, bufferedFrames: Double, now: Double
+        multiplier: Int, bufferedFrames: Double, now: Double, learnsCaptureBursts: Bool = false
     ) -> LivePairTiming {
         if previousInterval > 0, abs(interval - previousInterval) > max(0.002, previousInterval * 0.3) {
             clearReadiness()
@@ -687,8 +688,10 @@ struct LivePresentationController: Sendable {
         } else {
             recoveringFromOverrun = false
         }
+        // Leave up to one high-refresh scanout of headroom when UVC delivery wanders.
+        let readinessMargin = learnsCaptureBursts ? min(outputInterval / 2, max(0.001, 2 * clock.jitter)) : 0.001
         // At most two source intervals: sustained overload must bypass FG, never buy unlimited delay.
-        let target = min(interval * 2, max(outputInterval, p95 + 0.001 + extra))
+        let target = min(interval * 2, max(outputInterval, p95 + readinessMargin + extra))
         if bootstrap {
             selectedDelay = interval + extra
             shrinkNotBefore = now + 0.25
@@ -714,7 +717,7 @@ struct LivePresentationController: Sendable {
         return LivePairTiming(
             sequence: sequence, sourcePTS: pts, anchor: anchor, interval: interval,
             multiplier: multiplier, probe: probe, evaluate: !held || probe, bootstrap: bootstrap,
-            delay: selectedDelay, resumesAfterHold: resumesAfterHold)
+            delay: selectedDelay, resumesAfterHold: resumesAfterHold, learnsCaptureBursts: learnsCaptureBursts)
     }
 
     mutating func complete(
@@ -727,9 +730,11 @@ struct LivePresentationController: Sendable {
         if !held, pair.multiplier == 2, inputArrival != nil, execution > pair.interval {
             overrunEndedAt = now
         }
-        // Exclude steady-state hitch/transport-slip pairs from the p95 readiness window so periodic
-        // 3-copy/1-copy phase slips do not ratchet normal pairs' target delay upward.
-        let recordReadiness = !contentHitch || pair.bootstrap || samples.count < Self.minimumReadinessSamples
+        // Learn recurring short UVC bursts in the affected mode. Long holds would consume
+        // the delay budget and should never set the readiness of subsequent pairs.
+        let shortCaptureBurst = pair.learnsCaptureBursts && requiredDelay <= 2 * pair.interval
+        let recordReadiness =
+            !contentHitch || shortCaptureBurst || pair.bootstrap || samples.count < Self.minimumReadinessSamples
         if !held, recordReadiness, requiredDelay.isFinite, requiredDelay > 0, requiredDelay < 2 {
             let queueDelay: Double
             if hasWorkInCurrentTiming, !pair.bootstrap, !pair.resumesAfterHold, pair.multiplier == 2,

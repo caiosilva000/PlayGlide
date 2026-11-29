@@ -2453,6 +2453,8 @@ final class SystemDisplayHDRController {
 
 @MainActor
 final class MetalPreviewView: NSView {
+    static let windowedCornerRadius: CGFloat = 14
+
     /// HDR10 mastering peak luminance aligned to display style: 1000-nit SMPTE ST 2086 reference peak
     /// in `.reference` mode and 500-nit enhanced mapping in `.enhanced` mode.
     nonisolated static func hdr10EDRPeakLuminance(referencePQ: Bool) -> Float {
@@ -2517,7 +2519,7 @@ final class MetalPreviewView: NSView {
     }
     func setRoundedCorners(_ rounded: Bool) {
         guard let layer else { return }
-        let radius: CGFloat = rounded ? 14 : 0
+        let radius = rounded ? Self.windowedCornerRadius : 0
         if layer.cornerRadius != radius { layer.cornerRadius = radius }
         if layer.masksToBounds != rounded { layer.masksToBounds = rounded }
     }

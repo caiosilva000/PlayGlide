@@ -10,6 +10,9 @@ xcuserdata/
 .env.*
 !.env.example
 
+# Local development guides, QA tools and results
+/.dev-docs/
+
 # Credentials, signing material and local agent settings
 .aws/
 .ssh/

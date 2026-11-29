@@ -498,11 +498,13 @@ private struct PreviewPanel: View {
     }
 
     var body: some View {
-        let cornerRadius: CGFloat = model.previewOnly ? 0 : 12
+        let panelShape = RoundedRectangle(
+            cornerRadius: model.previewOnly ? 0 : MetalPreviewView.windowedCornerRadius, style: .circular)
         ZStack {
             if !unobstructedFullscreen {
-                Color(red: 0.02, green: 0.022, blue: 0.03)
+                panelShape.fill(Color(red: 0.02, green: 0.022, blue: 0.03))
             }
+            // Keep the preview's corner clipping on the native Metal layer.
             MetalPreviewSurface(
                 mailbox: model.mailbox, active: model.active,
                 outputFrameDuration: model.statistics.outputFrameDuration,
@@ -531,18 +533,16 @@ private struct PreviewPanel: View {
             }
 
             if !model.active || model.statistics.lastOutputTime == 0 {
-                idleBackdrop
+                idleBackdrop(in: panelShape)
             }
         }
-        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         .overlay {
             if !model.previewOnly {
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                panelShape
                     .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
                     .allowsHitTesting(false)
             }
         }
-        .shadow(color: .black.opacity(model.previewOnly ? 0 : (colorScheme == .light ? 0.14 : 0.4)), radius: 18, y: 6)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onTapGesture(count: 2) { model.togglePreviewExpansion() }
         .overlay(alignment: .topLeading) {
@@ -562,21 +562,23 @@ private struct PreviewPanel: View {
         .accessibilityLabel(language.text("视频预览", "Video Preview"))
     }
 
-    private var idleBackdrop: some View {
+    private func idleBackdrop(in shape: RoundedRectangle) -> some View {
         ZStack {
-            LinearGradient(
-                colors: colorScheme == .light
-                    ? [Color(red: 0.99, green: 0.995, blue: 1), Color(red: 0.93, green: 0.96, blue: 0.98)]
-                    : [Color(red: 0.04, green: 0.048, blue: 0.065), Color(red: 0.022, green: 0.025, blue: 0.035)],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-            RadialGradient(
-                colors: [colorScheme.workspaceAccent.opacity(0.09), Color.clear],
-                center: .center,
-                startRadius: 10,
-                endRadius: 240
-            )
+            shape.fill(
+                LinearGradient(
+                    colors: colorScheme == .light
+                        ? [Color(red: 0.99, green: 0.995, blue: 1), Color(red: 0.93, green: 0.96, blue: 0.98)]
+                        : [Color(red: 0.04, green: 0.048, blue: 0.065), Color(red: 0.022, green: 0.025, blue: 0.035)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                ))
+            shape.fill(
+                RadialGradient(
+                    colors: [colorScheme.workspaceAccent.opacity(0.09), Color.clear],
+                    center: .center,
+                    startRadius: 10,
+                    endRadius: 240
+                ))
             VStack(spacing: 16) {
                 if model.active {
                     ProgressView()
@@ -676,7 +678,7 @@ private struct PreviewPanel: View {
         .font(.caption.weight(.medium))
         .foregroundStyle(.white.opacity(0.9))
         .padding(.horizontal, 12).padding(.vertical, 7)
-        .background(.ultraThinMaterial, in: Capsule())
+        .background(.black.opacity(0.45), in: Capsule())
         .overlay(Capsule().strokeBorder(Color.white.opacity(0.12), lineWidth: 1))
         .environment(\.colorScheme, .dark)
         .padding(14)
@@ -695,7 +697,7 @@ private struct PreviewPanel: View {
                     .font(.callout.weight(.medium))
                     .foregroundStyle(.white)
                     .padding(.horizontal, 12).padding(.vertical, 7)
-                    .background(.ultraThinMaterial, in: Capsule())
+                    .background(.black.opacity(0.65), in: Capsule())
                     .overlay(Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
                 }
                 .buttonStyle(.plain)
@@ -712,7 +714,7 @@ private struct PreviewPanel: View {
                 .font(.callout.weight(.medium))
                 .foregroundStyle(.white)
                 .padding(.horizontal, 12).padding(.vertical, 7)
-                .background(.ultraThinMaterial, in: Capsule())
+                .background(.black.opacity(0.65), in: Capsule())
                 .overlay(Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
             }
             .buttonStyle(.plain)
@@ -726,7 +728,7 @@ private struct PreviewPanel: View {
             .font(.caption.weight(.semibold))
             .foregroundStyle(.white)
             .padding(.horizontal, 12).padding(.vertical, 6)
-            .background(.ultraThinMaterial, in: Capsule())
+            .background(.black.opacity(0.65), in: Capsule())
             .overlay(Capsule().strokeBorder(Color.white.opacity(0.15), lineWidth: 1))
             .environment(\.colorScheme, .dark)
             .frame(maxWidth: .infinity)

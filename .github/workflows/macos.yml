@@ -68,6 +68,9 @@ jobs:
           hdiutil create -volname PlayGlide -srcfolder "$image_root" -format UDZO "dist/$package.dmg"
           hdiutil verify "dist/$package.dmg"
           ditto -c -k --sequesterRsrc --keepParent "$app" "dist/$package.zip"
+          if [[ "$GITHUB_REF_TYPE" == tag && -f "docs/releases/$GITHUB_REF_NAME.md" ]]; then
+            cp "docs/releases/$GITHUB_REF_NAME.md" dist/RELEASE_NOTES.md
+          fi
           cd dist
           shasum -a 256 "$package.dmg" "$package.zip" > SHA256SUMS.txt
       - uses: actions/upload-artifact@v7
@@ -77,6 +80,7 @@ jobs:
             dist/*.dmg
             dist/*.zip
             dist/SHA256SUMS.txt
+            dist/RELEASE_NOTES.md
           if-no-files-found: error
           compression-level: 0
 
@@ -98,7 +102,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           sha256sum --check SHA256SUMS.txt
-          release_options=(--verify-tag --generate-notes --title "PlayGlide $GITHUB_REF_NAME")
+          release_options=(--verify-tag --title "PlayGlide $GITHUB_REF_NAME")
+          if [[ -s RELEASE_NOTES.md ]]; then
+            release_options+=(--notes-file RELEASE_NOTES.md)
+          else
+            release_options+=(--generate-notes)
+          fi
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then
             release_options+=(--prerelease)
           fi
