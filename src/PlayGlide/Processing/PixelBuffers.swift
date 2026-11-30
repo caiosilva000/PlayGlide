@@ -591,19 +591,41 @@ final class CaptureFrameIngest {
                 pixelBuffer: owned, copied: true, changedDescription: changed, isHDR10PQ: frameIsHDR10,
                 signature: resolvedSignature)
         }
-        changed = description == lastDescription ? nil : description
-        lastDescription = description
         lastOutput = nil
-        let pixel = try converter.render(CIImage(cvPixelBuffer: buffer), pool: pool)
-        return Output(pixelBuffer: pixel, copied: false, changedDescription: changed, isHDR10PQ: false)
+        let image: CIImage
+        if frameIsHDR10 {
+            image = CIImage(cvPixelBuffer: buffer, options: [.colorSpace: PixelConverter.itur2100PQ])
+        } else {
+            image = CIImage(cvPixelBuffer: buffer)
+        }
+        let pixel = try converter.render(image, pool: pool, hdr10PQ: frameIsHDR10)
+        let effectiveDescription =
+            frameIsHDR10
+            ? pixel.withUnsafeBuffer { CaptureSurfaceDescription($0) }
+            : description
+        changed = effectiveDescription == lastDescription ? nil : effectiveDescription
+        lastDescription = effectiveDescription
+        return Output(pixelBuffer: pixel, copied: false, changedDescription: changed, isHDR10PQ: frameIsHDR10)
     }
 }
 
 /// Coarse color sampling for scene cuts and full-image confirmation for candidate duplicates.
 final class ContentDetector {
+    /// Dual-layer SIMD deduplication: reject >= 3 changed bytes (> 2 LSB) inside a local 16B window or
+    /// > 4 strong bytes (> 6 LSB) globally while tolerating sparse isolated 3..6 LSB capture thermal noise
+    /// proportional to frame size (`PLAYGLIDE_CLUSTERED_DEDUP=0` restores strict 4-byte global limit).
+    static var clusteredDedupEnabled: Bool {
+        ProcessInfo.processInfo.environment["PLAYGLIDE_CLUSTERED_DEDUP"] != "0"
+    }
+
+    let clusteredDedup: Bool
     private(set) var sceneCut = false
     private(set) var confirmationSeconds: Double?
     private var reference: (buffer: CVReadOnlyPixelBuffer, signature: PictureSignature?)?
+
+    init(clusteredDedup: Bool = ContentDetector.clusteredDedupEnabled) {
+        self.clusteredDedup = clusteredDedup
+    }
 
     func reset() {
         reference = nil
@@ -641,7 +663,7 @@ final class ContentDetector {
         defer { confirmationSeconds = mediaHostTime() - started }
         return current.withUnsafeBuffer { currentBuffer in
             previous.withUnsafeBuffer { previousBuffer in
-                Self.matchesRaw(currentBuffer, previousBuffer)
+                Self.matchesRaw(currentBuffer, previousBuffer, clusteredDedup: clusteredDedup)
             }
         }
     }
@@ -650,12 +672,23 @@ final class ContentDetector {
         let count = Atomic<Int>(0)
     }
 
+    private final class AtomicClusterCounters: Sendable {
+        let strong = Atomic<Int>(0)
+        let isolated = Atomic<Int>(0)
+        let rejected = Atomic<Bool>(false)
+    }
+
     static var parallelConfirmationEnabled: Bool {
         ProcessInfo.processInfo.environment["PLAYGLIDE_PARALLEL_CONFIRM"] != "0"
     }
     private static let parallelConfirmByteThreshold = 1_048_576
+    private static let strongByteTolerance: UInt8 = 6
+    private static let localClusterByteThreshold = 3
 
-    static func matchesRaw(_ currentBuffer: CVPixelBuffer, _ previousBuffer: CVPixelBuffer) -> Bool {
+    static func matchesRaw(
+        _ currentBuffer: CVPixelBuffer, _ previousBuffer: CVPixelBuffer,
+        clusteredDedup: Bool = ContentDetector.clusteredDedupEnabled
+    ) -> Bool {
         guard CVPixelBufferLockBaseAddress(currentBuffer, .readOnly) == kCVReturnSuccess else { return false }
         defer { CVPixelBufferUnlockBaseAddress(currentBuffer, .readOnly) }
         guard CVPixelBufferLockBaseAddress(previousBuffer, .readOnly) == kCVReturnSuccess else { return false }
@@ -665,6 +698,7 @@ final class ContentDetector {
         else { return false }
         let planes = planar ? CVPixelBufferGetPlaneCount(currentBuffer) : 1
         let tolerance = SIMD16<UInt8>(repeating: UInt8(PictureSignature.duplicateByteTolerance))
+        let strongTolerance = SIMD16<UInt8>(repeating: strongByteTolerance)
         let limit = PictureSignature.duplicateChangedByteLimit
         var layouts: [(current: Int, previous: Int, row: Int, oldRow: Int, width: Int, height: Int)] = []
         layouts.reserveCapacity(planes)
@@ -700,10 +734,51 @@ final class ContentDetector {
                 ))
             totalBytes += width * height
         }
+        let isolatedLimit = totalBytes >= parallelConfirmByteThreshold ? max(16, totalBytes / 65_536) : limit
         if parallelConfirmationEnabled && totalBytes >= parallelConfirmByteThreshold {
             let planeLayouts = layouts
-            let counter = AtomicDifferenceCounter()
             let strips = 4
+            if clusteredDedup {
+                let counters = AtomicClusterCounters()
+                DispatchQueue.concurrentPerform(iterations: strips) { strip in
+                    for layout in planeLayouts {
+                        let startY = strip * layout.height / strips
+                        let endY = (strip + 1) * layout.height / strips
+                        guard endY > startY,
+                            let currentBase = UnsafeRawPointer(bitPattern: layout.current),
+                            let previousBase = UnsafeRawPointer(bitPattern: layout.previous)
+                        else { continue }
+                        let ok = scanRowsClustered(
+                            currentBase: currentBase, previousBase: previousBase,
+                            row: layout.row, oldRow: layout.oldRow, width: layout.width,
+                            startY: startY, endY: endY, tolerance: tolerance, strongTolerance: strongTolerance,
+                            shouldStop: { counters.rejected.load(ordering: .relaxed) },
+                            record: { strongDelta, isolatedDelta in
+                                if strongDelta > 0,
+                                    counters.strong.add(strongDelta, ordering: .relaxed).newValue > limit
+                                {
+                                    counters.rejected.store(true, ordering: .relaxed)
+                                    return false
+                                }
+                                if isolatedDelta > 0,
+                                    counters.isolated.add(isolatedDelta, ordering: .relaxed).newValue > isolatedLimit
+                                {
+                                    counters.rejected.store(true, ordering: .relaxed)
+                                    return false
+                                }
+                                return true
+                            },
+                            rejectCluster: {
+                                counters.rejected.store(true, ordering: .relaxed)
+                            })
+                        if !ok { return }
+                    }
+                }
+                return !counters.rejected.load(ordering: .acquiring)
+                    && counters.strong.load(ordering: .acquiring) <= limit
+                    && counters.isolated.load(ordering: .acquiring) <= isolatedLimit
+            }
+            let counter = AtomicDifferenceCounter()
             DispatchQueue.concurrentPerform(iterations: strips) { strip in
                 for layout in planeLayouts {
                     let startY = strip * layout.height / strips
@@ -723,6 +798,28 @@ final class ContentDetector {
             }
             return counter.count.load(ordering: .acquiring) <= limit
         }
+        if clusteredDedup {
+            var strongCount = 0
+            var isolatedCount = 0
+            for layout in layouts {
+                guard let currentBase = UnsafeRawPointer(bitPattern: layout.current),
+                    let previousBase = UnsafeRawPointer(bitPattern: layout.previous)
+                else { return false }
+                let ok = scanRowsClustered(
+                    currentBase: currentBase, previousBase: previousBase,
+                    row: layout.row, oldRow: layout.oldRow, width: layout.width,
+                    startY: 0, endY: layout.height, tolerance: tolerance, strongTolerance: strongTolerance,
+                    shouldStop: { false },
+                    record: { strongDelta, isolatedDelta in
+                        strongCount += strongDelta
+                        isolatedCount += isolatedDelta
+                        return strongCount <= limit && isolatedCount <= isolatedLimit
+                    },
+                    rejectCluster: {})
+                if !ok { return false }
+            }
+            return true
+        }
         var significant = 0
         for layout in layouts {
             guard let currentBase = UnsafeRawPointer(bitPattern: layout.current),
@@ -738,6 +835,107 @@ final class ContentDetector {
                     return significant <= limit
                 })
             if !ok { return false }
+        }
+        return true
+    }
+
+    private static func scanRowsClustered(
+        currentBase: UnsafeRawPointer, previousBase: UnsafeRawPointer,
+        row: Int, oldRow: Int, width: Int, startY: Int, endY: Int,
+        tolerance: SIMD16<UInt8>, strongTolerance: SIMD16<UInt8>,
+        shouldStop: () -> Bool,
+        record: (_ strongDelta: Int, _ isolatedDelta: Int) -> Bool,
+        rejectCluster: () -> Void
+    ) -> Bool {
+        let vector64End = width - width % 64
+        let vector16End = width - width % 16
+        let dupTol = PictureSignature.duplicateByteTolerance
+        let strongTol = Int(strongByteTolerance)
+        for y in startY..<endY {
+            if shouldStop() { return false }
+            let currentRow = currentBase.advanced(by: y * row)
+            let previousRow = previousBase.advanced(by: y * oldRow)
+            var m0 = SIMD16<UInt8>.zero
+            var m1 = SIMD16<UInt8>.zero
+            var m2 = SIMD16<UInt8>.zero
+            var m3 = SIMD16<UInt8>.zero
+            var x = 0
+            while x < vector64End {
+                let a0 = currentRow.loadUnaligned(fromByteOffset: x, as: SIMD16<UInt8>.self)
+                let b0 = previousRow.loadUnaligned(fromByteOffset: x, as: SIMD16<UInt8>.self)
+                m0 = pointwiseMax(m0, pointwiseMax(a0, b0) &- pointwiseMin(a0, b0))
+                let a1 = currentRow.loadUnaligned(fromByteOffset: x + 16, as: SIMD16<UInt8>.self)
+                let b1 = previousRow.loadUnaligned(fromByteOffset: x + 16, as: SIMD16<UInt8>.self)
+                m1 = pointwiseMax(m1, pointwiseMax(a1, b1) &- pointwiseMin(a1, b1))
+                let a2 = currentRow.loadUnaligned(fromByteOffset: x + 32, as: SIMD16<UInt8>.self)
+                let b2 = previousRow.loadUnaligned(fromByteOffset: x + 32, as: SIMD16<UInt8>.self)
+                m2 = pointwiseMax(m2, pointwiseMax(a2, b2) &- pointwiseMin(a2, b2))
+                let a3 = currentRow.loadUnaligned(fromByteOffset: x + 48, as: SIMD16<UInt8>.self)
+                let b3 = previousRow.loadUnaligned(fromByteOffset: x + 48, as: SIMD16<UInt8>.self)
+                m3 = pointwiseMax(m3, pointwiseMax(a3, b3) &- pointwiseMin(a3, b3))
+                x += 64
+            }
+            while x < vector16End {
+                let a0 = currentRow.loadUnaligned(fromByteOffset: x, as: SIMD16<UInt8>.self)
+                let b0 = previousRow.loadUnaligned(fromByteOffset: x, as: SIMD16<UInt8>.self)
+                m0 = pointwiseMax(m0, pointwiseMax(a0, b0) &- pointwiseMin(a0, b0))
+                x += 16
+            }
+            var prevRightChanged = 0
+            let rowMax = pointwiseMax(pointwiseMax(m0, m1), pointwiseMax(m2, m3))
+            if any(rowMax .> tolerance) {
+                for vx in stride(from: 0, to: vector16End, by: 16) {
+                    let a = currentRow.loadUnaligned(fromByteOffset: vx, as: SIMD16<UInt8>.self)
+                    let b = previousRow.loadUnaligned(fromByteOffset: vx, as: SIMD16<UInt8>.self)
+                    let diff = pointwiseMax(a, b) &- pointwiseMin(a, b)
+                    let excessive = diff .> tolerance
+                    if any(excessive) {
+                        let strong = diff .> strongTolerance
+                        var vecChanged = 0
+                        var vecStrong = 0
+                        var leftChanged = 0
+                        var rightChanged = 0
+                        for lane in 0..<16 where excessive[lane] {
+                            vecChanged += 1
+                            if strong[lane] { vecStrong += 1 }
+                            if lane < 4 { leftChanged += 1 }
+                            if lane >= 12 { rightChanged += 1 }
+                        }
+                        if vecChanged >= localClusterByteThreshold
+                            || prevRightChanged + leftChanged >= localClusterByteThreshold
+                        {
+                            rejectCluster()
+                            return false
+                        }
+                        if !record(vecStrong, vecChanged - vecStrong) { return false }
+                        prevRightChanged = rightChanged
+                    } else {
+                        prevRightChanged = 0
+                    }
+                }
+            }
+            if vector16End < width {
+                let a = currentRow.assumingMemoryBound(to: UInt8.self)
+                let b = previousRow.assumingMemoryBound(to: UInt8.self)
+                var tailChanged = 0
+                var tailStrong = 0
+                var tailLeft = 0
+                for tx in vector16End..<width {
+                    let delta = abs(Int(a[tx]) - Int(b[tx]))
+                    if delta > dupTol {
+                        tailChanged += 1
+                        if delta > strongTol { tailStrong += 1 }
+                        if tx - vector16End < 4 { tailLeft += 1 }
+                    }
+                }
+                if tailChanged >= localClusterByteThreshold
+                    || prevRightChanged + tailLeft >= localClusterByteThreshold
+                {
+                    rejectCluster()
+                    return false
+                }
+                if tailChanged > 0 && !record(tailStrong, tailChanged - tailStrong) { return false }
+            }
         }
         return true
     }

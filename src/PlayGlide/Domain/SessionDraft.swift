@@ -302,14 +302,58 @@ enum InterpolationPowerPreference: String, CaseIterable, Identifiable, Sendable,
     var allowsPerformanceHold: Bool { self == .lowLatency }
 }
 
+struct PreviewFrameRateRange: Sendable, Equatable {
+    let minimum: Float
+    let maximum: Float
+    let preferred: Float
+}
+
 struct PreviewDisplayTiming: Sendable {
+    /// Enable 60/100Hz late selection, non-integer high-refresh VRR harmonic pacing (e.g. 144/165Hz -> 119.88Hz),
+    /// and 5-sample median filtering on `outputFrameDuration` (`PLAYGLIDE_VRR_HARMONIC_PACING=0` opts out).
+    static var vrrHarmonicPacingEnabled: Bool {
+        ProcessInfo.processInfo.environment["PLAYGLIDE_VRR_HARMONIC_PACING"] != "0"
+    }
+
     var outputInterval = 1.0 / 60
     var mode: PresentationMode = .steady
     var prefersLateSelection = false
     var maximumFPS: Float = 120
 
-    var requestedFPS: Float { mode.refreshRate(outputInterval: outputInterval, maximumFPS: maximumFPS) }
-    var lateSelection: Bool { prefersLateSelection && mode == .responsive && maximumFPS >= 120 }
+    func frameRateRange(
+        vrrHarmonicPacing: Bool = PreviewDisplayTiming.vrrHarmonicPacingEnabled
+    ) -> PreviewFrameRateRange {
+        let maximum = maximumFPS.isFinite && maximumFPS >= 1 ? maximumFPS : 60
+        let legacyTarget = mode.refreshRate(outputInterval: outputInterval, maximumFPS: maximum)
+        guard vrrHarmonicPacing, mode == .responsive else {
+            return PreviewFrameRateRange(
+                minimum: legacyTarget, maximum: max(legacyTarget, maximum), preferred: legacyTarget)
+        }
+        let rawOutput = outputInterval.isFinite && outputInterval > 0 ? Float(1 / outputInterval) : 60
+        let outputFPS = min(maximum, max(24, rawOutput))
+        let ratio = maximum / outputFPS
+        let nearestMultiple = max(Float(1), ratio.rounded())
+        let isNearHarmonic = abs(ratio - nearestMultiple) <= 0.025
+        // Preserve verified fixed-refresh behavior on 120 Hz and 60 Hz harmonic panels.
+        if isNearHarmonic || maximum <= outputFPS * 1.05 {
+            return PreviewFrameRateRange(minimum: maximum, maximum: maximum, preferred: maximum)
+        }
+        let harmonic = max(outputFPS, floor(maximum / outputFPS) * outputFPS)
+        return PreviewFrameRateRange(minimum: outputFPS, maximum: maximum, preferred: min(maximum, harmonic))
+    }
+
+    var frameRateRange: PreviewFrameRateRange { frameRateRange() }
+
+    var requestedFPS: Float { frameRateRange.preferred }
+
+    func usesLateSelection(
+        vrrHarmonicPacing: Bool = PreviewDisplayTiming.vrrHarmonicPacingEnabled
+    ) -> Bool {
+        let minimumFPS: Float = vrrHarmonicPacing ? 59 : 120
+        return prefersLateSelection && mode == .responsive && maximumFPS >= minimumFPS
+    }
+
+    var lateSelection: Bool { usesLateSelection() }
 
     static func prefersLateSelection(
         for interpolation: InterpolationStrategy?, inputSize: VideoSize?,

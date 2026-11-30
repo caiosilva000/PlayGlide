@@ -2379,7 +2379,7 @@ struct MetalPreviewSurface: NSViewRepresentable {
     }
     func updateNSView(_ view: MetalPreviewView, context: Context) {
         if !context.coordinator.attached, let layer = view.layer as? CAMetalLayer {
-            context.coordinator.attach(layer)
+            context.coordinator.attach(layer, containerController: view.containerController)
         }
         view.onPointerMove = onPointerMove
         view.onDisplayIDChange = onDisplayIDChange
@@ -2562,6 +2562,85 @@ final class SystemDisplayHDRController {
     }
 }
 
+struct PreviewLayerContainerState: Sendable, Equatable {
+    var pqActive = false
+    var referencePQ = PreviewImageRenderer.hdr10ReferencePQEnabled
+
+    static func needsLayerUpdate(from current: Self, to target: Self) -> Bool {
+        current.pqActive != target.pqActive || (target.pqActive && current.referencePQ != target.referencePQ)
+    }
+}
+
+/// Single thread-safe source of truth for `CAMetalLayer` HDR/SDR color-container properties.
+/// Main-thread `CATransaction` mutations update `applied`, while the background presentation thread
+/// always encodes the already-allocated `CAMetalDrawable` against `applied` and schedules main-thread
+/// transitions asynchronously so container and drawable encoding never mismatch on a transition frame.
+final class PreviewLayerContainerController: Sendable {
+    private struct State: Sendable {
+        var applied: PreviewLayerContainerState
+        var pending: PreviewLayerContainerState?
+    }
+
+    private let state: Mutex<State>
+
+    init(initial: PreviewLayerContainerState = PreviewLayerContainerState()) {
+        state = Mutex(State(applied: initial, pending: nil))
+    }
+
+    var appliedState: PreviewLayerContainerState { state.withLock(\.applied) }
+
+    @MainActor
+    func applyOnMainThread(_ target: PreviewLayerContainerState, to layer: CAMetalLayer) {
+        let shouldUpdate = state.withLock { state -> Bool in
+            let changed = PreviewLayerContainerState.needsLayerUpdate(from: state.applied, to: target)
+            state.applied = target
+            state.pending = nil
+            return changed
+        }
+        guard shouldUpdate else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.wantsExtendedDynamicRangeContent = target.pqActive
+        layer.colorspace = target.pqActive ? PixelConverter.itur2100PQ : PixelConverter.sRGB
+        layer.edrMetadata =
+            target.pqActive ? MetalPreviewView.makeHDR10EDRMetadata(referencePQ: target.referencePQ) : nil
+        CATransaction.commit()
+    }
+
+    func resolveDrawableEncoding(
+        desired: PreviewLayerContainerState,
+        scheduleMainApply: (PreviewLayerContainerState) -> Void
+    ) -> PreviewLayerContainerState {
+        let (activeForDrawable, toSchedule) = state.withLock {
+            state -> (PreviewLayerContainerState, PreviewLayerContainerState?) in
+            let applied = state.applied
+            if PreviewLayerContainerState.needsLayerUpdate(from: applied, to: desired) {
+                let alreadyQueued =
+                    state.pending.map {
+                        !PreviewLayerContainerState.needsLayerUpdate(from: $0, to: desired)
+                    } ?? false
+                if !alreadyQueued {
+                    state.pending = desired
+                    return (applied, desired)
+                }
+            }
+            return (applied, nil)
+        }
+        if let toSchedule {
+            scheduleMainApply(toSchedule)
+        }
+        return activeForDrawable
+    }
+
+    /// Commits a scheduled container transition in deterministic unit tests without requiring a live `CAMetalLayer`.
+    func commitPendingForTesting(_ target: PreviewLayerContainerState) {
+        state.withLock {
+            $0.applied = target
+            $0.pending = nil
+        }
+    }
+}
+
 @MainActor
 final class MetalPreviewView: NSView {
     static let windowedCornerRadius: CGFloat = 14
@@ -2599,13 +2678,12 @@ final class MetalPreviewView: NSView {
     var displayEDRHeadroom: CGFloat {
         window?.screen?.maximumExtendedDynamicRangeColorComponentValue ?? 1.0
     }
+    let containerController = PreviewLayerContainerController()
     private var pointerTrackingArea: NSTrackingArea?
     private var lastPointerLocation: NSPoint?
     private var immersive = false
     private var hdr10Active = false
     private var hdrDisplayStyle: HDRDisplayStyle = .defaultStyle
-    private var layerPQActive = false
-    private var layerReferencePQ = PreviewImageRenderer.hdr10ReferencePQEnabled
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
@@ -2655,16 +2733,8 @@ final class MetalPreviewView: NSView {
         let usesPQ = PreviewContainerPolicy.prefersPQContainer(
             hdr10Input: hdr10Active, displayEDRHeadroom: headroom)
         let refPQ = hdrDisplayStyle == .reference
-        if layerPQActive != usesPQ || (usesPQ && layerReferencePQ != refPQ) {
-            layerPQActive = usesPQ
-            layerReferencePQ = refPQ
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            layer.wantsExtendedDynamicRangeContent = usesPQ
-            layer.colorspace = usesPQ ? PixelConverter.itur2100PQ : PixelConverter.sRGB
-            layer.edrMetadata = usesPQ ? Self.makeHDR10EDRMetadata(referencePQ: refPQ) : nil
-            CATransaction.commit()
-        }
+        containerController.applyOnMainThread(
+            PreviewLayerContainerState(pqActive: usesPQ, referencePQ: refPQ), to: layer)
         onDisplayEDRChange?(headroom)
     }
     override func updateTrackingAreas() {
@@ -2779,7 +2849,11 @@ final class PreviewCoordinator {
     private var worker: PreviewWorker?
     var attached: Bool { worker != nil }
     init(mailbox: FrameMailbox) { self.mailbox = mailbox }
-    func attach(_ layer: CAMetalLayer) { worker = PreviewWorker(layer: layer, mailbox: mailbox) }
+    func attach(
+        _ layer: CAMetalLayer, containerController: PreviewLayerContainerController = PreviewLayerContainerController()
+    ) {
+        worker = PreviewWorker(layer: layer, mailbox: mailbox, containerController: containerController)
+    }
     func setDrawableSize(_ size: VideoSize) { worker?.setDrawableSize(size) }
     func setMaximumFPS(_ rate: Float) { worker?.setMaximumFPS(rate) }
     func setDisplayEDRHeadroom(_ headroom: CGFloat) { worker?.setDisplayEDRHeadroom(headroom) }
@@ -2826,16 +2900,20 @@ private final class PreviewWorker: Sendable {
         let state = Mutex(Control())
     }
     private let control = ControlBox()
-    @MainActor init(layer: CAMetalLayer, mailbox: FrameMailbox) {
+    @MainActor init(
+        layer: CAMetalLayer, mailbox: FrameMailbox,
+        containerController: PreviewLayerContainerController = PreviewLayerContainerController()
+    ) {
         let surface = DisplaySurface(layer)
         let control = control
         let size = layer.drawableSize
-        let initialPQ = layer.wantsExtendedDynamicRangeContent
         control.state.withLock {
             $0.drawableSize = VideoSize(width: Int(size.width.rounded()), height: Int(size.height.rounded()))
         }
         let thread = Thread {
-            let renderer = PreviewRenderer(surface: surface, mailbox: mailbox, initialPQActive: initialPQ) {
+            let renderer = PreviewRenderer(
+                surface: surface, mailbox: mailbox, containerController: containerController
+            ) {
                 control.state.withLock(\.drawableSize)
             }
             // Keep an idle run loop wakeable for start/stop without crossing Cocoa objects.
@@ -2846,7 +2924,7 @@ private final class PreviewWorker: Sendable {
                 let settings = control.state.withLock { $0 }
                 if settings.stopped { break }
                 renderer.configure(
-                    active: settings.active, target: settings.timing.requestedFPS,
+                    active: settings.active, frameRateRange: settings.timing.frameRateRange,
                     maximumFPS: settings.timing.maximumFPS, lateSelection: settings.timing.lateSelection,
                     immersive: settings.immersive, displayEDRHeadroom: settings.displayEDRHeadroom,
                     hdrDisplayStyle: settings.hdrDisplayStyle)
@@ -2885,6 +2963,7 @@ private final class PreviewRenderer: NSObject, CAMetalDisplayLinkDelegate {
     private let queue: (any MTLCommandQueue)?
     private let mailbox: FrameMailbox
     private let surface: DisplaySurface
+    private let containerController: PreviewLayerContainerController
     private let currentDrawableSize: @Sendable () -> VideoSize
     private final class GPUExecutionTracker: Sendable {
         private let peak = Mutex<Double>(0)
@@ -2924,20 +3003,19 @@ private final class PreviewRenderer: NSObject, CAMetalDisplayLinkDelegate {
     private var immersive = false
     private var displayEDRHeadroom: CGFloat = 1.0
     private var referencePQ = PreviewImageRenderer.hdr10ReferencePQEnabled
-    private var layerPQActive = false
-    private var layerReferencePQ = PreviewImageRenderer.hdr10ReferencePQEnabled
+    private let vrrHarmonicPacingEnabled = PreviewDisplayTiming.vrrHarmonicPacingEnabled
     private let imageRenderer: PreviewImageRenderer?
-    private var requestedFPS: Float = 0
+    private var requestedFrameRateRange: PreviewFrameRateRange?
     private var maximumFPS: Float = 0
     private var active = false
 
     init(
-        surface: DisplaySurface, mailbox: FrameMailbox, initialPQActive: Bool = false,
+        surface: DisplaySurface, mailbox: FrameMailbox, containerController: PreviewLayerContainerController,
         currentDrawableSize: @escaping @Sendable () -> VideoSize
     ) {
         self.surface = surface
         self.mailbox = mailbox
-        self.layerPQActive = initialPQActive
+        self.containerController = containerController
         self.currentDrawableSize = currentDrawableSize
         let device = surface.layer.device
         let queue = device?.makeCommandQueue()
@@ -2958,7 +3036,7 @@ private final class PreviewRenderer: NSObject, CAMetalDisplayLinkDelegate {
         link.add(to: .current, forMode: .common)
     }
     func configure(
-        active: Bool, target: Float, maximumFPS: Float, lateSelection: Bool, immersive: Bool,
+        active: Bool, frameRateRange: PreviewFrameRateRange, maximumFPS: Float, lateSelection: Bool, immersive: Bool,
         displayEDRHeadroom: CGFloat = 1.0, hdrDisplayStyle: HDRDisplayStyle = .defaultStyle
     ) {
         self.lateSelection = lateSelection
@@ -2978,10 +3056,11 @@ private final class PreviewRenderer: NSObject, CAMetalDisplayLinkDelegate {
             selectionBudget = DrawableSelectionBudget()
             scanoutRecovery.reset()
         }
-        if requestedFPS != target || self.maximumFPS != maximumFPS {
+        if requestedFrameRateRange != frameRateRange || self.maximumFPS != maximumFPS {
             surface.link.preferredFrameRateRange = CAFrameRateRange(
-                minimum: target, maximum: maximumFPS, preferred: target)
-            requestedFPS = target
+                minimum: frameRateRange.minimum, maximum: frameRateRange.maximum,
+                preferred: frameRateRange.preferred)
+            requestedFrameRateRange = frameRateRange
             self.maximumFPS = maximumFPS
         }
         if self.active != active {
@@ -2995,13 +3074,15 @@ private final class PreviewRenderer: NSObject, CAMetalDisplayLinkDelegate {
                 imageRenderer?.reset()
                 let idlePQ = PreviewContainerPolicy.prefersPQContainer(
                     hdr10Input: false, displayEDRHeadroom: displayEDRHeadroom)
-                if layerPQActive != idlePQ || (idlePQ && layerReferencePQ != referencePQ) {
-                    layerPQActive = idlePQ
-                    layerReferencePQ = referencePQ
-                    surface.layer.wantsExtendedDynamicRangeContent = idlePQ
-                    surface.layer.colorspace = idlePQ ? PixelConverter.itur2100PQ : PixelConverter.sRGB
-                    surface.layer.edrMetadata =
-                        idlePQ ? MetalPreviewView.makeHDR10EDRMetadata(referencePQ: referencePQ) : nil
+                let idleContainer = PreviewLayerContainerState(pqActive: idlePQ, referencePQ: referencePQ)
+                _ = containerController.resolveDrawableEncoding(desired: idleContainer) { target in
+                    let surface = self.surface
+                    let controller = self.containerController
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            controller.applyOnMainThread(target, to: surface.layer)
+                        }
+                    }
                 }
             }
         }
@@ -3070,7 +3151,9 @@ private final class PreviewRenderer: NSObject, CAMetalDisplayLinkDelegate {
                 selectionBudget.recordGPUExecution(seconds: gpuDuration)
             }
             let submissionDeadline = displayUpdate.targetTimestamp
-            let delay = selectionBudget.selectionDelay(now: started, deadline: submissionDeadline)
+            let delay = selectionBudget.selectionDelay(
+                now: started, deadline: submissionDeadline,
+                refreshInterval: vrrHarmonicPacingEnabled ? refresh : nil)
             let advance: Double
             if !advancesLateSelectionHorizon {
                 advance = 0
@@ -3144,21 +3227,28 @@ private final class PreviewRenderer: NSObject, CAMetalDisplayLinkDelegate {
             frame.hybridRecipe?.isHDR10PQ ?? frame.video.pixelBuffer.withUnsafeBuffer { PixelConverter.isHDR10PQ($0) }
         let wantsPQ = PreviewContainerPolicy.prefersPQContainer(
             hdr10Input: wantsHDR10, displayEDRHeadroom: displayEDRHeadroom)
+        let desiredContainer = PreviewLayerContainerState(pqActive: wantsPQ, referencePQ: referencePQ)
+        // Encode this already-allocated drawable against the currently applied layer container and
+        // dispatch any container transition asynchronously onto the main thread in a non-animated CATransaction.
+        let drawableContainer = containerController.resolveDrawableEncoding(desired: desiredContainer) { target in
+            let surface = self.surface
+            let controller = self.containerController
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    controller.applyOnMainThread(target, to: surface.layer)
+                }
+            }
+        }
+        let effectivePQ = drawableContainer.pqActive
         let renderState = RenderedPresentationState(
-            frameID: frame.id, compare: compare, drawableSize: expectedSize, hdr10: wantsHDR10, pqOutput: wantsPQ,
-            referencePQ: referencePQ)
-        if skipsRedundantRedraw, !frame.presentation.needsSubmission, lastRenderedState == renderState {
+            frameID: frame.id, compare: compare, drawableSize: expectedSize, hdr10: wantsHDR10, pqOutput: effectivePQ,
+            referencePQ: drawableContainer.referencePQ)
+        if skipsRedundantRedraw, !frame.presentation.needsSubmission, lastRenderedState == renderState,
+            !PreviewLayerContainerState.needsLayerUpdate(from: drawableContainer, to: desiredContainer)
+        {
             logCB("skipRedundant")
             mailbox.releaseGPU()
             return
-        }
-        if wantsPQ != layerPQActive || (wantsPQ && layerReferencePQ != referencePQ) {
-            layerPQActive = wantsPQ
-            layerReferencePQ = referencePQ
-            surface.layer.wantsExtendedDynamicRangeContent = wantsPQ
-            surface.layer.colorspace = wantsPQ ? PixelConverter.itur2100PQ : PixelConverter.sRGB
-            surface.layer.edrMetadata =
-                wantsPQ ? MetalPreviewView.makeHDR10EDRMetadata(referencePQ: referencePQ) : nil
         }
         let drawable = displayUpdate.drawable
         let texture = drawable.texture
@@ -3175,7 +3265,7 @@ private final class PreviewRenderer: NSObject, CAMetalDisplayLinkDelegate {
         do {
             let fallbacksBefore = imageRenderer.deferredHybridFallbacks
             let reused = try imageRenderer.encode(
-                frame, compare: compare, pqOutput: wantsPQ, to: texture, command: command)
+                frame, compare: compare, pqOutput: effectivePQ, to: texture, command: command)
             let fallbackDelta = imageRenderer.deferredHybridFallbacks - fallbacksBefore
             if fallbackDelta > 0 {
                 mailbox.mutate(frame.generation) { $0.deferredHybridFallbacks += fallbackDelta }

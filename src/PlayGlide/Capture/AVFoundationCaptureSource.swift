@@ -285,6 +285,10 @@ actor AVFoundationCaptureSource: VideoCaptureSource {
     /// backpressure strictly bounded.
     static let streamBufferCapacity = 4
 
+    static func prefersSRGBActiveColorSpace(for colorMode: InputColorMode) -> Bool {
+        colorMode == .sdrRec709
+    }
+
     private let deviceID: String
     private let format: CaptureFormatDescriptor
     private let mailbox: FrameMailbox
@@ -447,7 +451,9 @@ actor AVFoundationCaptureSource: VideoCaptureSource {
         device.activeFormat = selected
         device.activeVideoMinFrameDuration = format.duration
         device.activeVideoMaxFrameDuration = format.duration
-        if selected.supportedColorSpaces.contains(.sRGB) { device.activeColorSpace = .sRGB }
+        if Self.prefersSRGBActiveColorSpace(for: colorMode), selected.supportedColorSpaces.contains(.sRGB) {
+            device.activeColorSpace = .sRGB
+        }
         // UVC capture cards (e.g. Elgato 4K X under 4K HDR) deliver 2-to-3 frame micro-bursts 0.02–1.1 ms
         // apart while copyPlanes runs for ~0.55 ms; letting AVCaptureVideoDataOutput discard "late" callbacks
         // drops 10% of valid frames. Bounded queuing is enforced by AsyncThrowingStream(.bufferingNewest(4)).

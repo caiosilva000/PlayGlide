@@ -436,6 +436,29 @@ final class FrameMailbox: Sendable {
         let attempt: FramePresentationStatus.Attempt?
     }
 
+    struct MedianDurationFilter: Sendable {
+        private var samples: [Double] = []
+        private var writeIndex = 0
+        private let capacity = 5
+
+        mutating func record(_ duration: Double) -> Double {
+            guard duration.isFinite, duration > 0 else { return current }
+            if samples.count < capacity {
+                samples.append(duration)
+            } else {
+                samples[writeIndex] = duration
+                writeIndex = (writeIndex + 1) % capacity
+            }
+            return current
+        }
+
+        var current: Double {
+            guard !samples.isEmpty else { return 0 }
+            let sorted = samples.sorted()
+            return sorted[sorted.count / 2]
+        }
+    }
+
     private struct PreviewWait: Sendable {
         let time: Double
         let refreshInterval: Double?
@@ -464,6 +487,7 @@ final class FrameMailbox: Sendable {
         var lastPresentationTime: Double?
         var needsScanoutDrain = false
         var surface = PresentationSurfaceStability()
+        var outputDurationFilter = MedianDurationFilter()
         var trace: FrameTrace?
         var presentationRun: PresentationRun?
         var previewWait: PreviewWait?
@@ -799,7 +823,11 @@ final class FrameMailbox: Sendable {
             $0.statistics.lastOutputTime = mediaHostTime()
             $0.statistics.outputSize = frame.outputSize
             $0.statistics.presentationDelay = frame.presentationDelay
-            $0.statistics.outputFrameDuration = frame.displayIntervalHint ?? frame.video.duration.seconds
+            let rawDuration = frame.displayIntervalHint ?? frame.video.duration.seconds
+            $0.statistics.outputFrameDuration =
+                PreviewDisplayTiming.vrrHarmonicPacingEnabled
+                ? $0.outputDurationFilter.record(rawDuration)
+                : rawDuration
             $0.statistics.capacityDropped += $0.timeline.capacityDropped
             $0.statistics.generatedExpired += $0.timeline.expiredGenerated
             $0.statistics.generatedTimedOut += $0.timeline.generatedTimedOut

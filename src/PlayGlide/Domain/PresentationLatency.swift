@@ -404,9 +404,15 @@ struct DrawableSelectionBudget {
 
     var effectiveBudget: Double { encodingBudget }
 
-    func selectionDelay(now: Double, deadline: Double) -> Double {
+    func selectionDelay(now: Double, deadline: Double, refreshInterval: Double? = nil) -> Double {
         guard deadline.isFinite, now.isFinite else { return 0 }
-        return max(0, min(Self.maximumDelay, deadline - now - encodingBudget))
+        let cap: Double
+        if let refreshInterval, refreshInterval.isFinite, refreshInterval > 0 {
+            cap = min(Self.maximumDelay, refreshInterval * 0.45)
+        } else {
+            cap = Self.maximumDelay
+        }
+        return max(0, min(cap, deadline - now - encodingBudget))
     }
 
     /// Forward horizon applied to `DisplayClock.sourceTime` during late selection so frames ready within
