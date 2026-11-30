@@ -61,6 +61,126 @@ final class HybridInterpolator {
         }
     }
 
+    /// Progressive thread-safe handle for concurrent media-engine motion estimation (`B → A` then `A → B`).
+    /// Exposes `.value` for full completion and `wait(budget:)` for bounded presentation-deadline waiting
+    /// that gracefully degrades to an already-ready backward field or pure VT midpoint (`nil`) on timeout.
+    final class MotionEstimationHandle: Sendable {
+        private struct State: Sendable {
+            var startedAt: Double?
+            var backward: CVReadOnlyPixelBuffer?
+            var backwardFinishedAt: Double?
+            var forward: CVReadOnlyPixelBuffer?
+            var forwardFinishedAt: Double?
+            var finished = false
+            var waiters: [UUID: CheckedContinuation<MotionFields?, Never>] = [:]
+
+            var currentBest: MotionFields? {
+                guard let backward else { return nil }
+                let timing = startedAt.flatMap { start in
+                    backwardFinishedAt.map { backwardEnd in
+                        MotionTiming(
+                            startedAt: start, backwardFinishedAt: backwardEnd,
+                            forwardFinishedAt: forwardFinishedAt)
+                    }
+                }
+                return MotionFields(backward: backward, forward: forward, timing: timing)
+            }
+        }
+
+        let sessionEpoch: UInt64
+        let pairID: UInt64
+        private let state = Mutex(State())
+        private let taskBox = Mutex<Task<MotionFields?, Never>?>(nil)
+
+        init(
+            sessionEpoch: UInt64 = 0,
+            pairID: UInt64 = 0,
+            operation: @escaping @Sendable (MotionEstimationHandle) async -> Void
+        ) {
+            self.sessionEpoch = sessionEpoch
+            self.pairID = pairID
+            let task = Task { () -> MotionFields? in
+                await operation(self)
+                return self.markFinished()
+            }
+            taskBox.withLock { $0 = task }
+        }
+
+        func recordBackward(_ buffer: CVReadOnlyPixelBuffer, startedAt: Double, finishedAt: Double) {
+            state.withLock {
+                $0.startedAt = startedAt
+                $0.backward = buffer
+                $0.backwardFinishedAt = finishedAt
+            }
+        }
+
+        func recordForward(_ buffer: CVReadOnlyPixelBuffer, finishedAt: Double) {
+            state.withLock {
+                $0.forward = buffer
+                $0.forwardFinishedAt = finishedAt
+            }
+        }
+
+        @discardableResult
+        func markFinished() -> MotionFields? {
+            let (result, waiters) = state.withLock {
+                state -> (MotionFields?, [CheckedContinuation<MotionFields?, Never>]) in
+                state.finished = true
+                let result = state.currentBest
+                let waiters = Array(state.waiters.values)
+                state.waiters.removeAll(keepingCapacity: false)
+                return (result, waiters)
+            }
+            taskBox.withLock { $0 = nil }
+            for waiter in waiters { waiter.resume(returning: result) }
+            return result
+        }
+
+        var isFinished: Bool { state.withLock(\.finished) }
+        var currentBest: MotionFields? { state.withLock(\.currentBest) }
+
+        var value: MotionFields? {
+            get async {
+                let task = taskBox.withLock { $0 }
+                if let task { return await task.value }
+                return currentBest
+            }
+        }
+
+        /// Waits up to `budget` seconds for full motion estimation to finish; if the deadline expires first,
+        /// immediately returns the best available partial field (`backward`-only or `nil`) without blocking.
+        func wait(budget seconds: Double) async -> MotionFields? {
+            let immediate: (done: Bool, best: MotionFields?) = state.withLock { ($0.finished, $0.currentBest) }
+            if immediate.done || !seconds.isFinite || seconds <= 0 {
+                return immediate.best
+            }
+            let waiterID = UUID()
+            let timeoutNanos = UInt64(min(seconds, 1.0) * 1_000_000_000)
+            return await withCheckedContinuation { continuation in
+                let registered = state.withLock { state -> (finished: Bool, best: MotionFields?) in
+                    if state.finished { return (true, state.currentBest) }
+                    state.waiters[waiterID] = continuation
+                    return (false, nil)
+                }
+                if registered.finished {
+                    continuation.resume(returning: registered.best)
+                    return
+                }
+                Task { [self] in
+                    try? await Task.sleep(nanoseconds: timeoutNanos)
+                    let timedOut = self.state.withLock {
+                        state -> (CheckedContinuation<MotionFields?, Never>, MotionFields?)? in
+                        guard let pending = state.waiters.removeValue(forKey: waiterID) else { return nil }
+                        return (pending, state.currentBest)
+                    }
+                    if let (pending, best) = timedOut {
+                        pending.resume(returning: best)
+                    }
+                }
+            }
+        }
+    }
+
     private struct HybridPipelines: Sendable {
         let loadedFromPrecompiledMetallib: Bool
         let shrinkLuma: any MTLComputePipelineState
@@ -134,6 +254,11 @@ final class HybridInterpolator {
     static var strictFBConsistencyEnabled: Bool {
         ProcessInfo.processInfo.environment["PLAYGLIDE_STRICT_FB_CONSISTENCY"] != "0"
     }
+    /// Cap post-VT wait on concurrent media-engine motion estimation to the remaining midpoint scheduling budget
+    /// (`PLAYGLIDE_BOUNDED_ME_WAIT=0` opts out for A/B rollback; falls back to ready backward ME or pure VT).
+    static var boundedMotionWaitEnabled: Bool {
+        ProcessInfo.processInfo.environment["PLAYGLIDE_BOUNDED_ME_WAIT"] != "0"
+    }
 
     let input: VideoSize
     let low: VideoSize
@@ -192,11 +317,20 @@ final class HybridInterpolator {
         func removeAll() { entries.withLock { $0.removeAll() } }
     }
 
+    private final class EpochCounter: Sendable {
+        private let value = Atomic<UInt64>(0)
+        func current() -> UInt64 { value.load(ordering: .acquiring) }
+        func advance() { value.wrappingAdd(1, ordering: .releasing) }
+    }
+
     private var cachedLow: [(source: CVReadOnlyPixelBuffer, low: CVReadOnlyPixelBuffer)] = []
     private var cachedMotionLow: [(source: CVReadOnlyPixelBuffer, low: CVReadOnlyPixelBuffer)] = []
     private let cachedForwardLow = ForwardLowCache()
     private var lastMotionCurrentBufferID: ObjectIdentifier?
     private(set) var lastMotionUsedReferenceHint = false
+    private let motionEpochBox = EpochCounter()
+    private var motionPairCounter: UInt64 = 0
+    private var activeMotionHandle: MotionEstimationHandle?
     /// Fuses hybrid midpoint composition directly into the Metal preview render pass, removing the 12.4 MB
     /// 4K 420v intermediate write and CPU waitUntilCompleted() from the critical path. `PLAYGLIDE_DEFERRED_COMPOSE=0`
     /// restores eager 420v composition for A/B runs.
@@ -473,9 +607,13 @@ final class HybridInterpolator {
         return created
     }
 
-    deinit { session.endSession() }
+    deinit {
+        motionEpochBox.advance()
+        session.endSession()
+    }
 
     func reset() {
+        motionEpochBox.advance()
         cachedLow.removeAll()
         cachedMotionLow.removeAll()
         cachedForwardLow.removeAll()
@@ -665,9 +803,9 @@ final class HybridInterpolator {
     }
 
     /// Starts hardware motion estimation on the media engine so it can run concurrently with VT.
-    /// Computes `B → A` (and `A → B` when bidirectional occlusion estimation is enabled; ~4.6 ms total at 1080p,
-    /// fully hidden inside the ~12 ms VT pass). Skips non-420v inputs gracefully.
-    func startMotionEstimation(previous: VideoFrame, current: VideoFrame) -> Task<MotionFields?, Never>? {
+    /// Progressively exposes `B → A` (backward) as soon as ready and then `A → B` (forward when enabled;
+    /// ~4.6 ms total at 1080p, hidden inside the ~12 ms VT pass). Skips non-420v inputs gracefully.
+    func startMotionEstimation(previous: VideoFrame, current: VideoFrame) -> MotionEstimationHandle? {
         guard let motionSession else { return nil }
         func isNative420v(_ buffer: CVReadOnlyPixelBuffer) -> Bool {
             buffer.withUnsafeBuffer { pixel in
@@ -720,13 +858,18 @@ final class HybridInterpolator {
             fwdRefA = try? forwardLowFrame(from: refA, key: previous.pixelBuffer)
             fwdRefB = try? forwardLowFrame(from: refB, key: current.pixelBuffer)
         }
+        let priorHandle = activeMotionHandle.flatMap { $0.isFinished ? nil : $0 }
         let refAID = refA.withUnsafeBuffer { ObjectIdentifier($0) }
         let refBID = refB.withUnsafeBuffer { ObjectIdentifier($0) }
-        let continuousReference = lastMotionCurrentBufferID == refAID
+        let continuousReference = priorHandle == nil && lastMotionCurrentBufferID == refAID
         lastMotionCurrentBufferID = refBID
         lastMotionUsedReferenceHint = continuousReference
         let backwardFlags: VTMotionEstimationSession.FrameFlags =
             continuousReference ? .currentBufferWillBeNextReferenceBuffer : []
+        let capturedEpochBox = motionEpochBox
+        let capturedEpoch = motionEpochBox.current()
+        motionPairCounter &+= 1
+        let pairID = motionPairCounter
         let capturedMotionSize = motionSize
         let capturedForwardSize = forwardMotionSize
         let capturedPrevKey = previous.pixelBuffer
@@ -737,16 +880,20 @@ final class HybridInterpolator {
         let initialFwdB = fwdRefB
         let outA = pendingOutA
         let outB = pendingOutB
-        return Task {
+        let handle = MotionEstimationHandle(sessionEpoch: capturedEpoch, pairID: pairID) { handle in
+            if let priorHandle {
+                _ = await priorHandle.value
+            }
+            guard capturedEpochBox.current() == capturedEpoch else { return }
             let startedAt = mediaHostTime()
             guard
                 let backward = try? await motionSession.motion(
                     of: refB, comparedTo: refA, flags: backwardFlags
                 ).motionVector
-            else { return nil }
+            else { return }
             let backwardFinishedAt = mediaHostTime()
-            let forward: CVReadOnlyPixelBuffer?
-            let forwardFinishedAt: Double?
+            guard capturedEpochBox.current() == capturedEpoch else { return }
+            handle.recordBackward(backward, startedAt: startedAt, finishedAt: backwardFinishedAt)
             if let forwardSession {
                 var resolvedA = initialFwdA
                 var resolvedB = initialFwdB
@@ -757,7 +904,9 @@ final class HybridInterpolator {
                 {
                     let ready = CVReadOnlyPixelBuffer(mutable)
                     resolvedA = ready
-                    capturedForwardCache.insert(key: capturedPrevKey, value: ready)
+                    if capturedEpochBox.current() == capturedEpoch {
+                        capturedForwardCache.insert(key: capturedPrevKey, value: ready)
+                    }
                 }
                 if resolvedB == nil, let mutable = outB?.take(),
                     Self.shrinkNV12HalfOnCPU(
@@ -766,27 +915,22 @@ final class HybridInterpolator {
                 {
                     let ready = CVReadOnlyPixelBuffer(mutable)
                     resolvedB = ready
-                    capturedForwardCache.insert(key: capturedCurrKey, value: ready)
+                    if capturedEpochBox.current() == capturedEpoch {
+                        capturedForwardCache.insert(key: capturedCurrKey, value: ready)
+                    }
                 }
-                if let resolvedA, let resolvedB {
-                    forward = try? await forwardSession.motion(of: resolvedA, comparedTo: resolvedB, flags: [])
+                guard capturedEpochBox.current() == capturedEpoch else { return }
+                if let resolvedA, let resolvedB,
+                    let forward = try? await forwardSession.motion(of: resolvedA, comparedTo: resolvedB, flags: [])
                         .motionVector
-                    forwardFinishedAt = forward != nil ? mediaHostTime() : nil
-                } else {
-                    forward = nil
-                    forwardFinishedAt = nil
+                {
+                    guard capturedEpochBox.current() == capturedEpoch else { return }
+                    handle.recordForward(forward, finishedAt: mediaHostTime())
                 }
-            } else {
-                forward = nil
-                forwardFinishedAt = nil
             }
-            return MotionFields(
-                backward: backward,
-                forward: forward,
-                timing: MotionTiming(
-                    startedAt: startedAt, backwardFinishedAt: backwardFinishedAt,
-                    forwardFinishedAt: forwardFinishedAt))
         }
+        activeMotionHandle = handle
+        return handle
     }
 
     private final class RetainedMotionInputs: @unchecked Sendable {

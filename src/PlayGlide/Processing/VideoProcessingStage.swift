@@ -8,7 +8,7 @@ import MetalFX
 import VideoToolbox
 
 enum InterpolationReset: Sendable {
-    case none, reference, timing
+    case none, reference, continuousCadence, timing
 }
 
 protocol VideoProcessingStage: Actor {
@@ -161,6 +161,8 @@ actor FrameProcessor: VideoProcessingStage {
     private let allow120HzCapture: Bool
     private let windowHybridAllowed: Bool
     private let hybrid1080pAllowed: Bool
+    private let boundedMotionWaitEnabled: Bool
+    private let preserveContinuousClockEnabled: Bool
     private var usesStableWindowCadence: Bool
     private var plan: ProcessingPlan?
     private var processor: VTFrameProcessor?
@@ -195,7 +197,9 @@ actor FrameProcessor: VideoProcessingStage {
         preservesFlowHDR10: Bool = FlowInterpolator.hdrPassthroughEnabled,
         allow120HzCapture: Bool = CaptureCatalog.allow120HzCaptureEnabled,
         windowHybridAllowed: Bool = FrameProcessor.windowHybridEnabled,
-        hybrid1080pAllowed: Bool = FrameProcessor.hybrid1080pEnabled
+        hybrid1080pAllowed: Bool = FrameProcessor.hybrid1080pEnabled,
+        boundedMotionWaitEnabled: Bool = HybridInterpolator.boundedMotionWaitEnabled,
+        preserveContinuousClockEnabled: Bool = LivePresentationController.preserveContinuousClockEnabled
     ) {
         self.settings = settings
         self.generation = generation
@@ -209,6 +213,8 @@ actor FrameProcessor: VideoProcessingStage {
         self.allow120HzCapture = allow120HzCapture
         self.windowHybridAllowed = windowHybridAllowed
         self.hybrid1080pAllowed = hybrid1080pAllowed
+        self.boundedMotionWaitEnabled = boundedMotionWaitEnabled
+        self.preserveContinuousClockEnabled = preserveContinuousClockEnabled
         usesStableWindowCadence = settings.usesStableWindowCadence
     }
 
@@ -402,8 +408,17 @@ actor FrameProcessor: VideoProcessingStage {
             if resetHistory == .none {
                 mailbox.recordHistoryReset(frame, reason: .contentRectChanged, generation: generation)
             }
+            let retainsReadiness =
+                (resetHistory == .reference || resetHistory == .continuousCadence) && !geometryChanged
+            let preservesClock =
+                preserveContinuousClockEnabled && resetHistory == .continuousCadence && !geometryChanged
+                && (previous.map {
+                    let gap = CMTimeSubtract(frame.presentationTime, $0.original.presentationTime)
+                    return gap.isNumeric && gap.seconds > 0 && gap.seconds <= ContentCadence.maximumInterpolationGap
+                } ?? false)
             presentation.resetTiming(
-                retainingReadinessAt: resetHistory == .reference && !geometryChanged ? started : nil)
+                retainingReadinessAt: retainsReadiness ? started : nil,
+                preservingClock: preservesClock)
             mailbox.mutate(generation) { $0.phaseSamples = presentation.sampleCount }
             previous = nil
             submittedPair = false
@@ -648,6 +663,19 @@ actor FrameProcessor: VideoProcessingStage {
         session.process(parameters: parameters)
     }
 
+    /// Computes the remaining scheduling budget (in seconds) that `hybridInterpolate` can afford to wait
+    /// for concurrent media-engine motion estimation after the VT midpoint is already ready.
+    static func motionWaitBudget(
+        pair: LivePairTiming?, midpointPTS: Double, now: Double, deferredCompose: Bool
+    ) -> Double {
+        guard let pair, pair.evaluate, !pair.probe, midpointPTS.isFinite, now.isFinite else { return 0 }
+        let composeReserve = deferredCompose ? 0.0025 : 0.0045
+        let midpointDeadline = pair.anchor + pair.delay + midpointPTS - pair.sourcePTS
+        let remaining = midpointDeadline - now - composeReserve
+        let maximumWait = min(0.006, pair.outputInterval * 0.45)
+        return max(0, min(maximumWait, remaining))
+    }
+
     /// Streams native low-latency VT phases (0.5 for 2×; 0.25/0.5/0.75 for 4×), sharing one media-engine
     /// motion-estimation pass across all generated phases of the pair and emitting each phase as soon as ready.
     private func hybridInterpolate(
@@ -676,7 +704,10 @@ actor FrameProcessor: VideoProcessingStage {
         let downscaled = mediaHostTime()
         // Submit ANE VT before kicking off auxiliary 540p downscale + media-engine motion estimation.
         let vtOutputs = Self.streamVTOutputs(hybrid.session, parameters: parameters)
-        let motionTask = hybrid.startMotionEstimation(previous: previous, current: current)
+        let motionHandle = hybrid.startMotionEstimation(previous: previous, current: current)
+        let usesDeferredCompose =
+            HybridInterpolator.deferredComposeEnabled
+            && (!plan.spatial || HybridInterpolator.spatialDeferredComposeEnabled)
         var ready: [Int: (frame: VTFrameProcessorFrame.ReadOnlyFrame, vtReadyAt: Double)] = [:]
         var nextIndex = 0
         var resolvedMotion: HybridInterpolator.MotionFields?
@@ -699,7 +730,14 @@ actor FrameProcessor: VideoProcessingStage {
                 while let entry = ready.removeValue(forKey: nextIndex) {
                     let next = entry.frame
                     if !awaitedMotion {
-                        resolvedMotion = await motionTask?.value
+                        if boundedMotionWaitEnabled {
+                            let budget = Self.motionWaitBudget(
+                                pair: activePair, midpointPTS: next.timeStamp.seconds,
+                                now: entry.vtReadyAt, deferredCompose: usesDeferredCompose)
+                            resolvedMotion = await motionHandle?.wait(budget: budget)
+                        } else {
+                            resolvedMotion = await motionHandle?.value
+                        }
                         awaitedMotion = true
                     }
                     let interpolated = mediaHostTime()
@@ -711,9 +749,7 @@ actor FrameProcessor: VideoProcessingStage {
                         forwardFinishedAt: resolvedMotion?.timing?.forwardFinishedAt,
                         afterMotionWaitAt: interpolated)
                     let deferredRecipe: HybridPreviewRecipe?
-                    if HybridInterpolator.deferredComposeEnabled,
-                        !plan.spatial || HybridInterpolator.spatialDeferredComposeEnabled
-                    {
+                    if usesDeferredCompose {
                         deferredRecipe = hybrid.makePreviewRecipe(
                             previous: previous, current: current, previousLow: previousLow, currentLow: currentLow,
                             midpoint: next.frame, phase: phases[nextIndex], motionField: resolvedMotion)
@@ -748,10 +784,10 @@ actor FrameProcessor: VideoProcessingStage {
                 }
             }
         } catch {
-            if !awaitedMotion { _ = await motionTask?.value }
+            if !boundedMotionWaitEnabled && !awaitedMotion { _ = await motionHandle?.value }
             throw error
         }
-        if !awaitedMotion { _ = await motionTask?.value }
+        if !boundedMotionWaitEnabled && !awaitedMotion { _ = await motionHandle?.value }
         guard nextIndex == destinations.count else {
             throw PipelineError(
                 AppText("混合插帧未返回预期数量的生成帧", "Hybrid interpolation returned an unexpected number of frames."))
@@ -817,10 +853,14 @@ actor FrameProcessor: VideoProcessingStage {
         var video = frame.timed(at: frame.presentationTime, duration: duration)
         video.contentRect = frame.contentRect
         let ready = mediaHostTime()
+        let audioDelayFloor =
+            settings.source == .captureCard && settings.audioEnabled
+            ? settings.presentationMode.audioVideoDelayFloor(multiplier: plan.multiplier) : 0
         var timing = presentation.passthroughFrame(
             sequence: frame.sequence, pts: video.presentationTime.seconds, anchor: anchor,
             outputInterval: duration.seconds, bufferedFrames: settings.presentationMode.bufferedFrames,
-            now: ready, activatePassthrough: activatePassthrough, compactColdDelay: interactiveSixtyGuardEnabled)
+            now: ready, activatePassthrough: activatePassthrough, compactColdDelay: interactiveSixtyGuardEnabled,
+            minimumDelayFloor: audioDelayFloor)
         if settings.source == .captureCard, settings.audioEnabled {
             timing = timing.allowingAudioPlayback(pts: video.presentationTime.seconds, mode: settings.presentationMode)
         }
@@ -832,11 +872,12 @@ actor FrameProcessor: VideoProcessingStage {
                 displayIntervalHint: nil, readyTime: ready, timing: timing))
     }
 
+    static func learnsCaptureBursts(settings: SessionDraft, multiplier: Int) -> Bool {
+        settings.source == .captureCard && settings.presentationMode == .responsive && multiplier == 2
+    }
+
     private func beginPair(_ frame: VideoFrame, anchor: Double, interval: Double, plan: ProcessingPlan) {
-        let learnsCaptureBursts =
-            settings.source == .captureCard && settings.presentationMode == .responsive
-            && plan.input.pixels >= InputPreset.uhd4K.size.pixels && plan.multiplier == 2
-            && ContentCadence.isSixtyHzTransport(frame.duration.seconds)
+        let learnsCaptureBursts = Self.learnsCaptureBursts(settings: settings, multiplier: plan.multiplier)
         activePair = presentation.beginPair(
             sequence: frame.sequence, pts: frame.presentationTime.seconds, anchor: anchor,
             interval: interval, multiplier: plan.multiplier,

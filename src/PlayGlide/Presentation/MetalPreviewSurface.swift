@@ -1,4 +1,5 @@
 import AppKit
+import CoreFoundation
 import CoreGraphics
 import CoreImage
 import CoreVideo
@@ -2886,6 +2887,77 @@ private final class DisplaySurface: @unchecked Sendable {
     }
 }
 
+/// Zero-polling version-0 `CFRunLoopSource` wakeup bridge for `PreviewWorker`, replacing 50 ms timer polling
+/// so control/display-link updates apply in sub-millisecond latency with zero idle wakeups.
+final class PreviewRunLoopSignal: Sendable {
+    private final class Target: @unchecked Sendable {
+        let runLoop: CFRunLoop
+        let source: CFRunLoopSource
+        init(runLoop: CFRunLoop, source: CFRunLoopSource) {
+            self.runLoop = runLoop
+            self.source = source
+        }
+    }
+    private struct State: Sendable {
+        var target: Target?
+        var pendingWake = false
+    }
+
+    private let state = Mutex(State())
+
+    func attachToCurrentRunLoop() {
+        let runLoop = CFRunLoopGetCurrent()!
+        var context = CFRunLoopSourceContext()
+        context.version = 0
+        context.perform = { _ in
+            CFRunLoopStop(CFRunLoopGetCurrent())
+        }
+        guard let source = CFRunLoopSourceCreate(kCFAllocatorDefault, 0, &context) else { return }
+        CFRunLoopAddSource(runLoop, source, .defaultMode)
+        let shouldSignal = state.withLock { state -> Bool in
+            state.target = Target(runLoop: runLoop, source: source)
+            let pending = state.pendingWake
+            state.pendingWake = false
+            return pending
+        }
+        if shouldSignal {
+            CFRunLoopSourceSignal(source)
+            CFRunLoopWakeUp(runLoop)
+        }
+    }
+
+    func detachFromCurrentRunLoop() {
+        let detached = state.withLock { state -> Target? in
+            let current = state.target
+            state.target = nil
+            state.pendingWake = false
+            return current
+        }
+        if let detached {
+            CFRunLoopRemoveSource(detached.runLoop, detached.source, .defaultMode)
+            CFRunLoopSourceInvalidate(detached.source)
+        }
+    }
+
+    func wake() {
+        let target = state.withLock { state -> Target? in
+            guard let target = state.target else {
+                state.pendingWake = true
+                return nil
+            }
+            return target
+        }
+        if let target {
+            CFRunLoopSourceSignal(target.source)
+            CFRunLoopWakeUp(target.runLoop)
+        }
+    }
+
+    func wait(timeout seconds: CFTimeInterval = 3600) {
+        _ = CFRunLoopRunInMode(.defaultMode, seconds, false)
+    }
+}
+
 private final class PreviewWorker: Sendable {
     private struct Control: Sendable {
         var active = false
@@ -2894,18 +2966,21 @@ private final class PreviewWorker: Sendable {
         var hdrDisplayStyle: HDRDisplayStyle = .defaultStyle
         var timing = PreviewDisplayTiming()
         var drawableSize = VideoSize(width: 0, height: 0)
+        var revision: UInt64 = 1
         var stopped = false
     }
     private final class ControlBox: Sendable {
         let state = Mutex(Control())
     }
     private let control = ControlBox()
+    private let signal = PreviewRunLoopSignal()
     @MainActor init(
         layer: CAMetalLayer, mailbox: FrameMailbox,
         containerController: PreviewLayerContainerController = PreviewLayerContainerController()
     ) {
         let surface = DisplaySurface(layer)
         let control = control
+        let signal = signal
         let size = layer.drawableSize
         control.state.withLock {
             $0.drawableSize = VideoSize(width: Int(size.width.rounded()), height: Int(size.height.rounded()))
@@ -2916,22 +2991,24 @@ private final class PreviewWorker: Sendable {
             ) {
                 control.state.withLock(\.drawableSize)
             }
-            // Keep an idle run loop wakeable for start/stop without crossing Cocoa objects.
-            let timer = Timer(timeInterval: 0.05, repeats: true) { _ in }
-            RunLoop.current.add(timer, forMode: .default)
+            signal.attachToCurrentRunLoop()
             renderer.install()
+            var appliedRevision: UInt64 = 0
             while true {
                 let settings = control.state.withLock { $0 }
                 if settings.stopped { break }
-                renderer.configure(
-                    active: settings.active, frameRateRange: settings.timing.frameRateRange,
-                    maximumFPS: settings.timing.maximumFPS, lateSelection: settings.timing.lateSelection,
-                    immersive: settings.immersive, displayEDRHeadroom: settings.displayEDRHeadroom,
-                    hdrDisplayStyle: settings.hdrDisplayStyle)
-                _ = RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.05))
+                if settings.revision != appliedRevision {
+                    appliedRevision = settings.revision
+                    renderer.configure(
+                        active: settings.active, frameRateRange: settings.timing.frameRateRange,
+                        maximumFPS: settings.timing.maximumFPS, lateSelection: settings.timing.lateSelection,
+                        immersive: settings.immersive, displayEDRHeadroom: settings.displayEDRHeadroom,
+                        hdrDisplayStyle: settings.hdrDisplayStyle)
+                }
+                signal.wait()
             }
             renderer.shutdown()
-            timer.invalidate()
+            signal.detachFromCurrentRunLoop()
         }
         thread.name = "PlayGlide.video.presentation"
         thread.qualityOfService = .userInteractive
@@ -2950,12 +3027,32 @@ private final class PreviewWorker: Sendable {
             $0.timing = PreviewDisplayTiming(
                 outputInterval: interval, mode: presentationMode, prefersLateSelection: prefersLateSelection,
                 maximumFPS: maximumFPS)
+            $0.revision &+= 1
         }
+        signal.wake()
     }
-    func setMaximumFPS(_ rate: Float) { control.state.withLock { $0.timing.maximumFPS = rate } }
-    func setDisplayEDRHeadroom(_ headroom: CGFloat) { control.state.withLock { $0.displayEDRHeadroom = headroom } }
+    func setMaximumFPS(_ rate: Float) {
+        control.state.withLock {
+            $0.timing.maximumFPS = rate
+            $0.revision &+= 1
+        }
+        signal.wake()
+    }
+    func setDisplayEDRHeadroom(_ headroom: CGFloat) {
+        control.state.withLock {
+            $0.displayEDRHeadroom = headroom
+            $0.revision &+= 1
+        }
+        signal.wake()
+    }
     func setDrawableSize(_ size: VideoSize) { control.state.withLock { $0.drawableSize = size } }
-    func stop() { control.state.withLock { $0.stopped = true } }
+    func stop() {
+        control.state.withLock {
+            $0.stopped = true
+            $0.revision &+= 1
+        }
+        signal.wake()
+    }
 }
 
 /// Constructed, configured, called and destroyed on the presentation thread's run loop.

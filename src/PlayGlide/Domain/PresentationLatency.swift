@@ -522,6 +522,12 @@ struct LiveFrameTiming: Sendable {
 
 /// Serial FrameProcessor-owned policy. Only native completion/read-only publication counts as readiness.
 struct LivePresentationController: Sendable {
+    /// Preserve `CaptureClock` and recent readiness samples on continuous-PTS `cadenceChanged` resets
+    /// instead of re-entering cold bootstrap (`PLAYGLIDE_PRESERVE_CONTINUOUS_CLOCK=0` opts out for A/B).
+    static var preserveContinuousClockEnabled: Bool {
+        ProcessInfo.processInfo.environment["PLAYGLIDE_PRESERVE_CONTINUOUS_CLOCK"] != "0"
+    }
+
     /// Smoothly decay 1× passthrough scheduling delay toward the cold floor during sustained 60 fps menus
     /// while preserving learned 2× readiness for instant return (`PLAYGLIDE_PASSTHROUGH_DELAY_DECAY=1`).
     static var passthroughDelayDecayEnabled: Bool {
@@ -567,8 +573,10 @@ struct LivePresentationController: Sendable {
     private(set) var clock = CaptureClock()
     var sampleCount: Int { samples.count }
 
-    mutating func resetTiming(retainingReadinessAt now: Double? = nil) {
-        clock = CaptureClock()
+    mutating func resetTiming(retainingReadinessAt now: Double? = nil, preservingClock: Bool = false) {
+        if !preservingClock {
+            clock = CaptureClock()
+        }
         recoveryCosts.removeAll()
         hasWorkInCurrentTiming = false
         overrunEndedAt = nil
@@ -577,6 +585,10 @@ struct LivePresentationController: Sendable {
             clearReadiness()
             previousInterval = 0
             return
+        }
+        if passthroughActive {
+            // Freeze passthrough delay decay across short static holds until active frames confirm again.
+            passthroughFramesSinceStart = 0
         }
         if now - last > ContentCadence.maximumInterpolationGap {
             // Keep the last active window while fresh pairs replace it after a short static hold.
@@ -607,36 +619,45 @@ struct LivePresentationController: Sendable {
     /// Schedules a native 1× frame inside a 2× session (e.g., 60 fps menu inside 30→60) on the shared
     /// `anchor + delay` timeline without decaying learned 2× readiness samples or interval history.
     /// When `decayPassthroughDelay` is enabled, sustained passthrough gradually lowers the active passthrough
-    /// delay toward `coldDelay` while keeping `selectedDelay` intact for returning to 2×.
+    /// delay toward `max(coldDelay, minimumDelayFloor)` while keeping `selectedDelay` intact for returning to 2×
+    /// and freezing decay across menu static-hold endpoints.
     mutating func passthroughFrame(
         sequence: Int64, pts: Double, anchor: Double, outputInterval: Double,
         bufferedFrames: Double, now: Double, activatePassthrough: Bool = true,
         compactColdDelay: Bool = ContentCadence.interactiveSixtyGuardEnabled,
-        decayPassthroughDelay: Bool = LivePresentationController.passthroughDelayDecayEnabled
+        decayPassthroughDelay: Bool = LivePresentationController.passthroughDelayDecayEnabled,
+        minimumDelayFloor: Double = 0
     ) -> LiveFrameTiming {
         let interval = max(0.001, outputInterval)
         let extra = max(0, bufferedFrames - 1) * interval
         let coldDelay = compactColdDelay ? (interval + extra) : (interval * 2 + extra)
+        let floor = minimumDelayFloor.isFinite && minimumDelayFloor > 0 ? minimumDelayFloor : 0
+        let decayFloor = max(coldDelay, floor)
         let delay: Double
         if activatePassthrough {
             if !passthroughActive {
                 passthroughActive = true
                 passthroughFramesSinceStart = 0
-                passthroughDelay = selectedDelay > 0 ? selectedDelay : coldDelay
+                passthroughDelay = max(decayFloor, selectedDelay > 0 ? selectedDelay : coldDelay)
             }
             passthroughFramesSinceStart += 1
-            var activeDelay = passthroughDelay ?? (selectedDelay > 0 ? selectedDelay : coldDelay)
+            var activeDelay = max(decayFloor, passthroughDelay ?? (selectedDelay > 0 ? selectedDelay : coldDelay))
             if decayPassthroughDelay,
                 passthroughFramesSinceStart > Self.passthroughDecayConfirmationFrames,
-                activeDelay > coldDelay
+                activeDelay > decayFloor
             {
                 let step = min(0.0005, interval / 32)
-                activeDelay = max(coldDelay, activeDelay - step)
+                activeDelay = max(decayFloor, activeDelay - step)
                 passthroughDelay = activeDelay
             }
             delay = activeDelay
+        } else if passthroughActive {
+            // Keep the active passthrough delay steady across static-hold pause/scroll transitions
+            // instead of jumping back to the 2× delay and triggering audio resyncs.
+            passthroughFramesSinceStart = 0
+            delay = max(decayFloor, passthroughDelay ?? (selectedDelay > 0 ? selectedDelay : coldDelay))
         } else {
-            delay = selectedDelay > 0 ? selectedDelay : coldDelay
+            delay = max(floor, selectedDelay > 0 ? selectedDelay : coldDelay)
         }
         let pair = LivePairTiming(
             sequence: sequence, sourcePTS: pts, anchor: anchor, interval: interval,

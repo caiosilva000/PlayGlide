@@ -29,6 +29,25 @@ actor PipelineSession {
         return nil
     }
 
+    static func interpolationReset(
+        reconfigured: Bool, inputResetReason: HistoryResetReason?,
+        cadenceReset: Bool, cadenceResetReason: HistoryResetReason?,
+        retainsReadinessOnReset: Bool, timelineDiscontinuity: Bool, sceneCut: Bool,
+        preserveContinuousClock: Bool = LivePresentationController.preserveContinuousClockEnabled
+    ) -> InterpolationReset {
+        if reconfigured || inputResetReason != nil || timelineDiscontinuity {
+            return .timing
+        }
+        if cadenceReset {
+            if retainsReadinessOnReset { return .reference }
+            if preserveContinuousClock && cadenceResetReason == .cadenceChanged {
+                return .continuousCadence
+            }
+            return .timing
+        }
+        return sceneCut ? .reference : .none
+    }
+
     let generation: UUID
     private(set) var settings: SessionDraft
     let mailbox: FrameMailbox
@@ -264,14 +283,11 @@ actor PipelineSession {
                         if cadence.ingressAffectedCadence { $0.ingressCadenceDisruptions += 1 }
                         if cadence.contentHitch { $0.contentHitches += 1 }
                     }
-                    let resetHistory: InterpolationReset
-                    if reconfigured || (reset && !cadence.retainsReadinessOnReset) {
-                        resetHistory = .timing
-                    } else if reset || sceneCut {
-                        resetHistory = .reference
-                    } else {
-                        resetHistory = .none
-                    }
+                    let resetHistory = Self.interpolationReset(
+                        reconfigured: reconfigured, inputResetReason: inputResetReason,
+                        cadenceReset: reset, cadenceResetReason: cadence.resetReason,
+                        retainsReadinessOnReset: cadence.retainsReadinessOnReset,
+                        timelineDiscontinuity: cadence.timelineDiscontinuity, sceneCut: sceneCut)
                     if let reason = inputResetReason ?? cadence.resetReason ?? (sceneCut ? .sceneCut : nil) {
                         mailbox.recordHistoryReset(frame, reason: reason, generation: generation)
                         // A scene/cadence reset invalidates interpolation references, not already-ready earlier images.
@@ -293,21 +309,14 @@ actor PipelineSession {
                     let contentInterval = interval.seconds
                     let schedulingInterval = cadence.schedulingInterval?.seconds
                     let holdInterval = schedulingInterval ?? contentInterval
-                    let isSixtyHzTransport = ContentCadence.isSixtyHzTransport(transportInterval)
-                    let passthroughNativeRate =
-                        if activeSettings.interpolation == .triple && isSixtyHzTransport {
-                            FrameProcessor.shouldPassthroughHighRefresh(
-                                deltaSeconds: contentInterval, schedulingSeconds: schedulingInterval,
-                                transportSeconds: transportInterval, multiplier: activeSettings.interpolation.rawValue,
-                                inputSize: size, source: activeSettings.source, contentMode: activeSettings.contentMode,
-                                hybridQuality: activeSettings.hybridQuality, allow120HzCapture: allow120HzCapture)
-                        } else {
-                            (holdInterval < transportInterval * 1.45 || contentInterval < transportInterval * 1.45)
-                                && ((adaptiveHarmonicRate && isSixtyHzTransport
-                                    && !(allow120HzCapture && FrameProcessor.sixtyToOneTwentyOnSixtyHzEnabled
-                                        && activeSettings.hybridQuality == .fast720))
-                                    || (allow120HzCapture && ContentCadence.isOneTwentyHzTransport(transportInterval)))
-                        }
+                    let passthroughNativeRate = FrameProcessor.shouldPassthroughHighRefresh(
+                        deltaSeconds: contentInterval, schedulingSeconds: schedulingInterval,
+                        transportSeconds: transportInterval, multiplier: activeSettings.interpolation.rawValue,
+                        inputSize: size, source: activeSettings.source, contentMode: activeSettings.contentMode,
+                        hybridQuality: activeSettings.hybridQuality,
+                        dynamicCadenceCap: ContentCadence.dynamicCadenceCapEnabled,
+                        interactiveSixtyGuard: ContentCadence.interactiveSixtyGuardEnabled,
+                        allow120HzCapture: allow120HzCapture)
                     if let hold, !passthroughNativeRate || cadence.prewarmingReturnToThirty,
                         mailbox.presentationSurfaceIsStable(
                             generation, for: performanceHoldSettle, now: mediaHostTime())
