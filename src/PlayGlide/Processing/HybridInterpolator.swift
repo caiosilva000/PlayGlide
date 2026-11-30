@@ -129,6 +129,11 @@ final class HybridInterpolator {
     static var adaptiveCASEnabled: Bool {
         ProcessInfo.processInfo.environment["PLAYGLIDE_ADAPTIVE_CAS"] != "0"
     }
+    /// Unconditionally enforce forward-backward cycle consistency (including bilateral collapse on symmetric-error
+    /// periodic textures such as fences and grass; `PLAYGLIDE_STRICT_FB_CONSISTENCY=0` opts out for A/B rollback).
+    static var strictFBConsistencyEnabled: Bool {
+        ProcessInfo.processInfo.environment["PLAYGLIDE_STRICT_FB_CONSISTENCY"] != "0"
+    }
 
     let input: VideoSize
     let low: VideoSize
@@ -166,6 +171,7 @@ final class HybridInterpolator {
     private let cache: CVMetalTextureCache
     private let transfer: VTPixelTransferSession
     private let sourcePool: PixelBufferPool
+    private let requiredSourceRowAlignment: Int
     private let motionSourcePool: PixelBufferPool?
     private let forwardSourcePool: PixelBufferPool?
     private let destinationPool: PixelBufferPool
@@ -189,6 +195,8 @@ final class HybridInterpolator {
     private var cachedLow: [(source: CVReadOnlyPixelBuffer, low: CVReadOnlyPixelBuffer)] = []
     private var cachedMotionLow: [(source: CVReadOnlyPixelBuffer, low: CVReadOnlyPixelBuffer)] = []
     private let cachedForwardLow = ForwardLowCache()
+    private var lastMotionCurrentBufferID: ObjectIdentifier?
+    private(set) var lastMotionUsedReferenceHint = false
     /// Fuses hybrid midpoint composition directly into the Metal preview render pass, removing the 12.4 MB
     /// 4K 420v intermediate write and CPU waitUntilCompleted() from the critical path. `PLAYGLIDE_DEFERRED_COMPOSE=0`
     /// restores eager 420v composition for A/B runs.
@@ -205,11 +213,14 @@ final class HybridInterpolator {
     var iconEnvelopeOverride: Bool?
     var hudDehaloOverride: Bool?
     var adaptiveCASOverride: Bool?
+    var strictFBConsistencyOverride: Bool?
 
     /// The largest even size within VT low-latency's limits that keeps the input aspect ratio.
     /// Passing `maxHeight: 720` (or `PLAYGLIDE_HYBRID_LOW=720`) stays inside Apple Neural Engine
     /// on-chip SRAM without spatial tiling (`SpatialSplitGenericDAG`), cutting VT time from ~12 ms to ~3.5 ms.
-    static func lowSize(for input: VideoSize, maxHeight: Int? = nil) -> VideoSize? {
+    /// Setting `allowIdentity: true` also permits `low == input` for <=1080p inputs so `hd1080` gains zero-copy
+    /// 1:1 hybrid HUD locking and 10-bit fused presentation.
+    static func lowSize(for input: VideoSize, maxHeight: Int? = nil, allowIdentity: Bool = false) -> VideoSize? {
         let maximum = VTLowLatencyFrameInterpolationConfiguration.maximumDimension(forSpatialScaleFactor: 1) ?? 0
         let pixels = VTLowLatencyFrameInterpolationConfiguration.maximumPixelCount(forSpatialScaleFactor: 1) ?? 0
         guard VTLowLatencyFrameInterpolationConfiguration.isSupported, maximum > 0, pixels > 0,
@@ -221,9 +232,18 @@ final class HybridInterpolator {
         if let heightCap = envCap ?? maxHeight, heightCap >= 360, heightCap < input.height {
             scale = min(scale, Double(heightCap) / Double(input.height))
         }
-        let size = VideoSize(
+        var size = VideoSize(
             width: Int((Double(input.width) * scale / 2).rounded()) * 2,
             height: Int((Double(input.height) * scale / 2).rounded()) * 2)
+        if size.width > maximum || size.height > maximum || size.pixels > pixels {
+            size = VideoSize(
+                width: Int((Double(input.width) * scale / 2).rounded(.down)) * 2,
+                height: Int((Double(input.height) * scale / 2).rounded(.down)) * 2)
+        }
+        guard size.width > 0, size.height > 0 else { return nil }
+        if allowIdentity {
+            return size.width <= input.width && size.height <= input.height ? size : nil
+        }
         return size.width < input.width && size.height < input.height ? size : nil
     }
 
@@ -311,14 +331,24 @@ final class HybridInterpolator {
         guard VTPixelTransferSessionCreate(allocator: nil, pixelTransferSessionOut: &transfer) == noErr, let transfer
         else { throw PipelineError(AppText("无法创建缩图会话", "Could not create the downscaling session.")) }
         self.transfer = transfer
-        sourcePool = try PixelBufferPool(
-            size: low, format: format, requirements: configuration.sourcePixelBufferAttributes)
+        let sourceRequirements =
+            motionSize == low
+            ? Self.mergePixelBufferRequirements(
+                configuration.sourcePixelBufferAttributes, with: motionSession?.sourcePixelBufferAttributes)
+            : configuration.sourcePixelBufferAttributes
+        requiredSourceRowAlignment = Self.rowAlignmentRequirement(in: sourceRequirements)
+        sourcePool = try PixelBufferPool(size: low, format: format, requirements: sourceRequirements)
         motionSourcePool =
             upgradedLowMotion && detailMode.usesMotion
-            ? try PixelBufferPool(size: motionSize, format: format) : nil
+            ? try PixelBufferPool(
+                size: motionSize, format: format, requirements: motionSession?.sourcePixelBufferAttributes ?? [:])
+            : nil
         forwardSourcePool =
             forwardMotionSession != nil && forwardMotionSize != motionSize
-            ? try PixelBufferPool(size: forwardMotionSize, format: format) : nil
+            ? try PixelBufferPool(
+                size: forwardMotionSize, format: format,
+                requirements: forwardMotionSession?.sourcePixelBufferAttributes ?? [:])
+            : nil
         destinationPool = try PixelBufferPool(
             size: low, format: format, requirements: configuration.destinationPixelBufferAttributes)
         if lazyResources {
@@ -329,6 +359,36 @@ final class HybridInterpolator {
             outputNV12Pool = try PixelBufferPool(size: size, format: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
         }
         try session.startSession(configuration: configuration)
+    }
+
+    private static func mergePixelBufferRequirements(
+        _ base: [String: any Sendable], with extra: [String: any Sendable]?
+    ) -> [String: any Sendable] {
+        guard let extra else { return base }
+        var merged = base
+        let alignmentKeys: Set<String> = [
+            kCVPixelBufferBytesPerRowAlignmentKey as String,
+            kCVPixelBufferPlaneAlignmentKey as String,
+            kCVPixelBufferExtendedPixelsLeftKey as String,
+            kCVPixelBufferExtendedPixelsTopKey as String,
+            kCVPixelBufferExtendedPixelsRightKey as String,
+            kCVPixelBufferExtendedPixelsBottomKey as String,
+        ]
+        for (key, value) in extra {
+            if alignmentKeys.contains(key),
+                let lhs = (merged[key] as? NSNumber)?.intValue,
+                let rhs = (value as? NSNumber)?.intValue
+            {
+                merged[key] = max(lhs, rhs)
+            } else if merged[key] == nil {
+                merged[key] = value
+            }
+        }
+        return merged
+    }
+
+    private static func rowAlignmentRequirement(in attributes: [String: any Sendable]) -> Int {
+        max(1, (attributes[kCVPixelBufferBytesPerRowAlignmentKey as String] as? NSNumber)?.intValue ?? 1)
     }
 
     private static func resolvePipelines(device: any MTLDevice, useCache: Bool) throws -> (
@@ -419,6 +479,8 @@ final class HybridInterpolator {
         cachedLow.removeAll()
         cachedMotionLow.removeAll()
         cachedForwardLow.removeAll()
+        lastMotionCurrentBufferID = nil
+        lastMotionUsedReferenceHint = false
         motionDetailPool?.invalidateAll()
         CVMetalTextureCacheFlush(cache, 0)
     }
@@ -458,10 +520,35 @@ final class HybridInterpolator {
         return low
     }
 
-    /// The downscaled copy handed to VT, reused for the next pair. Exact 2:1 NV12 inputs shrink on the
-    /// CPU in one pass; other NV12 sizes use Metal, and non-NV12 formats use VideoToolbox.
+    private func canReuseIdentitySource(_ buffer: CVReadOnlyPixelBuffer) -> Bool {
+        guard input == low else { return false }
+        let alignment = max(1, requiredSourceRowAlignment)
+        return buffer.withUnsafeBuffer { pixel in
+            guard CVPixelBufferGetIOSurface(pixel) != nil,
+                CVPixelBufferGetPixelFormatType(pixel) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                CVPixelBufferGetPlaneCount(pixel) == 2,
+                CVPixelBufferGetWidth(pixel) == low.width,
+                CVPixelBufferGetHeight(pixel) == low.height,
+                CVPixelBufferGetWidthOfPlane(pixel, 0) == low.width,
+                CVPixelBufferGetHeightOfPlane(pixel, 0) == low.height,
+                CVPixelBufferGetWidthOfPlane(pixel, 1) == low.width / 2,
+                CVPixelBufferGetHeightOfPlane(pixel, 1) == low.height / 2
+            else { return false }
+            return CVPixelBufferGetBytesPerRowOfPlane(pixel, 0).isMultiple(of: alignment)
+                && CVPixelBufferGetBytesPerRowOfPlane(pixel, 1).isMultiple(of: alignment)
+        }
+    }
+
+    /// The downscaled copy handed to VT, reused for the next pair. Identity 420v inputs (`low == input`)
+    /// pass through zero-copy when alignment matches; exact 2:1 NV12 inputs shrink on the CPU in one pass;
+    /// other NV12 sizes use Metal, and non-NV12 formats use VideoToolbox.
     func lowFrame(_ frame: VideoFrame) throws -> CVReadOnlyPixelBuffer {
         if let hit = cachedLow.first(where: { $0.source === frame.pixelBuffer }) { return hit.low }
+        if canReuseIdentitySource(frame.pixelBuffer) {
+            let low = frame.pixelBuffer
+            cachedLow = Array((cachedLow + [(frame.pixelBuffer, low)]).suffix(2))
+            return low
+        }
         let output = try sourcePool.makeMutable()
         if usesCPUDownscale && input.width == low.width * 2 && input.height == low.height * 2,
             Self.shrinkNV12HalfOnCPU(
@@ -514,7 +601,7 @@ final class HybridInterpolator {
             cachedLow = Array((cachedLow + [(frame.pixelBuffer, low)]).suffix(2))
             return low
         }
-        if let source = try reference(frame), let chroma = source.chroma {
+        if input != low, let source = try reference(frame), let chroma = source.chroma {
             try output.withUnsafeBuffer { destination in
                 PixelConverter.attach709(to: destination)
                 let luma = try texture(destination, format: .r8Unorm, size: low, usage: .shaderWrite)
@@ -633,6 +720,13 @@ final class HybridInterpolator {
             fwdRefA = try? forwardLowFrame(from: refA, key: previous.pixelBuffer)
             fwdRefB = try? forwardLowFrame(from: refB, key: current.pixelBuffer)
         }
+        let refAID = refA.withUnsafeBuffer { ObjectIdentifier($0) }
+        let refBID = refB.withUnsafeBuffer { ObjectIdentifier($0) }
+        let continuousReference = lastMotionCurrentBufferID == refAID
+        lastMotionCurrentBufferID = refBID
+        lastMotionUsedReferenceHint = continuousReference
+        let backwardFlags: VTMotionEstimationSession.FrameFlags =
+            continuousReference ? .currentBufferWillBeNextReferenceBuffer : []
         let capturedMotionSize = motionSize
         let capturedForwardSize = forwardMotionSize
         let capturedPrevKey = previous.pixelBuffer
@@ -647,7 +741,7 @@ final class HybridInterpolator {
             let startedAt = mediaHostTime()
             guard
                 let backward = try? await motionSession.motion(
-                    of: refB, comparedTo: refA, flags: .currentBufferWillBeNextReferenceBuffer
+                    of: refB, comparedTo: refA, flags: backwardFlags
                 ).motionVector
             else { return nil }
             let backwardFinishedAt = mediaHostTime()
@@ -748,8 +842,9 @@ final class HybridInterpolator {
             isHDR10PQ
             ? PreviewImageRenderer.hdr10ShaderModeBits(referencePQ: PreviewImageRenderer.hdr10ReferencePQEnabled) : 0
         let hudDehalo = hudDehaloOverride ?? Self.hudDehaloEnabled
+        let strictFB = strictFBConsistencyOverride ?? Self.strictFBConsistencyEnabled
         let motionFlags =
-            hdrBits | (hudDehalo ? 8 : 0) | (Self.shaderSafeFiniteEnabled ? 16 : 0)
+            hdrBits | (hudDehalo ? 8 : 0) | (Self.shaderSafeFiniteEnabled ? 16 : 0) | (strictFB ? 32 : 0)
         var weights = SIMD4<Float>(
             phase, restoresStaticPixels ? 1 : 0, sharpenStrength ?? detailMode.sharpenStrength,
             Float(motionSize.width))
@@ -901,11 +996,13 @@ final class HybridInterpolator {
                 let hudDehalo = hudDehaloOverride ?? Self.hudDehaloEnabled
                 let iconEnvelope = iconEnvelopeOverride ?? Self.iconEnvelopeEnabled
                 let adaptiveCAS = adaptiveCASOverride ?? Self.adaptiveCASEnabled
+                let strictFB = strictFBConsistencyOverride ?? Self.strictFBConsistencyEnabled
                 let hdrBits =
                     isHDR10
                     ? PreviewImageRenderer.hdr10ShaderModeBits(
                         referencePQ: PreviewImageRenderer.hdr10ReferencePQEnabled) : 0
-                let motionFlags = hdrBits | (hudDehalo ? 8 : 0) | (Self.shaderSafeFiniteEnabled ? 16 : 0)
+                let motionFlags =
+                    hdrBits | (hudDehalo ? 8 : 0) | (Self.shaderSafeFiniteEnabled ? 16 : 0) | (strictFB ? 32 : 0)
                 var weights = SIMD4<Float>(
                     phase, restoresStaticPixels ? 1 : 0,
                     sharpenStrength ?? detailMode.sharpenStrength,
@@ -1590,6 +1687,7 @@ final class HybridInterpolator {
             uint hdrMode = motionFlags & 3u;
             bool hudDehalo = (motionFlags & 8u) != 0u;
             bool safeFinite = (motionFlags & 16u) != 0u;
+            bool strictFB = (motionFlags & 32u) != 0u;
             bool lowStatic = false;
             if (weights.y > 0.5f) {
                 half3 la = lowBlur(lowA, lowAChroma, uv, hdrMode);
@@ -1776,17 +1874,27 @@ final class HybridInterpolator {
                 half2 rawBA = motion.sample(nearestSampler, uvB).rg;
                 float2 vABatA = float2(rawAB) * fwdScale;
                 float2 vBAatB = float2(rawBA);
-                float fbThresh = max(2.5f, 0.25f * length(bestV));
-                if (isFiniteMotion(rawAB, vABatA, safeFinite) && bestErrA > bestErrB + half(0.005)) {
-                    float fbA = length(vABatA + bestV);
-                    if (fbA > fbThresh) {
-                        wA *= smoothstep(half(fbThresh * 2.0f), half(fbThresh), half(fbA));
-                    }
+                float bestMag = length(bestV);
+                float fbThresh = max(2.5f, 0.25f * bestMag);
+                bool validAB = isFiniteMotion(rawAB, vABatA, safeFinite);
+                bool validBA = isFiniteMotion(rawBA, vBAatB, safeFinite);
+                float fbA = validAB ? length(vABatA + bestV) : 0.0f;
+                float fbB = validBA ? length(vBAatB - bestV) : 0.0f;
+                bool asymmetricA = validAB && bestErrA > bestErrB + half(0.005);
+                bool asymmetricB = validBA && bestErrB > bestErrA + half(0.005);
+                if (asymmetricA && fbA > fbThresh) {
+                    wA *= smoothstep(half(fbThresh * 2.0f), half(fbThresh), half(fbA));
                 }
-                if (isFiniteMotion(rawBA, vBAatB, safeFinite) && bestErrB > bestErrA + half(0.005)) {
-                    float fbB = length(vBAatB - bestV);
-                    if (fbB > fbThresh) {
-                        wB *= smoothstep(half(fbThresh * 2.0f), half(fbThresh), half(fbB));
+                if (asymmetricB && fbB > fbThresh) {
+                    wB *= smoothstep(half(fbThresh * 2.0f), half(fbThresh), half(fbB));
+                }
+                if (strictFB && validAB && validBA) {
+                    float strictThresh = max(3.0f, 0.28f * bestMag);
+                    float fbMin = min(fbA, fbB);
+                    if (fbMin > strictThresh) {
+                        half bilateralDecay = smoothstep(half(strictThresh * 2.0f), half(strictThresh), half(fbMin));
+                        wA *= bilateralDecay;
+                        wB *= bilateralDecay;
                     }
                 }
             }

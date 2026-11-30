@@ -168,23 +168,33 @@ inline half2 sampleBilateralChroma(
 // Uses two L1-coherent nearest texel taps (zero bilinear edge bleed, zero trig, branchless ALU) so
 // 1..2 LSB PQ quantization bands blend continuously into 10-bit output while fine text/edges (>3 LSB)
 // strictly bypass.
-inline half debandHDR10Luma(
+inline half debandHDR10LumaWithStep(
     texture2d<half, access::sample> lumaTex,
-    float2 uv, float2 px, float4 clampRect, half rawY
+    float2 uv, float2 px, float4 clampRect, float2 texStep, half rawY, bool linearTap = false
 ) {
     float h0 = fract(52.9829189f * fract(dot(px, float2(0.06711056f, 0.00583715f))));
     float h1 = fract(h0 * 1.6180339f + 0.37f);
-    float2 texStep = 1.0f / float2(lumaTex.get_width(), lumaTex.get_height());
     float dx = floor(1.0f + 9.0f * h0);
     float sy = fract(h1 * 2.0f);
     float dy = floor(1.0f + 9.0f * sy) * ((h1 >= 0.5f) ? 1.0f : -1.0f);
     float2 dir = float2(dx, dy) * texStep;
 
-    half y0 = lumaTex.sample(previewNearestSampler, clamp(uv + dir, clampRect.xy, clampRect.zw)).r;
-    half y1 = lumaTex.sample(previewNearestSampler, clamp(uv - dir, clampRect.xy, clampRect.zw)).r;
+    half y0 = linearTap
+        ? lumaTex.sample(previewSampler, clamp(uv + dir, clampRect.xy, clampRect.zw)).r
+        : lumaTex.sample(previewNearestSampler, clamp(uv + dir, clampRect.xy, clampRect.zw)).r;
+    half y1 = linearTap
+        ? lumaTex.sample(previewSampler, clamp(uv - dir, clampRect.xy, clampRect.zw)).r
+        : lumaTex.sample(previewNearestSampler, clamp(uv - dir, clampRect.xy, clampRect.zw)).r;
     half maxDiffY = max(abs(y0 - rawY), abs(y1 - rawY));
     half wY = half(1.0) - smoothstep(half(1.8 / 255.0), half(3.2 / 255.0), maxDiffY);
     return mix(rawY, (y0 + y1) * half(0.5), wY);
+}
+inline half debandHDR10Luma(
+    texture2d<half, access::sample> lumaTex,
+    float2 uv, float2 px, float4 clampRect, half rawY
+) {
+    float2 texStep = 1.0f / float2(lumaTex.get_width(), lumaTex.get_height());
+    return debandHDR10LumaWithStep(lumaTex, uv, px, clampRect, texStep, rawY, false);
 }
 inline half3 sampleSource(
     texture2d<half, access::sample> primaryTex,
@@ -508,6 +518,7 @@ kernel void previewSelectMotion(
     uint hdrMode = motionFlags & 3u;
     bool hudDehalo = (motionFlags & 8u) != 0u;
     bool safeFinite = (motionFlags & 16u) != 0u;
+    bool strictFB = (motionFlags & 32u) != 0u;
     bool lowStatic = false;
     if (weights.y > 0.5f) {
         half3 la = previewLowBlur(lowA, lowAChroma, uv, hdrMode);
@@ -692,17 +703,27 @@ kernel void previewSelectMotion(
         half2 rawBA = motion.sample(previewNearestSampler, uvB).rg;
         float2 vABatA = float2(rawAB) * fwdScale;
         float2 vBAatB = float2(rawBA);
-        float fbThresh = max(2.5f, 0.25f * length(bestV));
-        if (previewIsFiniteMotion(rawAB, vABatA, safeFinite) && bestErrA > bestErrB + half(0.005)) {
-            float fbA = length(vABatA + bestV);
-            if (fbA > fbThresh) {
-                wA *= smoothstep(half(fbThresh * 2.0f), half(fbThresh), half(fbA));
-            }
+        float bestMag = length(bestV);
+        float fbThresh = max(2.5f, 0.25f * bestMag);
+        bool validAB = previewIsFiniteMotion(rawAB, vABatA, safeFinite);
+        bool validBA = previewIsFiniteMotion(rawBA, vBAatB, safeFinite);
+        float fbA = validAB ? length(vABatA + bestV) : 0.0f;
+        float fbB = validBA ? length(vBAatB - bestV) : 0.0f;
+        bool asymmetricA = validAB && bestErrA > bestErrB + half(0.005);
+        bool asymmetricB = validBA && bestErrB > bestErrA + half(0.005);
+        if (asymmetricA && fbA > fbThresh) {
+            wA *= smoothstep(half(fbThresh * 2.0f), half(fbThresh), half(fbA));
         }
-        if (previewIsFiniteMotion(rawBA, vBAatB, safeFinite) && bestErrB > bestErrA + half(0.005)) {
-            float fbB = length(vBAatB - bestV);
-            if (fbB > fbThresh) {
-                wB *= smoothstep(half(fbThresh * 2.0f), half(fbThresh), half(fbB));
+        if (asymmetricB && fbB > fbThresh) {
+            wB *= smoothstep(half(fbThresh * 2.0f), half(fbThresh), half(fbB));
+        }
+        if (strictFB && validAB && validBA) {
+            float strictThresh = max(3.0f, 0.28f * bestMag);
+            float fbMin = min(fbA, fbB);
+            if (fbMin > strictThresh) {
+                half bilateralDecay = smoothstep(half(strictThresh * 2.0f), half(strictThresh), half(fbMin));
+                wA *= bilateralDecay;
+                wB *= bilateralDecay;
             }
         }
     }
@@ -733,6 +754,7 @@ fragment half4 previewHybridFragment(
     uint postFlags = uint(u.post.y + 0.5f);
     bool bilateralChroma = (postFlags & 1u) != 0u;
     bool hdr10Deband = (postFlags & 2u) != 0u;
+    bool preDetailHDRDeband = (postFlags & 4u) != 0u;
     if (u.split.x > 0.5f && px.x < u.split.y) {
         half3 orig = sampleSource(aTex, aChroma, src, px, bilateralChroma, hdr10Deband);
         if (u.post.x > 0.001f) {
@@ -775,6 +797,8 @@ fragment half4 previewHybridFragment(
     half pairedConfidence = spatialMovingDetail
         ? smoothstep(half(0.05), half(0.45), min(md.z, md.w)) : half(0.0);
     bool windowAA = u.split.w > 0.5f && src.fitMax.z > 0.0f;
+    float2 srcTexStep = 1.0f / float2(aTex.get_width(), aTex.get_height());
+    bool preDebandActive = hdr10Deband && preDetailHDRDeband && hdrMode >= 1u && !windowAA;
     float srcPixelsPerOutPixel = windowAA ? (float(aTex.get_width()) * src.fitMax.z * 4.0f) : 1.0f;
     half detailScale = windowAA ? half(smoothstep(2.0f, 1.0f, srcPixelsPerOutPixel)) : half(1.0);
     half staticW = half(0.0);
@@ -786,7 +810,7 @@ fragment half4 previewHybridFragment(
         half dY = (yA - yB) * half(255.0 / 219.0);
         half2 dCbCr = (caUV - cbUV) * half(255.0 / 224.0);
         half dR, dG, dB;
-        if (hdrMode >= 2u) {
+        if (hdrMode >= 1u) {
             dR = dY + half(1.4746) * dCbCr.y;
             dG = dY + fma(half(-0.57135), dCbCr.y, half(-0.16455) * dCbCr.x);
             dB = dY + half(1.8814) * dCbCr.x;
@@ -847,7 +871,11 @@ fragment half4 previewHybridFragment(
                     + lowMidTex.sample(previewSampler, uv3).r) * half(0.25);
         midY = saturate(previewNv12Luma(mLuma));
     } else {
-        midY = saturate(previewNv12Luma(half(previewCatmullRom(lowMidTex, uv, edgeRefine).r)));
+        half midRaw = half(previewCatmullRom(lowMidTex, uv, edgeRefine).r);
+        if (preDebandActive) {
+            midRaw = debandHDR10LumaWithStep(lowMidTex, uv, px, src.clampRect, srcTexStep, midRaw, true);
+        }
+        midY = saturate(previewNv12Luma(midRaw));
     }
     half midRawY = clamp(fma(midY, half(219.0 / 255.0), half(16.0 / 255.0)), half(16.0 / 255.0), half(235.0 / 255.0));
     half2 midUV = bilateralChroma
@@ -913,15 +941,27 @@ fragment half4 previewHybridFragment(
             half2 srcAUV = midUV, srcBUV = midUV;
             half2 hiAUV = half2(0.0), hiBUV = half2(0.0);
             if (wA > half(0.01)) {
-                srcAY = saturate(previewNv12Luma(aTex.sample(previewSampler, uvA).r));
-                baseAY = saturate(previewNv12Luma(lowATex.sample(previewSampler, uvA).r));
+                half rawAY = aTex.sample(previewSampler, uvA).r;
+                half rawBaseAY = lowATex.sample(previewSampler, uvA).r;
+                if (preDebandActive) {
+                    rawAY = debandHDR10LumaWithStep(aTex, uvA, px, src.clampRect, srcTexStep, rawAY, false);
+                    rawBaseAY = debandHDR10LumaWithStep(lowATex, uvA, px, src.clampRect, srcTexStep, rawBaseAY, true);
+                }
+                srcAY = saturate(previewNv12Luma(rawAY));
+                baseAY = saturate(previewNv12Luma(rawBaseAY));
                 hiAY = srcAY - baseAY;
                 srcAUV = aChroma.sample(previewSampler, uvA + u.offsets.xy).rg;
                 hiAUV = srcAUV - lowAChroma.sample(previewSampler, uvA).rg;
             }
             if (wB > half(0.01)) {
-                srcBY = saturate(previewNv12Luma(bTex.sample(previewSampler, uvB).r));
-                baseBY = saturate(previewNv12Luma(lowBTex.sample(previewSampler, uvB).r));
+                half rawBY = bTex.sample(previewSampler, uvB).r;
+                half rawBaseBY = lowBTex.sample(previewSampler, uvB).r;
+                if (preDebandActive) {
+                    rawBY = debandHDR10LumaWithStep(bTex, uvB, px, src.clampRect, srcTexStep, rawBY, false);
+                    rawBaseBY = debandHDR10LumaWithStep(lowBTex, uvB, px, src.clampRect, srcTexStep, rawBaseBY, true);
+                }
+                srcBY = saturate(previewNv12Luma(rawBY));
+                baseBY = saturate(previewNv12Luma(rawBaseBY));
                 hiBY = srcBY - baseBY;
                 srcBUV = bChroma.sample(previewSampler, uvB + u.offsets.zw).rg;
                 hiBUV = srcBUV - lowBChroma.sample(previewSampler, uvB).rg;
@@ -999,7 +1039,11 @@ fragment half4 previewHybridFragment(
         y = mix(y, alignedY, alignedWeight);
     }
     if (staticW > half(0.001)) {
-        y = mix(y, saturate(previewNv12Luma(mix(yA, yB, tHalf))), staticW);
+        half rawStaticMixY = mix(yA, yB, tHalf);
+        if (preDebandActive) {
+            rawStaticMixY = debandHDR10LumaWithStep(aTex, uv, px, src.clampRect, srcTexStep, rawStaticMixY, false);
+        }
+        y = mix(y, saturate(previewNv12Luma(rawStaticMixY)), staticW);
         outChroma = mix(outChroma, mix(caUV, cbUV, tHalf), staticW);
     }
     if (rcasStrength > half(0.001)) {
@@ -1040,7 +1084,7 @@ fragment half4 previewHybridFragment(
             y, saturate(y + (rN - rC)), saturate(y + (rS - rC)),
             saturate(y + (rE - rC)), saturate(y + (rW - rC)), rcasStrength);
     }
-    if (hdr10Deband && hdrMode >= 1u && !windowAA) {
+    if (hdr10Deband && !preDetailHDRDeband && hdrMode >= 1u && !windowAA) {
         half rawOutY = clamp(fma(y, half(219.0 / 255.0), half(16.0 / 255.0)), half(16.0 / 255.0), half(235.0 / 255.0));
         rawOutY = debandHDR10Luma(lowMidTex, uv, px, src.clampRect, rawOutY);
         y = saturate(previewNv12Luma(rawOutY));

@@ -99,6 +99,16 @@ final class PreviewImageRenderer {
         /// Normalized offset from chroma texel centers to the sample positions of the surface's 4:2:0 siting.
         var chromaOffset = SIMD2<Float>(0, 0)
     }
+    private final class RetainedMetalTextures: @unchecked Sendable {
+        let views: [CVMetalTexture]
+        init(_ views: [CVMetalTexture]) { self.views = views }
+    }
+    private final class InFlightTextureCounter: Sendable {
+        private let count = Mutex<Int>(0)
+        var value: Int { count.withLock { $0 } }
+        func increment(by delta: Int) { count.withLock { $0 += delta } }
+        func decrement(by delta: Int) { count.withLock { $0 = max(0, $0 - delta) } }
+    }
 
     static var hybridEdgeRefineEnabled: Bool {
         ProcessInfo.processInfo.environment["PLAYGLIDE_HYBRID_EDGE_REFINE"] != "0"
@@ -144,6 +154,11 @@ final class PreviewImageRenderer {
     static var hdr10DebandEnabled: Bool {
         ProcessInfo.processInfo.environment["PLAYGLIDE_HDR10_DEBAND"] != "0"
     }
+    /// Run HDR10 luma debanding before moving-detail injection and CAS/RCAS at full source pixel scale
+    /// (`PLAYGLIDE_PRE_DETAIL_HDR_DEBAND=0` restores legacy post-RCAS `lowMidTex` debanding for A/B rollback).
+    static var preDetailHDRDebandEnabled: Bool {
+        ProcessInfo.processInfo.environment["PLAYGLIDE_PRE_DETAIL_HDR_DEBAND"] != "0"
+    }
 
     private let device: any MTLDevice
     private let context: CIContext
@@ -178,6 +193,9 @@ final class PreviewImageRenderer {
     private(set) var spatialUpscales = 0
     private(set) var deferredHybridFallbacks = 0
     private(set) var deferredHybridFallbackFailures = 0
+    private let inFlightTextureCounter = InFlightTextureCounter()
+    var inFlightTextureViewCount: Int { inFlightTextureCounter.value }
+    private(set) var lastRetainedTextureViewCount = 0
     /// Test hook to inject CVMetalTexture mapping failures without altering production behavior.
     var failTextureMapping: ((CVPixelBuffer, Int) -> Bool)?
     /// Optional overrides for deterministic GPU tests without mutating process environment variables.
@@ -190,6 +208,8 @@ final class PreviewImageRenderer {
     var bilateralChromaOverride: Bool?
     var hdr10ReferencePQOverride: Bool?
     var hdr10DebandOverride: Bool?
+    var preDetailHDRDebandOverride: Bool?
+    var strictFBConsistencyOverride: Bool?
     private var resolvedReferencePQ: Bool { hdr10ReferencePQOverride ?? Self.hdr10ReferencePQEnabled }
     /// The frame whose MetalFX output is still in the upscaler's output texture.
     private var spatialKey: Key?
@@ -239,6 +259,19 @@ final class PreviewImageRenderer {
         if let textureCache { CVMetalTextureCacheFlush(textureCache, 0) }
     }
 
+    private func retainTextureViews(_ views: [CVMetalTexture], untilCompleted command: any MTLCommandBuffer) {
+        lastRetainedTextureViewCount = views.count
+        guard !views.isEmpty else { return }
+        let count = views.count
+        let counter = inFlightTextureCounter
+        counter.increment(by: count)
+        let retained = RetainedMetalTextures(views)
+        command.addCompletedHandler { _ in
+            withExtendedLifetime(retained) {}
+            counter.decrement(by: count)
+        }
+    }
+
     @discardableResult
     func encode(
         _ frame: PresentationFrame, compare: Bool, pqOutput: Bool = false, to destination: any MTLTexture,
@@ -248,12 +281,14 @@ final class PreviewImageRenderer {
         let next = Key(
             frame: frame.id, generation: frame.generation, compare: compare, size: size,
             format: destination.pixelFormat.rawValue)
+        var pendingViews: [CVMetalTexture] = []
         if let recipe = frame.hybridRecipe {
             if !frame.spatial,
                 try encodeDeferredHybrid(
                     frame, recipe: recipe, compare: compare, pqOutput: pqOutput, to: destination, size: size,
-                    command: command)
+                    command: command, retainedViews: &pendingViews)
             {
+                retainTextureViews(pendingViews, untilCompleted: command)
                 key = nil
                 writer = nil
                 directRenders += 1
@@ -262,8 +297,10 @@ final class PreviewImageRenderer {
             }
             if frame.spatial, spatialDeferredComposeOverride ?? HybridInterpolator.spatialDeferredComposeEnabled,
                 try encodeDeferredHybridSpatial(
-                    frame, recipe: recipe, compare: compare, pqOutput: pqOutput, to: destination, command: command)
+                    frame, recipe: recipe, compare: compare, pqOutput: pqOutput, to: destination, command: command,
+                    retainedViews: &pendingViews)
             {
+                retainTextureViews(pendingViews, untilCompleted: command)
                 key = nil
                 writer = nil
                 directRenders += 1
@@ -273,8 +310,9 @@ final class PreviewImageRenderer {
             if HybridInterpolator.deferredFallbackMidpointEnabled {
                 if try encodeDeferredHybridFallback(
                     frame, recipe: recipe, compare: compare, pqOutput: pqOutput, to: destination, size: size,
-                    command: command)
+                    command: command, retainedViews: &pendingViews)
                 {
+                    retainTextureViews(pendingViews, untilCompleted: command)
                     key = nil
                     writer = nil
                     deferredHybridFallbacks += 1
@@ -289,8 +327,10 @@ final class PreviewImageRenderer {
         let downsampling = requiresCoreImageDownsampling(frame, compare: compare, output: size)
         if !downsampling,
             try encodeDirectMetal(
-                frame, compare: compare, pqOutput: pqOutput, to: destination, size: size, command: command)
+                frame, compare: compare, pqOutput: pqOutput, to: destination, size: size, command: command,
+                retainedViews: &pendingViews)
         {
+            retainTextureViews(pendingViews, untilCompleted: command)
             key = nil
             writer = nil
             directRenders += 1
@@ -298,6 +338,7 @@ final class PreviewImageRenderer {
             if reusedSpatialOutput { cacheHits += 1 } else { fullRenders += 1 }
             return reusedSpatialOutput
         }
+        lastRetainedTextureViewCount = 0
         let reusable =
             writer.map { $0.status == .committed || $0.status == .scheduled || $0.status == .completed } ?? false
         if caching, key == next, reusable, let texture {
@@ -412,7 +453,8 @@ final class PreviewImageRenderer {
 
     private func encodeDeferredHybridFallback(
         _ frame: PresentationFrame, recipe: HybridPreviewRecipe, compare: Bool, pqOutput: Bool,
-        to destination: any MTLTexture, size: VideoSize, command: any MTLCommandBuffer
+        to destination: any MTLTexture, size: VideoSize, command: any MTLCommandBuffer,
+        retainedViews: inout [CVMetalTexture]
     ) throws -> Bool {
         let scaledRect: CGRect?
         if let rect = frame.video.contentRect, recipe.inputSize.width > 0, recipe.inputSize.height > 0 {
@@ -435,12 +477,13 @@ final class PreviewImageRenderer {
             timelineRevision: frame.timelineRevision)
         return try encodeDirectMetal(
             fallbackFrame, compare: compare, pqOutput: pqOutput, hdr10Override: recipe.isHDR10PQ,
-            to: destination, size: size, command: command)
+            to: destination, size: size, command: command, retainedViews: &retainedViews)
     }
 
     private func encodeDirectMetal(
         _ frame: PresentationFrame, compare: Bool, pqOutput: Bool, hdr10Override: Bool? = nil,
-        to destination: any MTLTexture, size: VideoSize, command: any MTLCommandBuffer
+        to destination: any MTLTexture, size: VideoSize, command: any MTLCommandBuffer,
+        retainedViews: inout [CVMetalTexture]
     ) throws -> Bool {
         reusedSpatialOutput = false
         guard let pipeline = try renderPipeline(for: destination.pixelFormat) else { return false }
@@ -503,6 +546,12 @@ final class PreviewImageRenderer {
         try drawPass(
             pipeline: pipeline, primary: primarySource, original: originalSource, compare: compare, pqOutput: pqOutput,
             to: destination, command: command)
+        if !frame.spatial || !reusedSpatialOutput {
+            retainedViews.append(contentsOf: rawVideo.views)
+        }
+        if let originalSource {
+            retainedViews.append(contentsOf: originalSource.views)
+        }
         return true
     }
 
@@ -696,7 +745,9 @@ final class PreviewImageRenderer {
         let rcasStrength = suppressPostProcess ? 0 : min(1, max(0, globalRCASOverride ?? Self.globalRCASStrength))
         let bilateralChroma = bilateralChromaOverride ?? Self.bilateralChromaEnabled
         let hdr10Deband = !suppressPostProcess && (hdr10DebandOverride ?? Self.hdr10DebandEnabled)
-        let postFlags: Float = Float((bilateralChroma ? 1 : 0) | (hdr10Deband ? 2 : 0))
+        let preDetailHDRDeband = preDetailHDRDebandOverride ?? Self.preDetailHDRDebandEnabled
+        let postFlags: Float = Float(
+            (bilateralChroma ? 1 : 0) | (hdr10Deband ? 2 : 0) | (preDetailHDRDeband ? 4 : 0))
         var uniforms = PreviewUniforms(
             primary: primaryUniforms, original: originalUniforms,
             split: SIMD4<Float>(compare ? 1 : 0, floor(Float(destination.width) * 0.5), ditherScale, 0),
@@ -729,7 +780,7 @@ final class PreviewImageRenderer {
 
     private func encodeDeferredHybridSpatial(
         _ frame: PresentationFrame, recipe: HybridPreviewRecipe, compare: Bool, pqOutput: Bool,
-        to destination: any MTLTexture, command: any MTLCommandBuffer
+        to destination: any MTLTexture, command: any MTLCommandBuffer, retainedViews: inout [CVMetalTexture]
     ) throws -> Bool {
         reusedSpatialOutput = false
         guard let pipeline = try renderPipeline(for: destination.pixelFormat) else { return false }
@@ -749,13 +800,14 @@ final class PreviewImageRenderer {
             frame: frame.id, generation: frame.generation, compare: false, size: frame.outputSize,
             format: resources.output.pixelFormat.rawValue)
         reusedSpatialOutput = spatialKey == spatialNext
+        var spatialInputViews: [CVMetalTexture] = []
         if !reusedSpatialOutput {
             spatialKey = nil
             guard
                 try encodeDeferredHybrid(
                     frame, recipe: recipe, compare: false, pqOutput: false, to: resources.input,
                     size: recipe.inputSize, ignoreContentRect: true, suppressDither: spatialPrecision != .unorm8,
-                    suppressPostProcess: true, command: command)
+                    suppressPostProcess: true, command: command, retainedViews: &spatialInputViews)
             else { return false }
             resources.scaler.encode(commandBuffer: command)
             spatialKey = spatialNext
@@ -778,13 +830,18 @@ final class PreviewImageRenderer {
         try drawPass(
             pipeline: pipeline, primary: primarySource, original: originalSource, compare: compare, pqOutput: pqOutput,
             to: destination, command: command)
+        retainedViews.append(contentsOf: spatialInputViews)
+        if let originalSource {
+            retainedViews.append(contentsOf: originalSource.views)
+        }
         return true
     }
 
     private func encodeDeferredHybrid(
         _ frame: PresentationFrame, recipe: HybridPreviewRecipe, compare: Bool, pqOutput: Bool,
         to destination: any MTLTexture, size: VideoSize, ignoreContentRect: Bool = false,
-        suppressDither: Bool = false, suppressPostProcess: Bool = false, command: any MTLCommandBuffer
+        suppressDither: Bool = false, suppressPostProcess: Bool = false, command: any MTLCommandBuffer,
+        retainedViews: inout [CVMetalTexture]
     ) throws -> Bool {
         guard let textureCache else { return false }
         let contentRect = ignoreContentRect ? nil : frame.video.contentRect
@@ -883,9 +940,11 @@ final class PreviewImageRenderer {
                 {
                     let hdrBits = recipe.isHDR10PQ ? Self.hdr10ShaderModeBits(referencePQ: resolvedReferencePQ) : 0
                     let hudDehalo = hudDehaloOverride ?? HybridInterpolator.hudDehaloEnabled
+                    let strictFB = strictFBConsistencyOverride ?? HybridInterpolator.strictFBConsistencyEnabled
                     let motionFlags =
                         hdrBits | (hudDehalo ? 8 : 0)
                         | (HybridInterpolator.shaderSafeFiniteEnabled ? 16 : 0)
+                        | (strictFB ? 32 : 0)
                     var weights = SIMD4<Float>(
                         recipe.phase, recipe.restoresStaticPixels ? 1 : 0, recipe.sharpenStrength,
                         Float(recipe.motionSize.width))
@@ -947,7 +1006,9 @@ final class PreviewImageRenderer {
         let rcasStrength = suppressPostProcess ? 0 : min(1, max(0, globalRCASOverride ?? Self.globalRCASStrength))
         let bilateralChroma = bilateralChromaOverride ?? Self.bilateralChromaEnabled
         let hdr10Deband = !suppressPostProcess && (hdr10DebandOverride ?? Self.hdr10DebandEnabled)
-        let postFlags: Float = Float((bilateralChroma ? 1 : 0) | (hdr10Deband ? 2 : 0))
+        let preDetailHDRDeband = preDetailHDRDebandOverride ?? Self.preDetailHDRDebandEnabled
+        let postFlags: Float = Float(
+            (bilateralChroma ? 1 : 0) | (hdr10Deband ? 2 : 0) | (preDetailHDRDeband ? 4 : 0))
         let qualityFlags =
             (Self.hybridEdgeRefineEnabled ? 1 : 0) | (hudDehalo ? 4 : 0)
             | (stabilizesSpatialDetail ? 8 : 0) | (iconEnvelope ? 16 : 0) | (adaptiveCAS ? 32 : 0)
@@ -978,7 +1039,13 @@ final class PreviewImageRenderer {
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<HybridPreviewUniforms>.stride, index: 0)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         encoder.endEncoding()
-        _ = (srcA.views, srcB.views, lowA.views, lowB.views, lowMid.views, motionView, forwardMotionView)
+        retainedViews.append(contentsOf: srcA.views)
+        retainedViews.append(contentsOf: srcB.views)
+        retainedViews.append(contentsOf: lowA.views)
+        retainedViews.append(contentsOf: lowB.views)
+        retainedViews.append(contentsOf: lowMid.views)
+        if let motionView { retainedViews.append(motionView) }
+        if let forwardMotionView { retainedViews.append(forwardMotionView) }
         return true
     }
 
@@ -1308,23 +1375,33 @@ final class PreviewImageRenderer {
         // Uses two L1-coherent nearest texel taps (zero bilinear edge bleed, zero trig, branchless ALU) so
         // 1..2 LSB PQ quantization bands blend continuously into 10-bit output while fine text/edges (>3 LSB)
         // strictly bypass.
-        inline half debandHDR10Luma(
+        inline half debandHDR10LumaWithStep(
             texture2d<half, access::sample> lumaTex,
-            float2 uv, float2 px, float4 clampRect, half rawY
+            float2 uv, float2 px, float4 clampRect, float2 texStep, half rawY, bool linearTap = false
         ) {
             float h0 = fract(52.9829189f * fract(dot(px, float2(0.06711056f, 0.00583715f))));
             float h1 = fract(h0 * 1.6180339f + 0.37f);
-            float2 texStep = 1.0f / float2(lumaTex.get_width(), lumaTex.get_height());
             float dx = floor(1.0f + 9.0f * h0);
             float sy = fract(h1 * 2.0f);
             float dy = floor(1.0f + 9.0f * sy) * ((h1 >= 0.5f) ? 1.0f : -1.0f);
             float2 dir = float2(dx, dy) * texStep;
 
-            half y0 = lumaTex.sample(previewNearestSampler, clamp(uv + dir, clampRect.xy, clampRect.zw)).r;
-            half y1 = lumaTex.sample(previewNearestSampler, clamp(uv - dir, clampRect.xy, clampRect.zw)).r;
+            half y0 = linearTap
+                ? lumaTex.sample(previewSampler, clamp(uv + dir, clampRect.xy, clampRect.zw)).r
+                : lumaTex.sample(previewNearestSampler, clamp(uv + dir, clampRect.xy, clampRect.zw)).r;
+            half y1 = linearTap
+                ? lumaTex.sample(previewSampler, clamp(uv - dir, clampRect.xy, clampRect.zw)).r
+                : lumaTex.sample(previewNearestSampler, clamp(uv - dir, clampRect.xy, clampRect.zw)).r;
             half maxDiffY = max(abs(y0 - rawY), abs(y1 - rawY));
             half wY = half(1.0) - smoothstep(half(1.8 / 255.0), half(3.2 / 255.0), maxDiffY);
             return mix(rawY, (y0 + y1) * half(0.5), wY);
+        }
+        inline half debandHDR10Luma(
+            texture2d<half, access::sample> lumaTex,
+            float2 uv, float2 px, float4 clampRect, half rawY
+        ) {
+            float2 texStep = 1.0f / float2(lumaTex.get_width(), lumaTex.get_height());
+            return debandHDR10LumaWithStep(lumaTex, uv, px, clampRect, texStep, rawY, false);
         }
         inline half3 sampleSource(
             texture2d<half, access::sample> primaryTex,
@@ -1648,6 +1725,7 @@ final class PreviewImageRenderer {
             uint hdrMode = motionFlags & 3u;
             bool hudDehalo = (motionFlags & 8u) != 0u;
             bool safeFinite = (motionFlags & 16u) != 0u;
+            bool strictFB = (motionFlags & 32u) != 0u;
             bool lowStatic = false;
             if (weights.y > 0.5f) {
                 half3 la = previewLowBlur(lowA, lowAChroma, uv, hdrMode);
@@ -1832,17 +1910,27 @@ final class PreviewImageRenderer {
                 half2 rawBA = motion.sample(previewNearestSampler, uvB).rg;
                 float2 vABatA = float2(rawAB) * fwdScale;
                 float2 vBAatB = float2(rawBA);
-                float fbThresh = max(2.5f, 0.25f * length(bestV));
-                if (previewIsFiniteMotion(rawAB, vABatA, safeFinite) && bestErrA > bestErrB + half(0.005)) {
-                    float fbA = length(vABatA + bestV);
-                    if (fbA > fbThresh) {
-                        wA *= smoothstep(half(fbThresh * 2.0f), half(fbThresh), half(fbA));
-                    }
+                float bestMag = length(bestV);
+                float fbThresh = max(2.5f, 0.25f * bestMag);
+                bool validAB = previewIsFiniteMotion(rawAB, vABatA, safeFinite);
+                bool validBA = previewIsFiniteMotion(rawBA, vBAatB, safeFinite);
+                float fbA = validAB ? length(vABatA + bestV) : 0.0f;
+                float fbB = validBA ? length(vBAatB - bestV) : 0.0f;
+                bool asymmetricA = validAB && bestErrA > bestErrB + half(0.005);
+                bool asymmetricB = validBA && bestErrB > bestErrA + half(0.005);
+                if (asymmetricA && fbA > fbThresh) {
+                    wA *= smoothstep(half(fbThresh * 2.0f), half(fbThresh), half(fbA));
                 }
-                if (previewIsFiniteMotion(rawBA, vBAatB, safeFinite) && bestErrB > bestErrA + half(0.005)) {
-                    float fbB = length(vBAatB - bestV);
-                    if (fbB > fbThresh) {
-                        wB *= smoothstep(half(fbThresh * 2.0f), half(fbThresh), half(fbB));
+                if (asymmetricB && fbB > fbThresh) {
+                    wB *= smoothstep(half(fbThresh * 2.0f), half(fbThresh), half(fbB));
+                }
+                if (strictFB && validAB && validBA) {
+                    float strictThresh = max(3.0f, 0.28f * bestMag);
+                    float fbMin = min(fbA, fbB);
+                    if (fbMin > strictThresh) {
+                        half bilateralDecay = smoothstep(half(strictThresh * 2.0f), half(strictThresh), half(fbMin));
+                        wA *= bilateralDecay;
+                        wB *= bilateralDecay;
                     }
                 }
             }
@@ -1873,6 +1961,7 @@ final class PreviewImageRenderer {
             uint postFlags = uint(u.post.y + 0.5f);
             bool bilateralChroma = (postFlags & 1u) != 0u;
             bool hdr10Deband = (postFlags & 2u) != 0u;
+            bool preDetailHDRDeband = (postFlags & 4u) != 0u;
             if (u.split.x > 0.5f && px.x < u.split.y) {
                 half3 orig = sampleSource(aTex, aChroma, src, px, bilateralChroma, hdr10Deband);
                 if (u.post.x > 0.001f) {
@@ -1915,6 +2004,8 @@ final class PreviewImageRenderer {
             half pairedConfidence = spatialMovingDetail
                 ? smoothstep(half(0.05), half(0.45), min(md.z, md.w)) : half(0.0);
             bool windowAA = u.split.w > 0.5f && src.fitMax.z > 0.0f;
+            float2 srcTexStep = 1.0f / float2(aTex.get_width(), aTex.get_height());
+            bool preDebandActive = hdr10Deband && preDetailHDRDeband && hdrMode >= 1u && !windowAA;
             float srcPixelsPerOutPixel = windowAA ? (float(aTex.get_width()) * src.fitMax.z * 4.0f) : 1.0f;
             half detailScale = windowAA ? half(smoothstep(2.0f, 1.0f, srcPixelsPerOutPixel)) : half(1.0);
             half staticW = half(0.0);
@@ -1926,7 +2017,7 @@ final class PreviewImageRenderer {
                 half dY = (yA - yB) * half(255.0 / 219.0);
                 half2 dCbCr = (caUV - cbUV) * half(255.0 / 224.0);
                 half dR, dG, dB;
-                if (hdrMode >= 2u) {
+                if (hdrMode >= 1u) {
                     dR = dY + half(1.4746) * dCbCr.y;
                     dG = dY + fma(half(-0.57135), dCbCr.y, half(-0.16455) * dCbCr.x);
                     dB = dY + half(1.8814) * dCbCr.x;
@@ -1987,7 +2078,11 @@ final class PreviewImageRenderer {
                             + lowMidTex.sample(previewSampler, uv3).r) * half(0.25);
                 midY = saturate(previewNv12Luma(mLuma));
             } else {
-                midY = saturate(previewNv12Luma(half(previewCatmullRom(lowMidTex, uv, edgeRefine).r)));
+                half midRaw = half(previewCatmullRom(lowMidTex, uv, edgeRefine).r);
+                if (preDebandActive) {
+                    midRaw = debandHDR10LumaWithStep(lowMidTex, uv, px, src.clampRect, srcTexStep, midRaw, true);
+                }
+                midY = saturate(previewNv12Luma(midRaw));
             }
             half midRawY = clamp(fma(midY, half(219.0 / 255.0), half(16.0 / 255.0)), half(16.0 / 255.0), half(235.0 / 255.0));
             half2 midUV = bilateralChroma
@@ -2053,15 +2148,27 @@ final class PreviewImageRenderer {
                     half2 srcAUV = midUV, srcBUV = midUV;
                     half2 hiAUV = half2(0.0), hiBUV = half2(0.0);
                     if (wA > half(0.01)) {
-                        srcAY = saturate(previewNv12Luma(aTex.sample(previewSampler, uvA).r));
-                        baseAY = saturate(previewNv12Luma(lowATex.sample(previewSampler, uvA).r));
+                        half rawAY = aTex.sample(previewSampler, uvA).r;
+                        half rawBaseAY = lowATex.sample(previewSampler, uvA).r;
+                        if (preDebandActive) {
+                            rawAY = debandHDR10LumaWithStep(aTex, uvA, px, src.clampRect, srcTexStep, rawAY, false);
+                            rawBaseAY = debandHDR10LumaWithStep(lowATex, uvA, px, src.clampRect, srcTexStep, rawBaseAY, true);
+                        }
+                        srcAY = saturate(previewNv12Luma(rawAY));
+                        baseAY = saturate(previewNv12Luma(rawBaseAY));
                         hiAY = srcAY - baseAY;
                         srcAUV = aChroma.sample(previewSampler, uvA + u.offsets.xy).rg;
                         hiAUV = srcAUV - lowAChroma.sample(previewSampler, uvA).rg;
                     }
                     if (wB > half(0.01)) {
-                        srcBY = saturate(previewNv12Luma(bTex.sample(previewSampler, uvB).r));
-                        baseBY = saturate(previewNv12Luma(lowBTex.sample(previewSampler, uvB).r));
+                        half rawBY = bTex.sample(previewSampler, uvB).r;
+                        half rawBaseBY = lowBTex.sample(previewSampler, uvB).r;
+                        if (preDebandActive) {
+                            rawBY = debandHDR10LumaWithStep(bTex, uvB, px, src.clampRect, srcTexStep, rawBY, false);
+                            rawBaseBY = debandHDR10LumaWithStep(lowBTex, uvB, px, src.clampRect, srcTexStep, rawBaseBY, true);
+                        }
+                        srcBY = saturate(previewNv12Luma(rawBY));
+                        baseBY = saturate(previewNv12Luma(rawBaseBY));
                         hiBY = srcBY - baseBY;
                         srcBUV = bChroma.sample(previewSampler, uvB + u.offsets.zw).rg;
                         hiBUV = srcBUV - lowBChroma.sample(previewSampler, uvB).rg;
@@ -2139,7 +2246,11 @@ final class PreviewImageRenderer {
                 y = mix(y, alignedY, alignedWeight);
             }
             if (staticW > half(0.001)) {
-                y = mix(y, saturate(previewNv12Luma(mix(yA, yB, tHalf))), staticW);
+                half rawStaticMixY = mix(yA, yB, tHalf);
+                if (preDebandActive) {
+                    rawStaticMixY = debandHDR10LumaWithStep(aTex, uv, px, src.clampRect, srcTexStep, rawStaticMixY, false);
+                }
+                y = mix(y, saturate(previewNv12Luma(rawStaticMixY)), staticW);
                 outChroma = mix(outChroma, mix(caUV, cbUV, tHalf), staticW);
             }
             if (rcasStrength > half(0.001)) {
@@ -2180,7 +2291,7 @@ final class PreviewImageRenderer {
                     y, saturate(y + (rN - rC)), saturate(y + (rS - rC)),
                     saturate(y + (rE - rC)), saturate(y + (rW - rC)), rcasStrength);
             }
-            if (hdr10Deband && hdrMode >= 1u && !windowAA) {
+            if (hdr10Deband && !preDetailHDRDeband && hdrMode >= 1u && !windowAA) {
                 half rawOutY = clamp(fma(y, half(219.0 / 255.0), half(16.0 / 255.0)), half(16.0 / 255.0), half(235.0 / 255.0));
                 rawOutY = debandHDR10Luma(lowMidTex, uv, px, src.clampRect, rawOutY);
                 y = saturate(previewNv12Luma(rawOutY));

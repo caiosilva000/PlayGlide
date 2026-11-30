@@ -72,7 +72,9 @@ struct ProcessingPlan: Sendable, Equatable {
                     backend = .opticalFlow
                 } else if lowLatencyFits {
                     backend = .lowLatency
-                } else if multiplier == 2 && (size == InputPreset.qhd1440.size || fourK) {
+                } else if multiplier == 2 && size.width >= 64 && size.height >= 64 && size.width.isMultiple(of: 2)
+                    && size.height.isMultiple(of: 2)
+                {
                     backend = .opticalFlow
                 } else {
                     backend = .frameRateConversion
@@ -115,6 +117,12 @@ actor FrameProcessor: VideoProcessingStage {
         ProcessInfo.processInfo.environment["PLAYGLIDE_WINDOW_HYBRID"] != "0"
     }
 
+    /// Enable `HybridInterpolator` for <=1080p 2× inputs (`⌘1` 1:1 zero-copy hybrid + `⌘2` 720p ANE SRAM fast path;
+    /// `PLAYGLIDE_HYBRID_1080P=0` reverts to bare VideoToolbox Low Latency for A/B rollback).
+    static var hybrid1080pEnabled: Bool {
+        ProcessInfo.processInfo.environment["PLAYGLIDE_HYBRID_1080P"] != "0"
+    }
+
     /// Opt-in 60→120 (2×) interpolation on 60 Hz capture formats (`PLAYGLIDE_60_TO_120_ON_60HZ=1`);
     /// default keeps 30↔60 dynamic 1× menu passthrough on 60 Hz formats while 120 Hz capture formats
     /// (1440p120 / 1080p120) run 60→120 and 40→120 automatically.
@@ -131,6 +139,18 @@ actor FrameProcessor: VideoProcessingStage {
             && size.width.isMultiple(of: 2) && size.height.isMultiple(of: 2)
     }
 
+    static func supportsLowLatencyHybrid(
+        size: VideoSize, settings: SessionDraft,
+        hybrid1080pAllowed: Bool = FrameProcessor.hybrid1080pEnabled,
+        windowHybridAllowed: Bool = FrameProcessor.windowHybridEnabled
+    ) -> Bool {
+        hybrid1080pAllowed && settings.backend == .automatic && settings.interpolation == .double
+            && size.width >= 64 && size.height >= 64 && size.width.isMultiple(of: 2)
+            && size.height.isMultiple(of: 2)
+            && (settings.source != .window
+                || supportsWindowHybrid(size: size, settings: settings, windowHybridAllowed: windowHybridAllowed))
+    }
+
     private var settings: SessionDraft
     private let generation: UUID
     private let mailbox: FrameMailbox
@@ -140,6 +160,7 @@ actor FrameProcessor: VideoProcessingStage {
     private let preservesFlowHDR10: Bool
     private let allow120HzCapture: Bool
     private let windowHybridAllowed: Bool
+    private let hybrid1080pAllowed: Bool
     private var usesStableWindowCadence: Bool
     private var plan: ProcessingPlan?
     private var processor: VTFrameProcessor?
@@ -173,7 +194,8 @@ actor FrameProcessor: VideoProcessingStage {
         useUserInteractiveQueue: Bool = PipelineSession.userInteractiveQoSEnabled,
         preservesFlowHDR10: Bool = FlowInterpolator.hdrPassthroughEnabled,
         allow120HzCapture: Bool = CaptureCatalog.allow120HzCaptureEnabled,
-        windowHybridAllowed: Bool = FrameProcessor.windowHybridEnabled
+        windowHybridAllowed: Bool = FrameProcessor.windowHybridEnabled,
+        hybrid1080pAllowed: Bool = FrameProcessor.hybrid1080pEnabled
     ) {
         self.settings = settings
         self.generation = generation
@@ -186,6 +208,7 @@ actor FrameProcessor: VideoProcessingStage {
         self.preservesFlowHDR10 = preservesFlowHDR10
         self.allow120HzCapture = allow120HzCapture
         self.windowHybridAllowed = windowHybridAllowed
+        self.hybrid1080pAllowed = hybrid1080pAllowed
         usesStableWindowCadence = settings.usesStableWindowCadence
     }
 
@@ -206,16 +229,22 @@ actor FrameProcessor: VideoProcessingStage {
         sourcePool = nil
         let windowHybrid2x = Self.supportsWindowHybrid(
             size: size, settings: settings, windowHybridAllowed: windowHybridAllowed)
+        let lowLatencyHybrid2x =
+            plan.backend == .lowLatency
+            && Self.supportsLowLatencyHybrid(
+                size: size, settings: settings, hybrid1080pAllowed: hybrid1080pAllowed,
+                windowHybridAllowed: windowHybridAllowed)
         let hybrid2x =
-            plan.backend == .opticalFlow && plan.multiplier == 2 && hybridAllowed && settings.backend == .automatic
-            && (settings.source != .window || windowHybrid2x)
+            (plan.backend == .opticalFlow || lowLatencyHybrid2x) && plan.multiplier == 2 && hybridAllowed
+            && settings.backend == .automatic && (settings.source != .window || windowHybrid2x)
         let hybridHighRefresh =
             plan.backend == .frameRateConversion && (plan.multiplier == 3 || plan.multiplier == 4) && hybridAllowed
             && settings.backend == .automatic && settings.source != .window
             && (size == InputPreset.uhd4K.size || size == InputPreset.qhd1440.size)
         if hybrid2x || hybridHighRefresh,
             let low = HybridInterpolator.lowSize(
-                for: size, maxHeight: plan.multiplier >= 3 ? 720 : settings.hybridQuality.maxLowHeight)
+                for: size, maxHeight: plan.multiplier >= 3 ? 720 : settings.hybridQuality.maxLowHeight,
+                allowIdentity: hybrid1080pAllowed && plan.multiplier == 2)
         {
             do {
                 let hybrid = try HybridInterpolator(size: size, low: low, multiplier: plan.multiplier)
@@ -227,8 +256,8 @@ actor FrameProcessor: VideoProcessingStage {
                 }
                 return
             } catch {
-                // Gracefully fall back to native optical flow if an exotic window aspect ratio is rejected by VT.
-                if !windowHybrid2x { throw error }
+                // Gracefully fall back if an exotic aspect ratio is rejected by VT.
+                if !windowHybrid2x && !lowLatencyHybrid2x { throw error }
             }
         }
         if plan.backend == .opticalFlow && plan.multiplier == 2 {

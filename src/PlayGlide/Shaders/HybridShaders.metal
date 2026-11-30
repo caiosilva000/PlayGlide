@@ -240,6 +240,7 @@ kernel void selectMotion(texture2d<half, access::sample> lowA [[texture(0)]],
     uint hdrMode = motionFlags & 3u;
     bool hudDehalo = (motionFlags & 8u) != 0u;
     bool safeFinite = (motionFlags & 16u) != 0u;
+    bool strictFB = (motionFlags & 32u) != 0u;
     bool lowStatic = false;
     if (weights.y > 0.5f) {
         half3 la = lowBlur(lowA, lowAChroma, uv, hdrMode);
@@ -426,17 +427,27 @@ kernel void selectMotion(texture2d<half, access::sample> lowA [[texture(0)]],
         half2 rawBA = motion.sample(nearestSampler, uvB).rg;
         float2 vABatA = float2(rawAB) * fwdScale;
         float2 vBAatB = float2(rawBA);
-        float fbThresh = max(2.5f, 0.25f * length(bestV));
-        if (isFiniteMotion(rawAB, vABatA, safeFinite) && bestErrA > bestErrB + half(0.005)) {
-            float fbA = length(vABatA + bestV);
-            if (fbA > fbThresh) {
-                wA *= smoothstep(half(fbThresh * 2.0f), half(fbThresh), half(fbA));
-            }
+        float bestMag = length(bestV);
+        float fbThresh = max(2.5f, 0.25f * bestMag);
+        bool validAB = isFiniteMotion(rawAB, vABatA, safeFinite);
+        bool validBA = isFiniteMotion(rawBA, vBAatB, safeFinite);
+        float fbA = validAB ? length(vABatA + bestV) : 0.0f;
+        float fbB = validBA ? length(vBAatB - bestV) : 0.0f;
+        bool asymmetricA = validAB && bestErrA > bestErrB + half(0.005);
+        bool asymmetricB = validBA && bestErrB > bestErrA + half(0.005);
+        if (asymmetricA && fbA > fbThresh) {
+            wA *= smoothstep(half(fbThresh * 2.0f), half(fbThresh), half(fbA));
         }
-        if (isFiniteMotion(rawBA, vBAatB, safeFinite) && bestErrB > bestErrA + half(0.005)) {
-            float fbB = length(vBAatB - bestV);
-            if (fbB > fbThresh) {
-                wB *= smoothstep(half(fbThresh * 2.0f), half(fbThresh), half(fbB));
+        if (asymmetricB && fbB > fbThresh) {
+            wB *= smoothstep(half(fbThresh * 2.0f), half(fbThresh), half(fbB));
+        }
+        if (strictFB && validAB && validBA) {
+            float strictThresh = max(3.0f, 0.28f * bestMag);
+            float fbMin = min(fbA, fbB);
+            if (fbMin > strictThresh) {
+                half bilateralDecay = smoothstep(half(strictThresh * 2.0f), half(strictThresh), half(fbMin));
+                wA *= bilateralDecay;
+                wB *= bilateralDecay;
             }
         }
     }

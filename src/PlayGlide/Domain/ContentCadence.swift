@@ -476,8 +476,9 @@ struct ContentCadence: Sendable {
                     recentContentTickGaps.count == Self.sixtyToThirtyConfirmationThreshold
                     && (expectedTicks - 1...expectedTicks + 2).contains(recentContentTickGaps.reduce(0, +))
                     && recentContentTickGaps.count(where: { $0 > 1 }) > Self.sixtyToThirtyConfirmationThreshold / 2
-                if isTwoTick && (observedThirty
-                    || (pendingThirtySlipTicks == 0 && pendingThirtyConfirmation + 1 >= requiredConfirmations))
+                if isTwoTick
+                    && (observedThirty
+                        || (pendingThirtySlipTicks == 0 && pendingThirtyConfirmation + 1 >= requiredConfirmations))
                 {
                     pendingThirtyConfirmation = 0
                     pendingThirtySlipTicks = 0
