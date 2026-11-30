@@ -31,8 +31,8 @@ Play in a window, expanded viewport, or unobstructed fullscreen with **2× real-
       <p>Turns 30 fps console gameplay into a smooth 60 fps preview. Even when a capture card delivers 30 fps games inside a 60 Hz or 59.94 Hz signal, PlayGlide detects repeated frames, compensates for USB burst slips, and passes native 60 fps menus or gameplay straight through automatically.</p>
     </td>
     <td width="50%" valign="top">
-      <h3>Hybrid 1440p / 4K Pipeline</h3>
-      <p>Keeps original frames at full native resolution while pairing VideoToolbox low-latency interpolation with concurrent media-engine motion estimation. Static HUDs and crisp UI text stay native and flicker-free, with HUD dehalo protection and confidence-modulated CAS sharpening.</p>
+      <h3>Hybrid 1080p / 1440p / 4K Pipeline</h3>
+      <p>Keeps original frames at full native resolution across 1080p, 1440p, and 4K while pairing VideoToolbox low-latency interpolation with concurrent media-engine motion estimation and forward-backward occlusion checks. Static HUDs and crisp UI text stay native and flicker-free, with anti-ringing, HUD dehalo protection, and confidence-modulated CAS sharpening.</p>
     </td>
   </tr>
   <tr>
@@ -172,7 +172,7 @@ PlayGlide/
 ### Prerequisites
 
 - **Apple silicon Mac** running **macOS 27** or later
-- **Xcode 27** or later with the **macOS 27 SDK** (and Metal Toolchain for precompiling `default.metallib`)
+- **Xcode 27** or later with the **macOS 27 SDK** (optional Metal Toolchain to precompile `default.metallib`; bundled `.metal` shaders are used automatically as fallback)
 
 ### Build with Xcode
 
