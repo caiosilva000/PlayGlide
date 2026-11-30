@@ -21,6 +21,32 @@ targets:
       - path: src/PlayGlide
         excludes:
           - Shaders
+      - path: src/PlayGlide/Shaders
+        type: folder
+        buildPhase: resources
+    postBuildScripts:
+      - name: Compile Precompiled Metal Library
+        basedOnDependencyAnalysis: false
+        inputFiles:
+          - $(SRCROOT)/src/PlayGlide/Shaders/FlowShaders.metal
+          - $(SRCROOT)/src/PlayGlide/Shaders/HybridShaders.metal
+          - $(SRCROOT)/src/PlayGlide/Shaders/PreviewShaders.metal
+        outputFiles:
+          - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/default.metallib
+        script: |
+          set -euo pipefail
+          out="${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/default.metallib"
+          mkdir -p "$(dirname "$out")"
+          if /usr/bin/xcrun --sdk macosx metal --version >/dev/null 2>&1; then
+            /usr/bin/xcrun --sdk macosx metal -std=metal3.1 -mmacosx-version-min=15.0 -O2 \
+              -o "$out" \
+              "${SRCROOT}/src/PlayGlide/Shaders/FlowShaders.metal" \
+              "${SRCROOT}/src/PlayGlide/Shaders/HybridShaders.metal" \
+              "${SRCROOT}/src/PlayGlide/Shaders/PreviewShaders.metal"
+          else
+            rm -f "$out"
+            echo "note: Metal Toolchain not installed; using bundled .metal runtime shader fallback."
+          fi
     info:
       path: config/Info.plist
       properties:

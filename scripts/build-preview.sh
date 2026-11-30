@@ -50,6 +50,11 @@ if [[ -d "$iconset_source" ]]; then
     /usr/bin/plutil -replace CFBundleIconFile -string AppIcon "$preview_info"
 fi
 
+# Bundle runtime .metal shader sources so MetalLibraryLoader always has a single-source-of-truth fallback
+# when Metal Toolchain is absent or PLAYGLIDE_PRECOMPILED_METALLIB=0 is set.
+mkdir -p "$preview_app/Contents/Resources/Shaders"
+cp "$repo_root/src/PlayGlide/Shaders"/*.metal "$preview_app/Contents/Resources/Shaders/"
+
 # Precompile Metal shaders into default.metallib when the Metal Toolchain component is installed.
 if /usr/bin/xcrun --sdk macosx metal --version >/dev/null 2>&1; then
     metal_sources=()

@@ -24,6 +24,7 @@
 		5EDBC9CCD4219C0196FE5FF2 /* Metal.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 49C2EBD5129E4225F9B610CC /* Metal.framework */; };
 		5FBA7A4A89DD7549B667C36E /* PerformanceHold.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5174E1AFD3965970FD29135 /* PerformanceHold.swift */; };
 		7A0FA20040EF3E59E98A56C8 /* PlayGlideApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 84DC34E118F6D3D5814550BC /* PlayGlideApp.swift */; };
+		7A5017A38F7A048F470A72EC /* Shaders in Resources */ = {isa = PBXBuildFile; fileRef = 12825E0B0E150A3B4781231F /* Shaders */; };
 		7DBE5001C9E4B613C70ABF64 /* WorkspaceModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A8D6704D17678C6D012D2CDC /* WorkspaceModel.swift */; };
 		7E12CB01CDD1C7C87859F261 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 904CCB5C61762D1FA807F0FE /* Assets.xcassets */; };
 		8531198D7AFCF581B3383EA8 /* InfoPlist.strings in Resources */ = {isa = PBXBuildFile; fileRef = C877720D9EA9E49893A7C79C /* InfoPlist.strings */; };
@@ -49,6 +50,7 @@
 		02463504C0BC5EE1C8040144 /* FrameMailbox.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FrameMailbox.swift; sourceTree = "<group>"; };
 		0B2CE0DABCB6CD50C1651DB3 /* WorkspaceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceView.swift; sourceTree = "<group>"; };
 		0C029EDCF94380D180F8ACF9 /* VideoFrame.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VideoFrame.swift; sourceTree = "<group>"; };
+		12825E0B0E150A3B4781231F /* Shaders */ = {isa = PBXFileReference; lastKnownFileType = folder; name = Shaders; path = src/PlayGlide/Shaders; sourceTree = SOURCE_ROOT; };
 		16E2C23BCCDB2CFCFF40E8C7 /* ContentCadence.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentCadence.swift; sourceTree = "<group>"; };
 		22BFED8486CA93DFC57EBF5B /* SessionInspector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionInspector.swift; sourceTree = "<group>"; };
 		325A6306576FAE8C9B289502 /* ScreenCaptureKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = ScreenCaptureKit.framework; path = System/Library/Frameworks/ScreenCaptureKit.framework; sourceTree = SDKROOT; };
@@ -140,6 +142,7 @@
 		2184433DF66362C9CCB872CC /* PlayGlide */ = {
 			isa = PBXGroup;
 			children = (
+				12825E0B0E150A3B4781231F /* Shaders */,
 				0331EEDED3BEDED7782FDA31 /* App */,
 				EFC8D92475A575EFD38C4F8D /* Capture */,
 				3B34AFD7CA87E3C01D00E614 /* Domain */,
@@ -263,6 +266,7 @@
 				A6C4B93775C39DAB6526F46A /* Sources */,
 				EFDA0C4253A693ADA567723B /* Resources */,
 				A0574615FA68272EE3D3B039 /* Frameworks */,
+				3281DF2038C5BB2F2407704C /* Compile Precompiled Metal Library */,
 			);
 			buildRules = (
 			);
@@ -316,10 +320,37 @@
 			files = (
 				7E12CB01CDD1C7C87859F261 /* Assets.xcassets in Resources */,
 				8531198D7AFCF581B3383EA8 /* InfoPlist.strings in Resources */,
+				7A5017A38F7A048F470A72EC /* Shaders in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		3281DF2038C5BB2F2407704C /* Compile Precompiled Metal Library */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+				"$(SRCROOT)/src/PlayGlide/Shaders/FlowShaders.metal",
+				"$(SRCROOT)/src/PlayGlide/Shaders/HybridShaders.metal",
+				"$(SRCROOT)/src/PlayGlide/Shaders/PreviewShaders.metal",
+			);
+			name = "Compile Precompiled Metal Library";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/default.metallib",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -euo pipefail\nout=\"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/default.metallib\"\nmkdir -p \"$(dirname \"$out\")\"\nif /usr/bin/xcrun --sdk macosx metal --version >/dev/null 2>&1; then\n  /usr/bin/xcrun --sdk macosx metal -std=metal3.1 -mmacosx-version-min=15.0 -O2 \\\n    -o \"$out\" \\\n    \"${SRCROOT}/src/PlayGlide/Shaders/FlowShaders.metal\" \\\n    \"${SRCROOT}/src/PlayGlide/Shaders/HybridShaders.metal\" \\\n    \"${SRCROOT}/src/PlayGlide/Shaders/PreviewShaders.metal\"\nelse\n  rm -f \"$out\"\n  echo \"note: Metal Toolchain not installed; using bundled .metal runtime shader fallback.\"\nfi\n";
+		};
+/* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
 		A6C4B93775C39DAB6526F46A /* Sources */ = {

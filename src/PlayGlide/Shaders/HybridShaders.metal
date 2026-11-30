@@ -17,15 +17,6 @@ inline half3 nv12FromY(half y, half2 chroma) {
         fma(half(-0.468124), cbcr.y, fma(half(-0.187324), cbcr.x, y)),
         fma(half(1.8556), cbcr.x, y)));
 }
-inline half3 nv12Color(half luma, half2 chroma) {
-    return nv12FromY(nv12Luma(luma), chroma);
-}
-inline half3 sourceColor(texture2d<half, access::sample> image, texture2d<half, access::sample> chroma,
-                         float2 uv, float2 offset) {
-    half3 value = image.sample(linearSampler, uv).rgb;
-    if (!nv12) return value;
-    return nv12Color(value.r, chroma.sample(linearSampler, uv + offset).rg);
-}
 inline half3 decodeLowYCbCr(half y, half2 cbcr, uint hdrMode) {
     if (hdrMode == 3u) {
         // Strict ITU-R BT.2100 / BT.2020 non-constant-luminance PQ decode without chroma boost or gamma crush.
@@ -57,6 +48,17 @@ inline half3 decodeLowYCbCr(half y, half2 cbcr, uint hdrMode) {
         fma(half(1.5748), cbcr.y, y),
         fma(half(-0.468124), cbcr.y, fma(half(-0.187324), cbcr.x, y)),
         fma(half(1.8556), cbcr.x, y)));
+}
+inline half3 nv12Color(half luma, half2 chroma, uint hdrMode = 0u) {
+    if (hdrMode == 0u) return nv12FromY(nv12Luma(luma), chroma);
+    half2 cbcr = fma(chroma, half(255.0 / 224.0), half(-128.0 / 224.0));
+    return decodeLowYCbCr(nv12Luma(luma), cbcr, hdrMode);
+}
+inline half3 sourceColor(texture2d<half, access::sample> image, texture2d<half, access::sample> chroma,
+                         float2 uv, float2 offset, uint hdrMode = 0u) {
+    half3 value = image.sample(linearSampler, uv).rgb;
+    if (!nv12) return value;
+    return nv12Color(value.r, chroma.sample(linearSampler, uv + offset).rg, hdrMode);
 }
 // Low-frequency color over about three downscaled pixels; ignores moire that VT adds to fine detail.
 inline half3 lowBlur(texture2d<half, access::sample> luma, texture2d<half, access::sample> chroma,
@@ -173,7 +175,7 @@ kernel void shrinkChroma(texture2d<half, access::sample> source [[texture(0)]],
                  + source.sample(linearSampler, uv + float2(o.x, o.y)).rg) * half(0.5) * half(0.5);
     output.write(half4(value, half(0.0), half(0.0)), gid);
 }
-// Catmull-Rom from nine bilinear taps.
+// Catmull-Rom from nine bilinear taps with 2x2 neighborhood anti-ringing clamp.
 inline float4 catmullRom(texture2d<half, access::sample> image, float2 uv) {
     float2 size = float2(image.get_width(), image.get_height());
     float2 position = uv * size;
@@ -194,6 +196,15 @@ inline float4 catmullRom(texture2d<half, access::sample> image, float2 uv) {
     result += float4(image.sample(linearSampler, float2(p0.x, p3.y))) * w0.x * w3.y;
     result += float4(image.sample(linearSampler, float2(p12.x, p3.y))) * w12.x * w3.y;
     result += float4(image.sample(linearSampler, float2(p3.x, p3.y))) * w3.x * w3.y;
+    float2 c00 = center / size;
+    float2 c11 = (center + 1.0f) / size;
+    float s00 = float(image.sample(nearestSampler, float2(c00.x, c00.y)).r);
+    float s10 = float(image.sample(nearestSampler, float2(c11.x, c00.y)).r);
+    float s01 = float(image.sample(nearestSampler, float2(c00.x, c11.y)).r);
+    float s11 = float(image.sample(nearestSampler, float2(c11.x, c11.y)).r);
+    float lo = min(min(s00, s10), min(s01, s11));
+    float hi = max(max(s00, s10), max(s01, s11));
+    result.r = clamp(result.r, lo, hi);
     return result;
 }
 // Edge-aware weighted 5-tap patch mismatch so cross taps across a sharp object silhouette
@@ -490,7 +501,8 @@ kernel void merge(texture2d<half, access::sample> a [[texture(0)]],
     half staticW = half(0.0);
     half3 staticColor = half3(0.0);
     if (lowStatic) {
-        half3 ca = sourceColor(a, aChroma, uv, offsets.xy), cb = sourceColor(b, bChroma, uv, offsets.zw);
+        half3 ca = sourceColor(a, aChroma, uv, offsets.xy, hdrMode);
+        half3 cb = sourceColor(b, bChroma, uv, offsets.zw, hdrMode);
         if (length(ca - cb) < half(0.014)) {
             half release = iconEnvelope
                 ? iconEnvelopeRelease(lowA, lowAChroma, lowB, lowBChroma, lowMid, lowMidChroma, uv)
@@ -505,7 +517,7 @@ kernel void merge(texture2d<half, access::sample> a [[texture(0)]],
     }
     half midRawY = half(catmullRom(lowMid, uv).r);
     half2 midUV = lowMidChroma.sample(linearSampler, uv).rg;
-    half3 midpoint = nv12Color(midRawY, midUV);
+    half3 midpoint = nv12Color(midRawY, midUV, hdrMode);
     half3 color = midpoint;
     half motionConf = half(0.0);
     if (hasMotion) {
@@ -519,15 +531,15 @@ kernel void merge(texture2d<half, access::sample> a [[texture(0)]],
             half3 srcA = midpoint, srcB = midpoint;
             half3 hiA = half3(0.0), hiB = half3(0.0);
             if (wA > half(0.01)) {
-                srcA = sourceColor(a, aChroma, uvA, offsets.xy);
+                srcA = sourceColor(a, aChroma, uvA, offsets.xy, hdrMode);
                 half3 baseA = nv12Color(
-                    lowA.sample(linearSampler, uvA).r, lowAChroma.sample(linearSampler, uvA).rg);
+                    lowA.sample(linearSampler, uvA).r, lowAChroma.sample(linearSampler, uvA).rg, hdrMode);
                 hiA = srcA - baseA;
             }
             if (wB > half(0.01)) {
-                srcB = sourceColor(b, bChroma, uvB, offsets.zw);
+                srcB = sourceColor(b, bChroma, uvB, offsets.zw, hdrMode);
                 half3 baseB = nv12Color(
-                    lowB.sample(linearSampler, uvB).r, lowBChroma.sample(linearSampler, uvB).rg);
+                    lowB.sample(linearSampler, uvB).r, lowBChroma.sample(linearSampler, uvB).rg, hdrMode);
                 hiB = srcB - baseB;
             }
             half wa = half(1.0 - t) * wA;
@@ -542,7 +554,8 @@ kernel void merge(texture2d<half, access::sample> a [[texture(0)]],
     }
     if (weights.z > 0.001f) {
         float2 s = 0.75f / float2(lowMid.get_width(), lowMid.get_height());
-        half y = dot(color, half3(0.2126, 0.7152, 0.0722));
+        half3 lumaW = hdrMode >= 1u ? half3(0.2627, 0.6780, 0.0593) : half3(0.2126, 0.7152, 0.0722);
+        half y = dot(color, lumaW);
         half n = saturate(nv12Luma(lowMid.sample(linearSampler, uv + float2(0.0f, -s.y)).r));
         half so = saturate(nv12Luma(lowMid.sample(linearSampler, uv + float2(0.0f, s.y)).r));
         half e = saturate(nv12Luma(lowMid.sample(linearSampler, uv + float2(s.x, 0.0f)).r));
@@ -723,17 +736,20 @@ kernel void mergeNV12Out(texture2d<half, access::sample> a [[texture(0)]],
         catY[1] = saturate(fma(c0, rowR[0], fma(c1, rowR[1], fma(c2, rowR[2], c3 * rowR[3]))));
         catY[2] = saturate(fma(c3, rowL[1], fma(c2, rowL[2], fma(c1, rowL[3], c0 * rowL[4]))));
         catY[3] = saturate(fma(c3, rowR[1], fma(c2, rowR[2], fma(c1, rowR[3], c0 * rowR[4]))));
-        if (weights.z > 0.001f) {
-            t00 = saturate(midTile[ly - 1][lx - 1]);
-            t01 = saturate(midTile[ly - 1][lx]);
-            t02 = saturate(midTile[ly - 1][lx + 1]);
-            t10 = saturate(midTile[ly][lx - 1]);
-            t11 = saturate(midTile[ly][lx]);
-            t12 = saturate(midTile[ly][lx + 1]);
-            t20 = saturate(midTile[ly + 1][lx - 1]);
-            t21 = saturate(midTile[ly + 1][lx]);
-            t22 = saturate(midTile[ly + 1][lx + 1]);
-        }
+        t00 = saturate(midTile[ly - 1][lx - 1]);
+        t01 = saturate(midTile[ly - 1][lx]);
+        t02 = saturate(midTile[ly - 1][lx + 1]);
+        t10 = saturate(midTile[ly][lx - 1]);
+        t11 = saturate(midTile[ly][lx]);
+        t12 = saturate(midTile[ly][lx + 1]);
+        t20 = saturate(midTile[ly + 1][lx - 1]);
+        t21 = saturate(midTile[ly + 1][lx]);
+        t22 = saturate(midTile[ly + 1][lx + 1]);
+        // 2x2 neighborhood anti-ringing clamp from the threadgroup SRAM tile (zero extra fetches).
+        catY[0] = clamp(catY[0], min(min(t00, t01), min(t10, t11)), max(max(t00, t01), max(t10, t11)));
+        catY[1] = clamp(catY[1], min(min(t01, t02), min(t11, t12)), max(max(t01, t02), max(t11, t12)));
+        catY[2] = clamp(catY[2], min(min(t10, t11), min(t20, t21)), max(max(t10, t11), max(t20, t21)));
+        catY[3] = clamp(catY[3], min(min(t11, t12), min(t21, t22)), max(max(t11, t12), max(t21, t22)));
     }
     float2 casStep = 0.75f / float2(lowMid.get_width(), lowMid.get_height());
     half staticWeightSum = half(0.0);
