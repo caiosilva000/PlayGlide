@@ -67,6 +67,7 @@ final class PixelConverter {
     static let rec709 = CGColorSpace(name: CGColorSpace.itur_709)!
     static let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
     static let itur2100PQ = CGColorSpace(name: CGColorSpace.itur_2100_PQ)!
+    static let extendedLinearITUR2020 = CGColorSpace(name: CGColorSpace.extendedLinearITUR_2020)!
     static let rec2020 = CGColorSpace(name: CGColorSpace.itur_2020)!
 
     init() {

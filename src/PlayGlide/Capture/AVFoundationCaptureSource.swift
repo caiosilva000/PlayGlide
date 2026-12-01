@@ -787,9 +787,15 @@ private final class CaptureDelegate: NSObject, AVCaptureVideoDataOutputSampleBuf
                     CVBufferCopyAttachment($0, kCVImageBufferTransferFunctionKey, nil) as? String
                 }
                 let time = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+                let pixelFormat = buffer.map { CVPixelBufferGetPixelFormatType($0) }
+                let reliableHDRMeta =
+                    pixelFormat.map {
+                        CaptureSampleGate.carriesReliableHDRTransferMetadata(pixelFormat: $0)
+                    } ?? false
                 let decision = gate.evaluate(
                     hasImage: buffer != nil, size: size, transferFunction: transfer, timestampValid: time.isNumeric,
-                    allowsHDR: colorMode != .sdrRec709, requiresHDR: colorMode == .hdr10PQ)
+                    allowsHDR: colorMode != .sdrRec709, requiresHDR: colorMode == .hdr10PQ,
+                    reliableHDRTransferMetadata: reliableHDRMeta)
                 switch decision {
                 case .dropTransient(let hdr, let warning):
                     sequence += 1

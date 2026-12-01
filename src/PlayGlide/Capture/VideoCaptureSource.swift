@@ -216,9 +216,25 @@ struct CaptureSampleGate: Sendable {
 
     private(set) var lastObservedSize: VideoSize?
 
+    /// Standard 8-bit UVC capture formats (`420v`, `420f`, `2vuy`, `yuvs`) hardcode Rec.709 / SMPTE 240M
+    /// transfer metadata on macOS even when carrying raw HDR10 PQ passthrough (e.g. Elgato 4K X `420v`).
+    /// Only 10-bit+ capture surfaces carry trustworthy SDR-vs-PQ transfer tags when the user explicitly
+    /// locks `colorMode == .hdr10PQ`.
+    static func carriesReliableHDRTransferMetadata(pixelFormat: UInt32) -> Bool {
+        switch pixelFormat {
+        case 0x3432_3076,  // 420v (8-bit NV12 video range)
+            0x3432_3066,  // 420f (8-bit NV12 full range)
+            0x3276_7579,  // 2vuy (8-bit 4:2:2 UYVY)
+            0x7975_7673:  // yuvs (8-bit 4:2:2 YUY2)
+            return false
+        default:
+            return true
+        }
+    }
+
     mutating func evaluate(
         hasImage: Bool, size: VideoSize?, transferFunction: String?, timestampValid: Bool,
-        allowsHDR: Bool = false, requiresHDR: Bool = false
+        allowsHDR: Bool = false, requiresHDR: Bool = false, reliableHDRTransferMetadata: Bool = true
     ) -> Decision {
         guard hasImage, let size else {
             return .dropTransient(hdr: false, warning: nil)
@@ -240,7 +256,7 @@ struct CaptureSampleGate: Sendable {
         let rehandshaked = lastObservedSize != nil && lastObservedSize != size
         lastObservedSize = size
         let mismatchWarning: AppText? =
-            if requiresHDR, let transferFunction, !isPQOrHLG,
+            if requiresHDR, reliableHDRTransferMetadata, let transferFunction, !isPQOrHLG,
                 transferFunction == "ITU_R_709_2" || transferFunction == "IEC_sRGB"
                     || transferFunction == "SMPTE_240M_1995"
             {

@@ -20,6 +20,12 @@
 
 창 모드, 창 내 확장 뷰포트, 또는 방해 요소 없는 전체 화면으로 플레이하며 **2× 실시간 프레임 보간(30 → 60 fps)**, **HDR10(BT.2020 PQ)** 미리보기, **MetalFX Spatial** 업스케일링, 그리고 **화면 표시 시점에 동기화된 HDMI 오디오**를 경험해 보세요.
 
+<p align="center">
+  <img src="assets/preview.png" alt="PlayGlide 4K HDR10 2× 실시간 프레임 보간 작업 공간" width="100%" />
+  <br />
+  <sub><em>Apple Silicon + Elgato 4K X 4K HDR10 실기 캡처 — 30 → 60 fps 실시간 보간, 하단 라이브 상태 바, 표시 시점 동기화 HDMI 오디오.</em></sub>
+</p>
+
 ---
 
 ## 주요 기능

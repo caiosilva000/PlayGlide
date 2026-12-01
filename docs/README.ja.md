@@ -20,6 +20,12 @@
 
 ウィンドウ表示、ウィンドウ内最大化、または邪魔な UI のないフルスクリーンでプレイでき、**2× リアルタイムフレーム補間（30 → 60 fps）**、**HDR10（BT.2020 PQ）** プレビュー、**MetalFX Spatial** アップスケーリング、そして**フレーム表示時刻に同期した HDMI 音声再生**を備えています。
 
+<p align="center">
+  <img src="assets/preview.png" alt="PlayGlide 4K HDR10 2× リアルタイムフレーム補間ワークスペース" width="100%" />
+  <br />
+  <sub><em>Apple シリコン + Elgato 4K X による 4K HDR10 実機キャプチャ — 30 → 60 fps リアルタイム補間、下部ライブステータスバー、表示時刻同期 HDMI 音声。</em></sub>
+</p>
+
 ---
 
 ## 主な機能

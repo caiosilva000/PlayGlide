@@ -96,7 +96,46 @@ static inline half3 decodeBT2020PQToSRGB(half3 pqRGB) {
     float3 high = fma(1.055f, pow(lin709, float3(1.0f / 2.4f)), -0.055f);
     return half3(saturate(select(high, low, lin709 <= 0.0031308f)));
 }
+static inline half3 encodeSDRToLinearBT2020(half3 rgb, bool fromRec709) {
+    float3 v = clamp(float3(rgb), 0.0f, 1.0f);
+    float3 lin709;
+    if (fromRec709) {
+        lin709 = pow(v, float3(2.4f));
+    } else {
+        float3 low = v * (1.0f / 12.92f);
+        float3 high = pow((v + 0.055f) * (1.0f / 1.055f), float3(2.4f));
+        lin709 = select(high, low, v <= 0.04045f);
+    }
+    // ITU-R BT.2087 Rec.709 -> BT.2020 linear primaries normalized to 100-nit diffuse white (1.0 = 100 nits).
+    float3 lin2020 = float3(
+        dot(lin709, float3(0.6274039f, 0.3292830f, 0.0433131f)),
+        dot(lin709, float3(0.0690973f, 0.9195404f, 0.0113623f)),
+        dot(lin709, float3(0.0163914f, 0.0880133f, 0.8955953f)));
+    return half3(max(lin2020, 0.0f));
+}
+static inline half3 decodeBT2020PQToLinear100(half3 pqRGB) {
+    float3 v = clamp(float3(pqRGB), 0.0f, 1.0f);
+    constexpr float invM1 = 1.0f / 0.1593017578125f;
+    constexpr float invM2 = 1.0f / 78.84375f;
+    constexpr float c1 = 0.8359375f;
+    constexpr float c2 = 18.8515625f;
+    constexpr float c3 = 18.6875f;
+    float3 p = pow(v, float3(invM2));
+    float3 num = max(p - c1, 0.0f);
+    float3 den = max(c2 - c3 * p, 1e-6f);
+    // ST.2084 EOTF normalized to CAEDRMetadata opticalOutputScale = 100 nits (1.0 = 100 nits, 10.0 = 1000 nits).
+    return half3(min(pow(num / den, float3(invM1)) * 100.0f, float3(100.0f)));
+}
 static inline half3 finalizePreviewColor(half3 rgb, float colorMode) {
+    if (colorMode > 6.5f) {
+        return encodeSDRToLinearBT2020(rgb, true);
+    }
+    if (colorMode > 5.5f) {
+        return encodeSDRToLinearBT2020(rgb, false);
+    }
+    if (colorMode > 4.5f) {
+        return decodeBT2020PQToLinear100(rgb);
+    }
     if (colorMode > 3.5f) {
         return decodeBT2020PQToSRGB(rgb);
     }
@@ -334,7 +373,7 @@ fragment half4 previewFragment(
     half3 rgb = useOriginal
         ? sampleSource(originalTex, originalChroma, activeSrc, px, bilateralChroma, hdr10Deband)
         : sampleSource(primaryTex, primaryChroma, activeSrc, px, bilateralChroma, hdr10Deband);
-    if (uniforms.post.x > 0.001f
+    if (uniforms.post.x > 0.001f && activeSrc.flags.y < 4.5f
         && px.x >= activeSrc.fitRect.x && px.x < activeSrc.fitMax.x
         && px.y >= activeSrc.fitRect.y && px.y < activeSrc.fitMax.y) {
         half3 n = useOriginal

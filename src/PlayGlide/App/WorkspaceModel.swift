@@ -767,6 +767,20 @@ final class WorkspaceModel: ObservableObject {
             displayEDRHeadroom = clamped
         }
     }
+    func refreshDisplayEDRHeadroom() {
+        guard defaults === UserDefaults.standard else { return }
+        let screen =
+            previewDisplayID.flatMap { id in
+                NSScreen.screens.first {
+                    ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.intValue == id
+                }
+            } ?? NSApp.keyWindow?.screen ?? NSApp.mainWindow?.screen
+        guard let screen else { return }
+        let headroom = max(
+            Double(screen.maximumExtendedDynamicRangeColorComponentValue),
+            Double(screen.maximumPotentialExtendedDynamicRangeColorComponentValue))
+        setDisplayEDRHeadroom(headroom)
+    }
     var displaySupportsActiveEDR: Bool {
         displayEDRHeadroom > 1.01
     }
@@ -778,6 +792,7 @@ final class WorkspaceModel: ObservableObject {
             immersive: immersive,
             displayID: previewDisplayID
         )
+        refreshDisplayEDRHeadroom()
     }
     func stop() {
         guard active, !stopRequested else { return }
@@ -874,6 +889,7 @@ final class WorkspaceModel: ObservableObject {
             processed: next.content, ingress: next.ingressDropped, cadence: next.ingressCadenceDisruptions,
             expired: next.generatedExpired, held: next.fgHeld)
         statistics = next
+        if !previewOnly { refreshDisplayEDRHeadroom() }
         if previous.detectedHDR10 != next.detectedHDR10 { syncSystemHDRMode() }
         if waitingForInput != isWaiting { waitingForInput = isWaiting }
         if becameRunning { state = .running }

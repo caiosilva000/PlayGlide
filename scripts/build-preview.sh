@@ -65,6 +65,8 @@ if /usr/bin/xcrun --sdk macosx metal --version >/dev/null 2>&1; then
         /usr/bin/xcrun --sdk macosx metal -std=metal3.1 -mmacosx-version-min=15.0 -O2 \
             -o "$preview_app/Contents/Resources/default.metallib" "${metal_sources[@]}"
     fi
+else
+    rm -f "$preview_app/Contents/Resources/default.metallib"
 fi
 preview_version="$(git -C "$repo_root" describe --tags --abbrev=0 2>/dev/null | sed 's/^v//' || true)"
 if [[ -z "$preview_version" ]]; then

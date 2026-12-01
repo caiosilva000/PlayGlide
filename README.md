@@ -20,6 +20,12 @@
 
 Play in a window, expanded viewport, or unobstructed fullscreen with **2× real-time frame interpolation (30 → 60 fps)**, **HDR10 (BT.2020 PQ)** preview, **MetalFX Spatial** upscaling, and **presentation-synced HDMI audio**.
 
+<p align="center">
+  <img src="docs/assets/preview.png" alt="PlayGlide 4K HDR10 2× Real-Time Interpolation Workspace" width="100%" />
+  <br />
+  <sub><em>4K HDR10 capture via Elgato 4K X on Apple silicon — real-time 30 → 60 fps interpolation, live telemetry strip, and presentation-synced HDMI audio.</em></sub>
+</p>
+
 ---
 
 ## Features

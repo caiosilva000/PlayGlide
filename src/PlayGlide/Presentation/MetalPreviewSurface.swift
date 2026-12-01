@@ -284,7 +284,8 @@ final class PreviewImageRenderer {
 
     @discardableResult
     func encode(
-        _ frame: PresentationFrame, compare: Bool, pqOutput: Bool = false, to destination: any MTLTexture,
+        _ frame: PresentationFrame, compare: Bool, pqOutput: Bool = false, linearEDROutput: Bool = false,
+        to destination: any MTLTexture,
         command: any MTLCommandBuffer
     ) throws -> Bool {
         let size = VideoSize(width: destination.width, height: destination.height)
@@ -295,7 +296,8 @@ final class PreviewImageRenderer {
         if let recipe = frame.hybridRecipe {
             if !frame.spatial,
                 try encodeDeferredHybrid(
-                    frame, recipe: recipe, compare: compare, pqOutput: pqOutput, to: destination, size: size,
+                    frame, recipe: recipe, compare: compare, pqOutput: pqOutput, linearEDROutput: linearEDROutput,
+                    to: destination, size: size,
                     command: command, retainedViews: &pendingViews)
             {
                 retainTextureViews(pendingViews, untilCompleted: command)
@@ -307,7 +309,8 @@ final class PreviewImageRenderer {
             }
             if frame.spatial, spatialDeferredComposeOverride ?? HybridInterpolator.spatialDeferredComposeEnabled,
                 try encodeDeferredHybridSpatial(
-                    frame, recipe: recipe, compare: compare, pqOutput: pqOutput, to: destination, command: command,
+                    frame, recipe: recipe, compare: compare, pqOutput: pqOutput, linearEDROutput: linearEDROutput,
+                    to: destination, command: command,
                     retainedViews: &pendingViews)
             {
                 retainTextureViews(pendingViews, untilCompleted: command)
@@ -319,7 +322,8 @@ final class PreviewImageRenderer {
             }
             if HybridInterpolator.deferredFallbackMidpointEnabled {
                 if try encodeDeferredHybridFallback(
-                    frame, recipe: recipe, compare: compare, pqOutput: pqOutput, to: destination, size: size,
+                    frame, recipe: recipe, compare: compare, pqOutput: pqOutput, linearEDROutput: linearEDROutput,
+                    to: destination, size: size,
                     command: command, retainedViews: &pendingViews)
                 {
                     retainTextureViews(pendingViews, untilCompleted: command)
@@ -337,7 +341,8 @@ final class PreviewImageRenderer {
         let downsampling = requiresCoreImageDownsampling(frame, compare: compare, output: size)
         if !downsampling,
             try encodeDirectMetal(
-                frame, compare: compare, pqOutput: pqOutput, to: destination, size: size, command: command,
+                frame, compare: compare, pqOutput: pqOutput, linearEDROutput: linearEDROutput,
+                to: destination, size: size, command: command,
                 retainedViews: &pendingViews)
         {
             retainTextureViews(pendingViews, untilCompleted: command)
@@ -352,7 +357,8 @@ final class PreviewImageRenderer {
         let reusable =
             writer.map { $0.status == .committed || $0.status == .scheduled || $0.status == .completed } ?? false
         if caching, key == next, reusable, let texture {
-            try presentCachedTexture(texture, pqOutput: pqOutput, to: destination, command: command)
+            try presentCachedTexture(
+                texture, pqOutput: pqOutput, linearEDROutput: linearEDROutput, to: destination, command: command)
             cacheHits += 1
             return true
         }
@@ -379,7 +385,8 @@ final class PreviewImageRenderer {
         } else {
             texture = nil
             intermediate =
-                !pqOutput && destination.usage.contains(.shaderWrite) && destination.pixelFormat == ciFormat
+                !pqOutput && !linearEDROutput && destination.usage.contains(.shaderWrite)
+                    && destination.pixelFormat == ciFormat
                 ? nil : makeIntermediateTexture(size: size, format: ciFormat)
         }
         let target = intermediate ?? destination
@@ -425,7 +432,8 @@ final class PreviewImageRenderer {
             try render(fitted, region: bounds, to: target, at: .zero, command: command)
         }
         if let intermediate {
-            try presentCachedTexture(intermediate, pqOutput: pqOutput, to: destination, command: command)
+            try presentCachedTexture(
+                intermediate, pqOutput: pqOutput, linearEDROutput: linearEDROutput, to: destination, command: command)
             if texture != nil {
                 key = next
                 writer = command
@@ -465,6 +473,7 @@ final class PreviewImageRenderer {
 
     private func encodeDeferredHybridFallback(
         _ frame: PresentationFrame, recipe: HybridPreviewRecipe, compare: Bool, pqOutput: Bool,
+        linearEDROutput: Bool = false,
         to destination: any MTLTexture, size: VideoSize, command: any MTLCommandBuffer,
         retainedViews: inout [CVMetalTexture]
     ) throws -> Bool {
@@ -488,12 +497,14 @@ final class PreviewImageRenderer {
             displayIntervalHint: frame.displayIntervalHint, readyTime: frame.readyTime, timing: frame.timing,
             timelineRevision: frame.timelineRevision)
         return try encodeDirectMetal(
-            fallbackFrame, compare: compare, pqOutput: pqOutput, hdr10Override: recipe.isHDR10PQ,
+            fallbackFrame, compare: compare, pqOutput: pqOutput, linearEDROutput: linearEDROutput,
+            hdr10Override: recipe.isHDR10PQ,
             to: destination, size: size, command: command, retainedViews: &retainedViews)
     }
 
     private func encodeDirectMetal(
-        _ frame: PresentationFrame, compare: Bool, pqOutput: Bool, hdr10Override: Bool? = nil,
+        _ frame: PresentationFrame, compare: Bool, pqOutput: Bool, linearEDROutput: Bool = false,
+        hdr10Override: Bool? = nil,
         to destination: any MTLTexture, size: VideoSize, command: any MTLCommandBuffer,
         retainedViews: inout [CVMetalTexture]
     ) throws -> Bool {
@@ -558,6 +569,7 @@ final class PreviewImageRenderer {
 
         try drawPass(
             pipeline: pipeline, primary: primarySource, original: originalSource, compare: compare, pqOutput: pqOutput,
+            linearEDROutput: linearEDROutput,
             to: destination, command: command)
         if !frame.spatial || !reusedSpatialOutput {
             retainedViews.append(contentsOf: rawVideo.views)
@@ -672,7 +684,7 @@ final class PreviewImageRenderer {
     }
 
     private func sourceUniforms(
-        for source: MetalSource, outputSize: VideoSize, pqOutput: Bool = false
+        for source: MetalSource, outputSize: VideoSize, pqOutput: Bool = false, linearEDROutput: Bool = false
     ) -> SourceUniforms {
         let full = CGRect(x: 0, y: 0, width: source.size.width, height: source.size.height)
         let crop: CGRect
@@ -703,7 +715,13 @@ final class PreviewImageRenderer {
         let sampleOffsetV = downscaling ? Float(0.25 * vSpan / fitH) : 0
         let colorMode: Float
         if source.isHDR10PQ {
-            colorMode = pqOutput ? 0 : 4
+            if linearEDROutput {
+                colorMode = 5
+            } else {
+                colorMode = pqOutput ? 0 : 4
+            }
+        } else if linearEDROutput {
+            colorMode = source.needsRec709ToSRGB ? 7 : 6
         } else if pqOutput {
             colorMode = source.needsRec709ToSRGB ? 3 : 2
         } else {
@@ -725,7 +743,8 @@ final class PreviewImageRenderer {
 
     private func drawPass(
         pipeline: any MTLRenderPipelineState, primary: MetalSource, original: MetalSource?, compare: Bool,
-        pqOutput: Bool, suppressDither: Bool = false, suppressRCAS: Bool = false, suppressDeband: Bool = false,
+        pqOutput: Bool, linearEDROutput: Bool = false, suppressDither: Bool = false, suppressRCAS: Bool = false,
+        suppressDeband: Bool = false,
         to destination: any MTLTexture, command: any MTLCommandBuffer
     ) throws {
         let descriptor = MTLRenderPassDescriptor()
@@ -736,9 +755,12 @@ final class PreviewImageRenderer {
             throw PipelineError(AppText("无法编码 Metal 预览渲染", "Could not encode Metal preview rendering."))
         }
         let outputSize = VideoSize(width: destination.width, height: destination.height)
-        let primaryUniforms = sourceUniforms(for: primary, outputSize: outputSize, pqOutput: pqOutput)
+        let primaryUniforms = sourceUniforms(
+            for: primary, outputSize: outputSize, pqOutput: pqOutput, linearEDROutput: linearEDROutput)
         let originalUniforms =
-            original.map { sourceUniforms(for: $0, outputSize: outputSize, pqOutput: pqOutput) } ?? primaryUniforms
+            original.map {
+                sourceUniforms(for: $0, outputSize: outputSize, pqOutput: pqOutput, linearEDROutput: linearEDROutput)
+            } ?? primaryUniforms
         let ditherScale: Float
         let usesDither =
             !suppressDither
@@ -776,7 +798,8 @@ final class PreviewImageRenderer {
     }
 
     private func presentCachedTexture(
-        _ source: any MTLTexture, pqOutput: Bool, to destination: any MTLTexture, command: any MTLCommandBuffer
+        _ source: any MTLTexture, pqOutput: Bool, linearEDROutput: Bool = false, to destination: any MTLTexture,
+        command: any MTLCommandBuffer
     ) throws {
         if let pipeline = try renderPipeline(for: destination.pixelFormat) {
             let cached = MetalSource(
@@ -785,6 +808,7 @@ final class PreviewImageRenderer {
                 isNV12: false, needsRec709ToSRGB: false)
             try drawPass(
                 pipeline: pipeline, primary: cached, original: nil, compare: false, pqOutput: pqOutput,
+                linearEDROutput: linearEDROutput,
                 to: destination, command: command)
             return
         }
@@ -793,6 +817,7 @@ final class PreviewImageRenderer {
 
     private func encodeDeferredHybridSpatial(
         _ frame: PresentationFrame, recipe: HybridPreviewRecipe, compare: Bool, pqOutput: Bool,
+        linearEDROutput: Bool = false,
         to destination: any MTLTexture, command: any MTLCommandBuffer, retainedViews: inout [CVMetalTexture]
     ) throws -> Bool {
         reusedSpatialOutput = false
@@ -842,6 +867,7 @@ final class PreviewImageRenderer {
             isHDR10PQ: recipe.isHDR10PQ)
         try drawPass(
             pipeline: pipeline, primary: primarySource, original: originalSource, compare: compare, pqOutput: pqOutput,
+            linearEDROutput: linearEDROutput,
             to: destination, command: command)
         retainedViews.append(contentsOf: spatialInputViews)
         if let originalSource {
@@ -852,6 +878,7 @@ final class PreviewImageRenderer {
 
     private func encodeDeferredHybrid(
         _ frame: PresentationFrame, recipe: HybridPreviewRecipe, compare: Bool, pqOutput: Bool,
+        linearEDROutput: Bool = false,
         to destination: any MTLTexture, size: VideoSize, ignoreContentRect: Bool = false,
         suppressDither: Bool = false, suppressRCAS: Bool = false, suppressDeband: Bool = false,
         command: any MTLCommandBuffer,
@@ -1007,7 +1034,8 @@ final class PreviewImageRenderer {
         guard let encoder = command.makeRenderCommandEncoder(descriptor: descriptor) else {
             throw PipelineError(AppText("无法编码融合混合预览渲染", "Could not encode fused hybrid preview rendering."))
         }
-        let primaryUniforms = sourceUniforms(for: srcA, outputSize: size, pqOutput: pqOutput)
+        let primaryUniforms = sourceUniforms(
+            for: srcA, outputSize: size, pqOutput: pqOutput, linearEDROutput: linearEDROutput)
         let ditherScale: Float
         if !suppressDither && (pqOutput || srcA.needsRec709ToSRGB || srcA.isHDR10PQ) {
             if destination.pixelFormat == .bgra8Unorm {
@@ -1275,6 +1303,25 @@ enum PreviewContainerPolicy {
         guard unifiedEnabled, displayEDRHeadroom.isFinite else { return false }
         return displayEDRHeadroom > 1.001
     }
+
+    /// Selects Apple's documented `.rgba16Float` + `extendedLinearITUR_2020` EDR container for windowed
+    /// HDR/EDR compositing (avoiding the macOS 27 WindowServer blackout of `.bgr10a2Unorm` `itur_2100_PQ`
+    /// layers on external HDR displays), while keeping `.bgr10a2Unorm` + `itur_2100_PQ` in fullscreen to
+    /// preserve 1-refresh (8.33 ms @ 120 Hz) Apple Silicon Direct-to-Display scanout.
+    static func containerState(
+        hdr10Input: Bool,
+        displayEDRHeadroom: CGFloat,
+        immersive: Bool,
+        referencePQ: Bool,
+        unifiedEnabled: Bool = unifiedEDRContainerEnabled
+    ) -> PreviewLayerContainerState {
+        let wantsEDR = prefersPQContainer(
+            hdr10Input: hdr10Input, displayEDRHeadroom: displayEDRHeadroom, unifiedEnabled: unifiedEnabled)
+        guard wantsEDR else {
+            return PreviewLayerContainerState(pqActive: false, linearEDR: false, referencePQ: referencePQ)
+        }
+        return PreviewLayerContainerState(pqActive: true, linearEDR: !immersive, referencePQ: referencePQ)
+    }
 }
 
 struct MetalPreviewSurface: NSViewRepresentable {
@@ -1320,7 +1367,7 @@ struct MetalPreviewSurface: NSViewRepresentable {
             onDisplayEDRHeadroomChange?(Double(headroom))
         }
         view.onDisplayIDChange?(view.displayID)
-        let headroom = Double(view.displayEDRHeadroom)
+        let headroom = Double(view.effectiveDisplayEDRHeadroom)
         if let onDisplayEDRHeadroomChange {
             Task { @MainActor in onDisplayEDRHeadroomChange(headroom) }
         }
@@ -1512,10 +1559,13 @@ final class SystemDisplayHDRController {
 
 struct PreviewLayerContainerState: Sendable, Equatable {
     var pqActive = false
+    var linearEDR = false
     var referencePQ = PreviewImageRenderer.hdr10ReferencePQEnabled
 
     static func needsLayerUpdate(from current: Self, to target: Self) -> Bool {
-        current.pqActive != target.pqActive || (target.pqActive && current.referencePQ != target.referencePQ)
+        current.pqActive != target.pqActive
+            || current.linearEDR != target.linearEDR
+            || (target.pqActive && current.referencePQ != target.referencePQ)
     }
 }
 
@@ -1551,10 +1601,28 @@ final class PreviewLayerContainerController: Sendable {
         guard let desired = resolvedTarget else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        layer.wantsExtendedDynamicRangeContent = desired.pqActive
-        layer.colorspace = desired.pqActive ? PixelConverter.itur2100PQ : PixelConverter.sRGB
-        layer.edrMetadata =
-            desired.pqActive ? MetalPreviewView.makeHDR10EDRMetadata(referencePQ: desired.referencePQ) : nil
+        let defaultPixelFormat: MTLPixelFormat =
+            ProcessInfo.processInfo.environment["PLAYGLIDE_PREVIEW_10BIT"] == "0" ? .bgra8Unorm : .bgr10a2Unorm
+        let targetPixelFormat: MTLPixelFormat = desired.linearEDR ? .rgba16Float : defaultPixelFormat
+        if layer.pixelFormat != targetPixelFormat {
+            layer.pixelFormat = targetPixelFormat
+        }
+        let wantsEDR = desired.pqActive || desired.linearEDR
+        layer.wantsExtendedDynamicRangeContent = wantsEDR
+        if #available(macOS 26.0, *) {
+            layer.preferredDynamicRange = wantsEDR ? .high : .standard
+            layer.contentsHeadroom = wantsEDR ? (desired.referencePQ ? 10.0 : 5.0) : 0
+        }
+        if desired.linearEDR {
+            layer.colorspace = PixelConverter.extendedLinearITUR2020
+            layer.edrMetadata = MetalPreviewView.makeHDR10EDRMetadata(referencePQ: desired.referencePQ)
+        } else if desired.pqActive {
+            layer.colorspace = PixelConverter.itur2100PQ
+            layer.edrMetadata = MetalPreviewView.makeHDR10EDRMetadata(referencePQ: desired.referencePQ)
+        } else {
+            layer.colorspace = PixelConverter.sRGB
+            layer.edrMetadata = nil
+        }
         CATransaction.commit()
     }
 
@@ -1629,6 +1697,15 @@ final class MetalPreviewView: NSView {
     var displayEDRHeadroom: CGFloat {
         window?.screen?.maximumExtendedDynamicRangeColorComponentValue ?? 1.0
     }
+    /// Reports active or display-mode-enabled EDR headroom so windowed HDR on external monitors
+    /// (where `maximumExtendedDynamicRangeColorComponentValue` can report `1.0` while
+    /// `maximumPotentialExtendedDynamicRangeColorComponentValue` is `> 1.0`) is recognized as HDR.
+    var effectiveDisplayEDRHeadroom: CGFloat {
+        guard let screen = window?.screen else { return 1.0 }
+        return max(
+            screen.maximumExtendedDynamicRangeColorComponentValue,
+            screen.maximumPotentialExtendedDynamicRangeColorComponentValue)
+    }
     let containerController = PreviewLayerContainerController()
     private var pointerTrackingArea: NSTrackingArea?
     private var lastPointerLocation: NSPoint?
@@ -1667,6 +1744,7 @@ final class MetalPreviewView: NSView {
         guard immersive != value else { return }
         immersive = value
         lastPointerLocation = value ? window?.mouseLocationOutsideOfEventStream : nil
+        syncLayerColorContainer()
         resizeSurface()
     }
     func setHDRDisplayStyle(_ style: HDRDisplayStyle) {
@@ -1682,12 +1760,11 @@ final class MetalPreviewView: NSView {
     private func syncLayerColorContainer() {
         guard let layer = layer as? CAMetalLayer else { return }
         let headroom = displayEDRHeadroom
-        let usesPQ = PreviewContainerPolicy.prefersPQContainer(
-            hdr10Input: hdr10Active, displayEDRHeadroom: headroom)
         let refPQ = hdrDisplayStyle == .reference
-        containerController.applyOnMainThread(
-            PreviewLayerContainerState(pqActive: usesPQ, referencePQ: refPQ), to: layer)
-        onDisplayEDRChange?(headroom)
+        let desired = PreviewContainerPolicy.containerState(
+            hdr10Input: hdr10Active, displayEDRHeadroom: headroom, immersive: immersive, referencePQ: refPQ)
+        containerController.applyOnMainThread(desired, to: layer)
+        onDisplayEDRChange?(effectiveDisplayEDRHeadroom)
     }
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -1738,6 +1815,9 @@ final class MetalPreviewView: NSView {
             NotificationCenter.default.addObserver(
                 self, selector: #selector(screenParametersDidChange(_:)),
                 name: NSApplication.didChangeScreenParametersNotification, object: nil)
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(screenParametersDidChange(_:)),
+                name: NSScreen.colorSpaceDidChangeNotification, object: nil)
         }
         onDisplayIDChange?(displayID)
         onScreenChange?(maximumFPS)
@@ -1747,6 +1827,8 @@ final class MetalPreviewView: NSView {
     fileprivate func stopObservingWindow() {
         NotificationCenter.default.removeObserver(
             self, name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        NotificationCenter.default.removeObserver(
+            self, name: NSScreen.colorSpaceDidChangeNotification, object: nil)
         guard let window else { return }
         NotificationCenter.default.removeObserver(self, name: NSWindow.didChangeScreenNotification, object: window)
     }
@@ -2087,6 +2169,7 @@ private final class PreviewRenderer: NSObject, CAMetalDisplayLinkDelegate {
         let drawableSize: VideoSize
         let hdr10: Bool
         let pqOutput: Bool
+        let linearEDR: Bool
         let referencePQ: Bool
     }
     private let skipsRedundantRedraw = ProcessInfo.processInfo.environment["PLAYGLIDE_SKIP_REDUNDANT_REDRAW"] != "0"
@@ -2121,7 +2204,7 @@ private final class PreviewRenderer: NSObject, CAMetalDisplayLinkDelegate {
     }
     func install() {
         if PreviewImageRenderer.prewarmPipelinesEnabled {
-            imageRenderer?.prewarmPipelines(pixelFormats: [surface.layer.pixelFormat, .bgra8Unorm])
+            imageRenderer?.prewarmPipelines(pixelFormats: [surface.layer.pixelFormat, .rgba16Float, .bgra8Unorm])
         }
         let link = surface.link
         link.delegate = self
@@ -2166,9 +2249,9 @@ private final class PreviewRenderer: NSObject, CAMetalDisplayLinkDelegate {
                 scanoutRecovery.reset()
                 lastRenderedState = nil
                 imageRenderer?.reset()
-                let idlePQ = PreviewContainerPolicy.prefersPQContainer(
-                    hdr10Input: false, displayEDRHeadroom: displayEDRHeadroom)
-                let idleContainer = PreviewLayerContainerState(pqActive: idlePQ, referencePQ: referencePQ)
+                let idleContainer = PreviewContainerPolicy.containerState(
+                    hdr10Input: false, displayEDRHeadroom: displayEDRHeadroom, immersive: immersive,
+                    referencePQ: referencePQ)
                 _ = containerController.resolveDrawableEncoding(desired: idleContainer) { target in
                     let surface = self.surface
                     let controller = self.containerController
@@ -2319,9 +2402,9 @@ private final class PreviewRenderer: NSObject, CAMetalDisplayLinkDelegate {
         }
         let wantsHDR10 =
             frame.hybridRecipe?.isHDR10PQ ?? frame.video.pixelBuffer.withUnsafeBuffer { PixelConverter.isHDR10PQ($0) }
-        let wantsPQ = PreviewContainerPolicy.prefersPQContainer(
-            hdr10Input: wantsHDR10, displayEDRHeadroom: displayEDRHeadroom)
-        let desiredContainer = PreviewLayerContainerState(pqActive: wantsPQ, referencePQ: referencePQ)
+        let desiredContainer = PreviewContainerPolicy.containerState(
+            hdr10Input: wantsHDR10, displayEDRHeadroom: displayEDRHeadroom,
+            immersive: immersive, referencePQ: referencePQ)
         // Encode this already-allocated drawable against the currently applied layer container and
         // dispatch any container transition asynchronously onto the main thread in a non-animated CATransaction.
         let drawableContainer = containerController.resolveDrawableEncoding(desired: desiredContainer) { target in
@@ -2336,7 +2419,7 @@ private final class PreviewRenderer: NSObject, CAMetalDisplayLinkDelegate {
         let effectivePQ = drawableContainer.pqActive
         let renderState = RenderedPresentationState(
             frameID: frame.id, compare: compare, drawableSize: expectedSize, hdr10: wantsHDR10, pqOutput: effectivePQ,
-            referencePQ: drawableContainer.referencePQ)
+            linearEDR: drawableContainer.linearEDR, referencePQ: drawableContainer.referencePQ)
         if skipsRedundantRedraw, !frame.presentation.needsSubmission, lastRenderedState == renderState,
             !PreviewLayerContainerState.needsLayerUpdate(from: drawableContainer, to: desiredContainer)
         {
@@ -2351,6 +2434,7 @@ private final class PreviewRenderer: NSObject, CAMetalDisplayLinkDelegate {
             mailbox.releaseGPU()
             return
         }
+        let effectiveLinearEDR = drawableContainer.linearEDR && texture.pixelFormat == .rgba16Float
         let encodingStarted = mediaHostTime()
         guard let command = queue.makeCommandBuffer() else {
             mailbox.releaseGPU()
@@ -2360,7 +2444,8 @@ private final class PreviewRenderer: NSObject, CAMetalDisplayLinkDelegate {
             imageRenderer.hdr10ReferencePQOverride = drawableContainer.referencePQ
             let fallbacksBefore = imageRenderer.deferredHybridFallbacks
             let reused = try imageRenderer.encode(
-                frame, compare: compare, pqOutput: effectivePQ, to: texture, command: command)
+                frame, compare: compare, pqOutput: effectivePQ, linearEDROutput: effectiveLinearEDR, to: texture,
+                command: command)
             let fallbackDelta = imageRenderer.deferredHybridFallbacks - fallbacksBefore
             if fallbackDelta > 0 {
                 mailbox.mutate(frame.generation) { $0.deferredHybridFallbacks += fallbackDelta }

@@ -20,6 +20,12 @@
 
 支持窗口、窗口内最大化与无遮挡全屏游玩，提供 **2× 实时补帧（30 → 60 fps）**、**HDR10（BT.2020 PQ）** 预览、**MetalFX Spatial** 超分放大，以及**锚定画面呈现时刻的音画同步播放**。
 
+<p align="center">
+  <img src="assets/preview.png" alt="PlayGlide 4K HDR10 2× 实时补帧工作区实拍截图" width="100%" />
+  <br />
+  <sub><em>Apple 芯片 + Elgato 4K X 实机 4K HDR10 采集 —— 实时 30 → 60 fps 补帧、底部状态胶囊与呈现锚定音画同步。</em></sub>
+</p>
+
 ---
 
 ## 核心特性
