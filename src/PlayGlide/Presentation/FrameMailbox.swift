@@ -301,6 +301,8 @@ struct PipelineStatistics: Sendable {
     var captureIngestCopies = 0
     var captureIngestConversions = 0
     var captureIngestLatency = PresentationLatency()
+    var captureSampleAge = PresentationLatency(capacity: 240)
+    var streamQueueWait = PresentationLatency(capacity: 240)
     var captureSurface: AppText = "—"
     var opticalFlowLatencies = OpticalFlowLatencies()
     var backend: AppText = "—"
@@ -367,6 +369,7 @@ struct PipelineStatistics: Sendable {
     var audioReceived = 0
     var audioEnqueued = 0
     var audioDropped = 0
+    var audioHistoryEvicted = 0
     var audioResyncs = 0
     var audioAlignmentWaitMilliseconds: Double?
     var audioAlignmentFailures = 0
@@ -401,11 +404,13 @@ struct PreviewPollState {
     let outputFrameDuration: Double
     let signalWarning: AppText?
     let detectedHDR10: Bool
+    let source: InputSource
+    let sessionStartedAt: Double
 
     init(
         starting: Bool, active: Bool, stopping: Bool, waitingForInput: Bool,
         inputSize: VideoSize?, outputFrameDuration: Double, signalWarning: AppText? = nil,
-        detectedHDR10: Bool = false
+        detectedHDR10: Bool = false, source: InputSource = .captureCard, sessionStartedAt: Double = 0
     ) {
         self.starting = starting
         self.active = active
@@ -415,10 +420,15 @@ struct PreviewPollState {
         self.outputFrameDuration = outputFrameDuration
         self.signalWarning = signalWarning
         self.detectedHDR10 = detectedHDR10
+        self.source = source
+        self.sessionStartedAt = sessionStartedAt
     }
 
     func isWaiting(lastInputTime: Double, now: Double) -> Bool {
-        active && lastInputTime > 0 && now - lastInputTime > 2
+        // ScreenCaptureKit intentionally stops delivering frames while a captured window is static.
+        guard active, source != .window else { return false }
+        let reference = lastInputTime > 0 ? lastInputTime : sessionStartedAt
+        return reference > 0 && now - reference > 2
     }
 }
 
@@ -654,16 +664,25 @@ final class FrameMailbox: Sendable {
     /// Callback entry to an owned read-only image, and the borrowed surface's color contract when it changes.
     func recordCaptureIngest(
         copied: Bool, seconds: Double, surface: AppText?, rehandshaked: Bool = false,
-        detectedHDR10: Bool = false, generation: UUID
+        detectedHDR10: Bool = false, sampleAgeSeconds: Double? = nil, generation: UUID
     ) {
         state.withLock {
             guard $0.accepting, $0.generation == generation else { return }
             if copied { $0.statistics.captureIngestCopies += 1 } else { $0.statistics.captureIngestConversions += 1 }
             $0.statistics.captureIngestLatency.record(seconds: seconds)
+            if let sampleAgeSeconds {
+                $0.statistics.captureSampleAge.record(seconds: sampleAgeSeconds)
+            }
             if let surface { $0.statistics.captureSurface = surface }
             if rehandshaked { $0.statistics.formatRehandshakes += 1 }
             $0.statistics.detectedHDR10 = detectedHDR10
             if $0.statistics.signalWarning != nil { $0.statistics.signalWarning = nil }
+        }
+    }
+    func recordStreamQueueWait(seconds: Double, generation: UUID) {
+        state.withLock {
+            guard $0.accepting, $0.generation == generation else { return }
+            $0.statistics.streamQueueWait.record(seconds: seconds)
         }
     }
     func recordWindowSample(_ frame: VideoFrame, generation: UUID, newSurface: Bool) {

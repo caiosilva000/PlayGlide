@@ -78,6 +78,11 @@ final class WorkspaceModel: ObservableObject {
     private let isApplicationActive: @MainActor () -> Bool
     private let applyCursorHidden: @MainActor (Bool) -> Void
     private var loadingPreferences = false
+    private var applyingDiscoveredDevices = false
+    private var preferredCaptureDeviceID = ""
+    private var preferredFormatByDeviceID: [String: String] = [:]
+    private var sessionStartedAt: Double = 0
+    nonisolated(unsafe) private var audioOutputObserver: (any NSObjectProtocol)?
     private var session: PipelineSession?
     private var runTask: Task<Void, Never>?
     private var pollTask: Task<Void, Never>?
@@ -114,14 +119,43 @@ final class WorkspaceModel: ObservableObject {
             loadingPreferences = true
             saved.apply(to: &draft)
             audioControls = saved.audioControls
+            preferredCaptureDeviceID = saved.deviceID
+            preferredFormatByDeviceID = saved.preferredFormatByDeviceID
+            if !saved.deviceID.isEmpty, !saved.formatID.isEmpty {
+                preferredFormatByDeviceID[saved.deviceID] = saved.formatID
+            }
             loadingPreferences = false
         }
         mailbox.setAudioControls(audioControls)
+        audioOutputObserver = NotificationCenter.default.addObserver(
+            forName: .playGlideAudioOutputDevicesDidChange, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.refreshAudioOutputDevices()
+            }
+        }
+    }
+
+    deinit {
+        if let audioOutputObserver {
+            NotificationCenter.default.removeObserver(audioOutputObserver)
+        }
     }
 
     private func savePreferences() {
-        guard !loadingPreferences, let defaults else { return }
-        SessionPreferences.save(draft: draft, audioControls: audioControls, to: defaults)
+        guard !loadingPreferences else { return }
+        if !applyingDiscoveredDevices, !draft.deviceID.isEmpty {
+            preferredCaptureDeviceID = draft.deviceID
+            if !draft.formatID.isEmpty {
+                preferredFormatByDeviceID[draft.deviceID] = draft.formatID
+            }
+        }
+        guard let defaults else { return }
+        SessionPreferences.save(
+            draft: draft, audioControls: audioControls,
+            preferredDeviceID: preferredCaptureDeviceID,
+            preferredFormatByDeviceID: preferredFormatByDeviceID,
+            to: defaults)
     }
 
     private func scheduleHotApplyIfPossible() {
@@ -363,24 +397,62 @@ final class WorkspaceModel: ObservableObject {
         applyDiscoveredDevices(video: result, audio: discoveredAudio, audioOutputs: discoveredOutputs)
     }
 
+    func refreshAudioOutputDevices() async {
+        audioOutputDevices = await catalog.audioOutputDevices()
+    }
+
     func applyDiscoveredDevices(
         video result: [CaptureDeviceDescriptor], audio discoveredAudio: [CaptureAudioDeviceDescriptor],
         audioOutputs discoveredOutputs: [AudioOutputDeviceDescriptor] = []
     ) {
+        applyingDiscoveredDevices = true
+        defer { applyingDiscoveredDevices = false }
         audioDevices = discoveredAudio
         audioOutputDevices = discoveredOutputs
         devices = result
-        if !result.contains(where: { $0.id == draft.deviceID }) {
+        if !preferredCaptureDeviceID.isEmpty,
+            let preferredDevice = result.first(where: { $0.id == preferredCaptureDeviceID })
+        {
+            if draft.deviceID != preferredDevice.id {
+                draft.deviceID = preferredDevice.id
+            }
+            if let savedFormat = preferredFormatByDeviceID[preferredDevice.id],
+                preferredDevice.formats.contains(where: { $0.id == savedFormat })
+            {
+                draft.formatID = savedFormat
+            } else if selectedFormat == nil {
+                draft.formatID = preferredDevice.preferredFormat?.id ?? ""
+            }
+        } else if !result.contains(where: { $0.id == draft.deviceID }) {
             draft.deviceID = result.first?.id ?? ""
-            draft.formatID = selectedDevice?.preferredFormat?.id ?? ""
+            if let device = selectedDevice,
+                let savedFormat = preferredFormatByDeviceID[device.id],
+                device.formats.contains(where: { $0.id == savedFormat })
+            {
+                draft.formatID = savedFormat
+            } else {
+                draft.formatID = selectedDevice?.preferredFormat?.id ?? ""
+            }
         } else if selectedFormat == nil {
-            draft.formatID = selectedDevice?.preferredFormat?.id ?? ""
+            if let device = selectedDevice,
+                let savedFormat = preferredFormatByDeviceID[device.id],
+                device.formats.contains(where: { $0.id == savedFormat })
+            {
+                draft.formatID = savedFormat
+            } else {
+                draft.formatID = selectedDevice?.preferredFormat?.id ?? ""
+            }
         }
         autoMatchCompanionAudioIfNeeded()
     }
 
     func deviceChanged() {
-        if selectedFormat == nil {
+        if let device = selectedDevice,
+            let savedFormat = preferredFormatByDeviceID[device.id],
+            device.formats.contains(where: { $0.id == savedFormat })
+        {
+            draft.formatID = savedFormat
+        } else if selectedFormat == nil {
             draft.formatID = selectedDevice?.preferredFormat?.id ?? ""
         }
         if let device = selectedDevice,
@@ -435,6 +507,7 @@ final class WorkspaceModel: ObservableObject {
         stopRequested = false
         originalComparison = false
         waitingForInput = false
+        sessionStartedAt = mediaHostTime()
         state = .starting
         endActivity()
         activity = ProcessInfo.processInfo.beginActivity(
@@ -618,10 +691,12 @@ final class WorkspaceModel: ObservableObject {
     private func poll(_ token: UUID, forcePublish: Bool = false) {
         guard generation == token else { return }
         let now = mediaHostTime()
+        let activeSource = (applied ?? draft).source
         let previous = PreviewPollState(
             starting: state == .starting, active: active, stopping: stopRequested, waitingForInput: waitingForInput,
             inputSize: statistics.inputSize, outputFrameDuration: statistics.outputFrameDuration,
-            signalWarning: statistics.signalWarning, detectedHDR10: statistics.detectedHDR10)
+            signalWarning: statistics.signalWarning, detectedHDR10: statistics.detectedHDR10,
+            source: activeSource, sessionStartedAt: sessionStartedAt)
         let next: PipelineStatistics
         let wantsHUDRefresh: Bool
         if immersive && fullscreenHUDVisible {

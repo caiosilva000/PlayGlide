@@ -166,7 +166,6 @@ actor PipelineSession {
         var adaptiveHarmonicRate = Self.usesAdaptiveHarmonicRate(for: activeSettings)
         var cadence = Self.makeCadence(
             for: activeSettings, adaptiveHarmonicRate: adaptiveHarmonicRate, highRefresh120Hz: allow120HzCapture)
-        var fastContentRun = 0
         var previousSize: VideoSize?
         var windowEpoch: UInt64?
         var previousHDR10: Bool?
@@ -184,6 +183,10 @@ actor PipelineSession {
             for try await frame in frames {
                 try Task.checkCancellation()
                 if stopped { break }
+                if frame.arrivalTime > 0 {
+                    mailbox.recordStreamQueueWait(
+                        seconds: max(0, mediaHostTime() - frame.arrivalTime), generation: generation)
+                }
                 var reconfigured = false
                 if let next = pendingSettings {
                     pendingSettings = nil
@@ -205,7 +208,6 @@ actor PipelineSession {
                             cadence = Self.makeCadence(
                                 for: next, adaptiveHarmonicRate: adaptiveHarmonicRate,
                                 highRefresh120Hz: allow120HzCapture)
-                            fastContentRun = 0
                             duplicateWork = 0
                             mailbox.flush(
                                 generation, fromSequence: frame.sequence,
@@ -267,16 +269,8 @@ actor PipelineSession {
                         duplicateWork = 0
                     }
                     lastContentArrival = frame.arrivalTime
-                    // A warmup/mailbox skip can land on the second copy of a 30/60 pair.
-                    // Its first new-content gap is half an interval: require sustained evidence.
-                    fastContentRun = !reset && interval.seconds < 1.0 / 31.0 ? fastContentRun + 1 : 0
-                    if activeSettings.interpolation == .quadruple && fastContentRun >= 8 {
-                        throw PipelineError(
-                            AppText(
-                                "4×模式用于约30 fps内容；持续高于约30 fps的内容请选2×，第一版目标最高120 fps",
-                                "Use 4× for content around 30 fps. Choose 2× for higher source frame rates. The output target is up to 120 fps."
-                            ))
-                    }
+                    // 4× gracefully degrades to 1× passthrough inside `FrameProcessor` during sustained >30 fps
+                    // menus and resumes 4× automatically when 30 fps content returns, without killing capture/audio.
                     mailbox.mutate(generation) {
                         $0.content += 1
                         $0.contentInterval = interval.seconds

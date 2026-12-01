@@ -156,6 +156,7 @@ struct SessionPreferences: Sendable, Equatable, Codable {
     var source: InputSource = .captureCard
     var deviceID = ""
     var formatID = ""
+    var preferredFormatByDeviceID: [String: String] = [:]
     var colorMode: InputColorMode = .sdrRec709
     var hdrDisplayStyle: HDRDisplayStyle = .defaultStyle
     var systemHDRPolicy: SystemHDRPolicy = .fullscreen
@@ -173,11 +174,21 @@ struct SessionPreferences: Sendable, Equatable, Codable {
 
     init() {}
 
-    init(draft: SessionDraft, audioControls: AudioPlaybackControls) {
+    init(
+        draft: SessionDraft, audioControls: AudioPlaybackControls,
+        preferredDeviceID: String? = nil, preferredFormatByDeviceID: [String: String] = [:]
+    ) {
         // Window sharing sessions do not persist across launches.
         source = draft.source == .window ? .captureCard : draft.source
-        deviceID = draft.deviceID
-        formatID = draft.formatID
+        let savedDeviceID =
+            !draft.deviceID.isEmpty ? draft.deviceID : (preferredDeviceID ?? "")
+        var savedFormats = preferredFormatByDeviceID
+        if !draft.deviceID.isEmpty, !draft.formatID.isEmpty {
+            savedFormats[draft.deviceID] = draft.formatID
+        }
+        deviceID = savedDeviceID
+        formatID = !draft.formatID.isEmpty ? draft.formatID : (savedFormats[savedDeviceID] ?? "")
+        self.preferredFormatByDeviceID = savedFormats
         colorMode = draft.colorMode
         hdrDisplayStyle = draft.hdrDisplayStyle
         systemHDRPolicy = draft.systemHDRPolicy
@@ -203,6 +214,11 @@ struct SessionPreferences: Sendable, Equatable, Codable {
         source = try container.decodeIfPresent(InputSource.self, forKey: .source) ?? .captureCard
         deviceID = try container.decodeIfPresent(String.self, forKey: .deviceID) ?? ""
         formatID = try container.decodeIfPresent(String.self, forKey: .formatID) ?? ""
+        preferredFormatByDeviceID =
+            try container.decodeIfPresent([String: String].self, forKey: .preferredFormatByDeviceID) ?? [:]
+        if !deviceID.isEmpty, !formatID.isEmpty, preferredFormatByDeviceID[deviceID] == nil {
+            preferredFormatByDeviceID[deviceID] = formatID
+        }
         colorMode = try container.decodeIfPresent(InputColorMode.self, forKey: .colorMode) ?? .sdrRec709
         hdrDisplayStyle =
             try container.decodeIfPresent(HDRDisplayStyle.self, forKey: .hdrDisplayStyle)
@@ -254,8 +270,14 @@ struct SessionPreferences: Sendable, Equatable, Codable {
         return try? JSONDecoder().decode(Self.self, from: data)
     }
 
-    static func save(draft: SessionDraft, audioControls: AudioPlaybackControls, to defaults: UserDefaults) {
-        let snapshot = Self(draft: draft, audioControls: audioControls)
+    static func save(
+        draft: SessionDraft, audioControls: AudioPlaybackControls,
+        preferredDeviceID: String? = nil, preferredFormatByDeviceID: [String: String] = [:],
+        to defaults: UserDefaults
+    ) {
+        let snapshot = Self(
+            draft: draft, audioControls: audioControls,
+            preferredDeviceID: preferredDeviceID, preferredFormatByDeviceID: preferredFormatByDeviceID)
         guard let data = try? JSONEncoder().encode(snapshot) else { return }
         defaults.set(data, forKey: storageKey)
     }

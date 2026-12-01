@@ -164,6 +164,27 @@ struct AudioOutputDeviceDescriptor: Identifiable, Sendable, Equatable {
     let isDefault: Bool
 }
 
+/// Physical CoreAudio output device identity used to detect default-route swaps (`nil -> nil`)
+/// and same-device sample-rate or I/O buffer changes without polling inside real-time locks.
+struct AudioOutputDeviceIdentity: Sendable, Equatable {
+    let deviceID: UInt32
+    let uniqueID: String
+    let nominalSampleRate: Double
+    let bufferFrameSize: UInt32
+    let outputLatencySeconds: Double
+}
+
+struct AudioOutputRouteResolution: Sendable, Equatable {
+    /// Target UID for `AVSampleBufferAudioRenderer.audioOutputDeviceUniqueID` (`nil` follows system default).
+    let targetUID: String?
+    /// Actual physical CoreAudio device currently backing `targetUID`, when available.
+    let physical: AudioOutputDeviceIdentity?
+}
+
+extension Notification.Name {
+    static let playGlideAudioOutputDevicesDidChange = Notification.Name("com.playglide.audioOutputDevicesDidChange")
+}
+
 enum AudioOutputRouteResolver {
     /// Resolves a requested CoreAudio output device UID against currently available output devices.
     /// Returns `nil` to follow the macOS system default when empty or disconnected.
@@ -221,9 +242,9 @@ struct CaptureSampleGate: Sendable {
 
 /// Bounded automatic recovery policy for transient AVCaptureSession runtime errors during HDMI handshakes.
 struct CaptureSessionRecoveryPolicy: Sendable {
-    static let maxAttempts = 3
-    static let windowSeconds = 10.0
-    static let backoffMilliseconds = [250, 500, 1000]
+    static let maxAttempts = 4
+    static let windowSeconds = 15.0
+    static let backoffMilliseconds = [250, 500, 1000, 1750]
 
     private var attempts: [Double] = []
 

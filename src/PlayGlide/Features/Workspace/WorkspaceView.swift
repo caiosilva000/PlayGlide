@@ -530,6 +530,22 @@ private struct PreviewPanel: View {
 
             if !model.active || model.statistics.lastOutputTime == 0 {
                 idleBackdrop(in: panelShape)
+            } else if model.waitingForInput {
+                ZStack {
+                    panelShape.fill(Color.black.opacity(0.45))
+                    VStack(spacing: 12) {
+                        ProgressView()
+                            .controlSize(.large)
+                            .tint(colorScheme.workspaceAccent)
+                        Text(language.text("正在等待 HDMI 信号…", "Waiting for HDMI Signal…"))
+                            .font(.title3.weight(.medium))
+                            .foregroundStyle(.white)
+                    }
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 18)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                }
+                .allowsHitTesting(false)
             }
         }
         .overlay {

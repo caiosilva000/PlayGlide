@@ -121,8 +121,9 @@ actor CaptureCatalog {
         return status == noErr ? value : nil
     }
 
-    /// Queries the active CoreAudio output device's combined hardware + stream + safety + I/O buffer latency.
-    static func audioOutputLatencySeconds(uniqueID: String?) -> Double {
+    /// Resolves the physical CoreAudio output device identity and combined hardware + stream + safety + I/O buffer
+    /// latency. Always call outside real-time audio locks.
+    static func resolveAudioOutputIdentity(uniqueID: String?) -> AudioOutputDeviceIdentity? {
         let deviceID: AudioObjectID
         if let uniqueID, !uniqueID.isEmpty {
             var resolved = AudioObjectID(kAudioObjectUnknown)
@@ -137,7 +138,7 @@ actor CaptureCatalog {
                     AudioObjectID(kAudioObjectSystemObject), &address,
                     UInt32(MemoryLayout<CFString>.size), uidPointer, &size, &resolved)
             }
-            guard status == noErr, resolved != AudioObjectID(kAudioObjectUnknown) else { return 0 }
+            guard status == noErr, resolved != AudioObjectID(kAudioObjectUnknown) else { return nil }
             deviceID = resolved
         } else {
             var defaultID = AudioObjectID(kAudioObjectUnknown)
@@ -150,9 +151,10 @@ actor CaptureCatalog {
                 AudioObjectGetPropertyData(
                     AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &defaultID) == noErr,
                 defaultID != AudioObjectID(kAudioObjectUnknown)
-            else { return 0 }
+            else { return nil }
             deviceID = defaultID
         }
+        let resolvedUID = coreAudioString(objectID: deviceID, selector: kAudioDevicePropertyDeviceUID) ?? uniqueID ?? ""
         var sampleRateAddress = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyNominalSampleRate,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -162,7 +164,7 @@ actor CaptureCatalog {
         guard
             AudioObjectGetPropertyData(deviceID, &sampleRateAddress, 0, nil, &sampleRateSize, &sampleRate) == noErr,
             sampleRate.isFinite, sampleRate >= 8_000
-        else { return 0 }
+        else { return nil }
 
         let scope = kAudioDevicePropertyScopeOutput
         let deviceLatency =
@@ -190,7 +192,18 @@ actor CaptureCatalog {
             }
         }
         let totalSeconds = Double(deviceLatency + streamLatency + safetyOffset + bufferFrames) / sampleRate
-        return totalSeconds.isFinite ? min(0.25, max(0, totalSeconds)) : 0
+        let clampedLatency = totalSeconds.isFinite ? min(0.25, max(0, totalSeconds)) : 0
+        return AudioOutputDeviceIdentity(
+            deviceID: deviceID,
+            uniqueID: resolvedUID,
+            nominalSampleRate: sampleRate,
+            bufferFrameSize: bufferFrames,
+            outputLatencySeconds: clampedLatency)
+    }
+
+    /// Queries the active CoreAudio output device's combined hardware + stream + safety + I/O buffer latency.
+    static func audioOutputLatencySeconds(uniqueID: String?) -> Double {
+        resolveAudioOutputIdentity(uniqueID: uniqueID)?.outputLatencySeconds ?? 0
     }
 
     static func availableAudioDevices() -> [AVCaptureDevice] {
@@ -303,9 +316,14 @@ actor AVFoundationCaptureSource: VideoCaptureSource {
     private var audioDelegate: CaptureAudioDelegate?
     private var audioMonitor: CaptureAudioMonitor?
     private var activeDevice: AVCaptureDevice?
+    private var selectedDeviceFormat: AVCaptureDevice.Format?
     private var observedDeviceIDs: Set<String> = []
     private var recoveryPolicy = CaptureSessionRecoveryPolicy()
     private var recoveryTask: Task<Void, Never>?
+    private var watchdogTask: Task<Void, Never>?
+    private var lastFrameReceivedAt: Double = 0
+    private var lastWatchdogRecoveryAt: Double = -Double.infinity
+    private var needsRecoveryPolicyReset = false
     private var stopRequested = false
     private var continuation: AsyncThrowingStream<VideoFrame, Error>.Continuation?
     private var observations: [any NSObjectProtocol] = []
@@ -438,7 +456,10 @@ actor AVFoundationCaptureSource: VideoCaptureSource {
         continuation = pair.continuation
         let sink = CaptureDelegate(
             continuation: pair.continuation, format: format, mailbox: mailbox, generation: generation,
-            colorMode: colorMode)
+            colorMode: colorMode, synchronizationClock: session.synchronizationClock,
+            onHealthyFrame: { [weak self] arrival in
+                Task { await self?.noteHealthyFrame(at: arrival) }
+            })
         delegate = sink
         try device.lockForConfiguration()
         defer { device.unlockForConfiguration() }
@@ -516,6 +537,7 @@ actor AVFoundationCaptureSource: VideoCaptureSource {
             session.addConnection(connection)
             let monitor = CaptureAudioMonitor(
                 mailbox: mailbox, generation: generation,
+                installSystemObserver: true,
                 failure: { pair.continuation.finish(throwing: PipelineError($0)) })
             let audioSink = CaptureAudioDelegate(monitor: monitor)
             audioMonitor = monitor
@@ -525,11 +547,16 @@ actor AVFoundationCaptureSource: VideoCaptureSource {
             observedDeviceIDs.insert(audioInput.device.uniqueID)
         }
         session.commitConfiguration()
+        sink.setSynchronizationClock(session.synchronizationClock)
         activeDevice = device
+        selectedDeviceFormat = selected
+        lastFrameReceivedAt = mediaHostTime()
         installObservations()
+        startNoFrameWatchdog()
         try Task.checkCancellation()
         // Keep the configuration lock through startRunning on macOS; never execute this on MainActor.
         session.startRunning()
+        sink.setSynchronizationClock(session.synchronizationClock)
         guard session.isRunning else {
             throw PipelineError(
                 AppText(
@@ -592,6 +619,59 @@ actor AVFoundationCaptureSource: VideoCaptureSource {
         }
     }
 
+    private func noteHealthyFrame(at arrival: Double) {
+        lastFrameReceivedAt = arrival
+        if needsRecoveryPolicyReset {
+            needsRecoveryPolicyReset = false
+            recoveryPolicy.reset()
+        }
+    }
+
+    private func startNoFrameWatchdog() {
+        watchdogTask?.cancel()
+        watchdogTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(2))
+                guard !Task.isCancelled, let self else { break }
+                await self.checkNoFrameWatchdog()
+            }
+        }
+    }
+
+    private func checkNoFrameWatchdog() {
+        guard !stopRequested, continuation != nil, recoveryTask == nil else { return }
+        guard activeDevice?.isConnected == true else { return }
+        let now = mediaHostTime()
+        // Trigger at most one gentle format-preserving re-handshake every 10 s if stalled > 4 s.
+        guard now - lastFrameReceivedAt > 4.0, now - lastWatchdogRecoveryAt >= 10.0 else { return }
+        lastWatchdogRecoveryAt = now
+        reapplyFormatAndRestartSession()
+    }
+
+    private func reapplyFormatAndRestartSession() {
+        guard let device = activeDevice, device.isConnected else { return }
+        if session.isRunning {
+            session.stopRunning()
+        }
+        if let selected = selectedDeviceFormat {
+            do {
+                try device.lockForConfiguration()
+                defer { device.unlockForConfiguration() }
+                device.activeFormat = selected
+                device.activeVideoMinFrameDuration = format.duration
+                device.activeVideoMaxFrameDuration = format.duration
+                if Self.prefersSRGBActiveColorSpace(for: colorMode), selected.supportedColorSpaces.contains(.sRGB) {
+                    device.activeColorSpace = .sRGB
+                }
+                session.startRunning()
+                return
+            } catch {
+                // Fall back to restarting without configuration lock if driver transiently rejects locking.
+            }
+        }
+        session.startRunning()
+    }
+
     private func attemptSessionRecovery(_ detail: AppText) {
         recoveryTask = nil
         guard !stopRequested, continuation != nil else { return }
@@ -600,12 +680,11 @@ actor AVFoundationCaptureSource: VideoCaptureSource {
             return
         }
         // runtimeErrorNotification can fire while session.isRunning still reports true;
-        // stop first so CMIOGraph tears down the stalled stream before restarting.
+        // stop first so CMIOGraph tears down the stalled stream before restarting with locked format.
+        reapplyFormatAndRestartSession()
         if session.isRunning {
-            session.stopRunning()
-        }
-        session.startRunning()
-        if session.isRunning {
+            needsRecoveryPolicyReset = true
+            lastFrameReceivedAt = mediaHostTime()
             mailbox.mutate(generation) { $0.captureRecoveries += 1 }
         } else {
             handleRuntimeError(detail)
@@ -613,6 +692,8 @@ actor AVFoundationCaptureSource: VideoCaptureSource {
     }
 
     private func fail(_ message: AppText) {
+        watchdogTask?.cancel()
+        watchdogTask = nil
         recoveryTask?.cancel()
         recoveryTask = nil
         continuation?.finish(throwing: PipelineError(message))
@@ -620,6 +701,8 @@ actor AVFoundationCaptureSource: VideoCaptureSource {
 
     func stop() async {
         stopRequested = true
+        watchdogTask?.cancel()
+        watchdogTask = nil
         recoveryTask?.cancel()
         recoveryTask = nil
         audioMonitor?.stop()
@@ -640,6 +723,7 @@ actor AVFoundationCaptureSource: VideoCaptureSource {
         await withCheckedContinuation { continuation in queue.async { continuation.resume() } }
         await withCheckedContinuation { continuation in audioQueue.async { continuation.resume() } }
         activeDevice = nil
+        selectedDeviceFormat = nil
         delegate = nil
         audioDelegate = nil
         audioMonitor = nil
@@ -653,21 +737,41 @@ private final class CaptureDelegate: NSObject, AVCaptureVideoDataOutputSampleBuf
     let mailbox: FrameMailbox
     let generation: UUID
     let colorMode: InputColorMode
+    private let synchronizationClock = Mutex<CMClock?>(nil)
+    private let onHealthyFrame: (@Sendable (Double) -> Void)?
     private let ingest: CaptureFrameIngest
     private var gate = CaptureSampleGate()
     private var sequence: Int64 = 0
     private var activeWarning: AppText?
+    private var lastHealthyNotificationAt: Double = -Double.infinity
 
     init(
         continuation: AsyncThrowingStream<VideoFrame, Error>.Continuation, format: CaptureFormatDescriptor,
-        mailbox: FrameMailbox, generation: UUID, colorMode: InputColorMode = .sdrRec709
+        mailbox: FrameMailbox, generation: UUID, colorMode: InputColorMode = .sdrRec709,
+        synchronizationClock: CMClock? = nil, onHealthyFrame: (@Sendable (Double) -> Void)? = nil
     ) {
         self.continuation = continuation
         self.format = format
         self.mailbox = mailbox
         self.generation = generation
         self.colorMode = colorMode
+        self.synchronizationClock.withLock { $0 = synchronizationClock }
+        self.onHealthyFrame = onHealthyFrame
         self.ingest = CaptureFrameIngest(colorMode: colorMode)
+    }
+
+    func setSynchronizationClock(_ clock: CMClock?) {
+        guard let clock else { return }
+        synchronizationClock.withLock { $0 = clock }
+    }
+
+    static func sampleAgeSeconds(sampleTime: CMTime, arrival: Double, clock: CMClock?) -> Double? {
+        guard let clock, sampleTime.isNumeric else { return nil }
+        let hostTime = CMSyncConvertTime(sampleTime, from: clock, to: CMClockGetHostTimeClock())
+        guard hostTime.isNumeric else { return nil }
+        let age = arrival - hostTime.seconds
+        guard age.isFinite, age >= 0, age <= 5.0 else { return nil }
+        return age
     }
     func captureOutput(
         _ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection
@@ -709,11 +813,17 @@ private final class CaptureDelegate: NSObject, AVCaptureVideoDataOutputSampleBuf
                         sequence: sequence, arrivalTime: arrival, pictureSignature: owned.signature)
                     sequence += 1
                     activeWarning = nil
+                    let sampleAge = Self.sampleAgeSeconds(
+                        sampleTime: time, arrival: arrival, clock: synchronizationClock.withLock { $0 })
                     mailbox.recordCaptureIngest(
                         copied: owned.copied, seconds: mediaHostTime() - arrival,
                         surface: owned.changedDescription?.summary, rehandshaked: rehandshaked,
-                        detectedHDR10: owned.isHDR10PQ, generation: generation)
+                        detectedHDR10: owned.isHDR10PQ, sampleAgeSeconds: sampleAge, generation: generation)
                     mailbox.capture(frame, generation: generation)
+                    if let onHealthyFrame, arrival - lastHealthyNotificationAt >= 0.5 {
+                        lastHealthyNotificationAt = arrival
+                        onHealthyFrame(arrival)
+                    }
                     switch continuation.yield(frame) {
                     case .dropped(let dropped): mailbox.recordInputOverwrite(dropped, generation: generation)
                     case .terminated: break
@@ -856,61 +966,89 @@ final class CaptureAudioMonitor: Sendable {
         var appliedGain: (volume: Float, muted: Bool)?
         var appliedOutputRequested: String?
         var appliedOutputUID: String?
+        var appliedOutputIdentity: AudioOutputDeviceIdentity?
+        var failedOutputDevices: [String: Double] = [:]
         var lastOutputRouteCheck: Double = 0
         var lastTelemetry: PublishedAudioTelemetry?
         var lastTelemetryError: Double?
         var lastTelemetryTime: Double = 0
         var trace = TraceWindow()
     }
+    private static let failedDeviceCooldownSeconds = 30.0
     private let state = Mutex(State())
     private let mailbox: FrameMailbox
     private let generation: UUID
     private let failure: @Sendable (AppText) -> Void
     private let makePlayback: @Sendable () -> any CaptureAudioPlayback
-    private let resolveOutputDevice: @Sendable (String) -> String?
+    private let resolveOutputRoute: @Sendable (String) -> AudioOutputRouteResolution
     private let hostTime: @Sendable () -> Double
     private let immediatePump: Bool
     private let smoothSync: Bool
     private let trace: Bool
+    private let installSystemObserver: Bool
+    private let routeObserver = Mutex<CoreAudioOutputObserver?>(nil)
 
     init(
         mailbox: FrameMailbox, generation: UUID,
         makePlayback: @escaping @Sendable () -> any CaptureAudioPlayback = { SampleBufferAudioPlayback() },
-        resolveOutputDevice: @escaping @Sendable (String) -> String? = { requested in
-            AudioOutputRouteResolver.resolvedDeviceUID(
-                requested: requested, available: CaptureCatalog.availableAudioOutputDevices())
-        },
+        resolveOutputDevice: (@Sendable (String) -> String?)? = nil,
+        resolveOutputRoute: (@Sendable (String) -> AudioOutputRouteResolution)? = nil,
         hostTime: @escaping @Sendable () -> Double = { mediaHostTime() },
         immediatePump: Bool = CaptureAudioMonitor.immediatePumpEnabled,
         smoothSync: Bool = CaptureAudioMonitor.smoothSyncEnabled,
         trace: Bool = CaptureAudioMonitor.traceEnabled,
+        installSystemObserver: Bool = false,
         failure: @escaping @Sendable (AppText) -> Void
     ) {
         self.mailbox = mailbox
         self.generation = generation
         self.failure = failure
         self.makePlayback = makePlayback
-        self.resolveOutputDevice = resolveOutputDevice
+        if let resolveOutputRoute {
+            self.resolveOutputRoute = resolveOutputRoute
+        } else if let resolveOutputDevice {
+            self.resolveOutputRoute = { requested in
+                AudioOutputRouteResolution(targetUID: resolveOutputDevice(requested), physical: nil)
+            }
+        } else if installSystemObserver {
+            self.resolveOutputRoute = { requested in
+                let target = AudioOutputRouteResolver.resolvedDeviceUID(
+                    requested: requested, available: CaptureCatalog.availableAudioOutputDevices())
+                let physical = CaptureCatalog.resolveAudioOutputIdentity(uniqueID: target)
+                return AudioOutputRouteResolution(targetUID: target, physical: physical)
+            }
+        } else {
+            self.resolveOutputRoute = { requested in
+                let target = AudioOutputRouteResolver.resolvedDeviceUID(
+                    requested: requested, available: CaptureCatalog.availableAudioOutputDevices())
+                return AudioOutputRouteResolution(targetUID: target, physical: nil)
+            }
+        }
         self.hostTime = hostTime
         self.immediatePump = immediatePump
         self.smoothSync = smoothSync
         self.trace = trace
+        self.installSystemObserver = installSystemObserver
     }
 
     func start(on queue: DispatchQueue? = nil) {
         let controls = mailbox.audioControls()
         let requestedOutput = controls.normalizedOutputDeviceID
-        let resolvedOutput = resolveOutputDevice(requestedOutput)
+        let resolution = resolveOutputRoute(requestedOutput)
         let startedAt = hostTime()
         state.withLock {
             guard !$0.active else { return }
             let output = makePlayback()
             let gain = (volume: controls.clampedVolume, muted: controls.muted)
-            output.setOutputDevice(uniqueID: resolvedOutput)
+            output.setOutputDevice(uniqueID: resolution.targetUID)
+            if let latency = resolution.physical?.outputLatencySeconds {
+                output.updateOutputLatency(latency)
+            }
             output.setGain(volume: gain.volume, muted: gain.muted)
             $0.appliedGain = gain
             $0.appliedOutputRequested = requestedOutput
-            $0.appliedOutputUID = resolvedOutput
+            $0.appliedOutputUID = resolution.targetUID
+            $0.appliedOutputIdentity = resolution.physical
             $0.lastOutputRouteCheck = startedAt
             $0.playback = output
             $0.active = true
@@ -922,11 +1060,50 @@ final class CaptureAudioMonitor: Sendable {
                 timer.resume()
             }
         }
+        if installSystemObserver {
+            let observer = CoreAudioOutputObserver { [weak self] devicesChanged in
+                self?.notifyAudioOutputChanged(devicesChanged: devicesChanged)
+            }
+            observer.start(observingDeviceID: resolution.physical?.deviceID)
+            routeObserver.withLock { $0 = observer }
+        }
         mailbox.mutate(generation) {
             $0.audioStatus = AppText("等待音频与视频呈现", "Waiting for audio and video")
             $0.audioMuted = controls.muted
             $0.audioVolume = controls.clampedVolume
             $0.audioOffsetMilliseconds = controls.clampedOffsetMilliseconds
+        }
+    }
+
+    /// Re-resolves the active audio output route and physical latency off-lock (e.g. when macOS changes the
+    /// default output device, plugs/unplugs an audio device, or updates the I/O buffer size) and applies any
+    /// real change atomically. Duplicate notifications with identical physical identity are idempotent no-ops.
+    func notifyAudioOutputChanged(devicesChanged: Bool = true) {
+        let controls = mailbox.audioControls()
+        let requestedOutput = controls.normalizedOutputDeviceID
+        let now = hostTime()
+        let queryOutput: String? = state.withLock { state -> String? in
+            guard state.active else { return nil }
+            if devicesChanged {
+                state.failedOutputDevices.removeAll(keepingCapacity: true)
+            }
+            let blacklisted =
+                !requestedOutput.isEmpty
+                && state.failedOutputDevices[requestedOutput].map { now - $0 < Self.failedDeviceCooldownSeconds }
+                    == true
+            return blacklisted ? "" : requestedOutput
+        }
+        guard let queryOutput else { return }
+        let resolution = resolveOutputRoute(queryOutput)
+        let observedDeviceID = state.withLock { state -> AudioObjectID? in
+            guard state.active, let output = state.playback else { return nil }
+            applyResolvedOutput(
+                resolution, requestedOutput: requestedOutput, now: now, flushed: false,
+                output: output, state: &state)
+            return state.appliedOutputIdentity?.deviceID
+        }
+        if let observer = routeObserver.withLock({ $0 }) {
+            observer.observeDevice(observedDeviceID)
         }
     }
 
@@ -985,7 +1162,8 @@ final class CaptureAudioMonitor: Sendable {
             }
             let result = $0.buffers.append(
                 time: pts, duration: duration, payload: PCM(data: data, format: format, sampleCount: sampleCount),
-                negativeJitterTolerance: smoothSync ? 0.002 : 0.000_001)
+                negativeJitterTolerance: smoothSync ? 0.002 : 0.000_001,
+                committedBeforeSequence: $0.nextSequence)
             if trace {
                 let gapUs = $0.buffers.lastGapSeconds * 1_000_000
                 $0.trace.minGapUs = min($0.trace.minGapUs, gapUs)
@@ -1005,6 +1183,7 @@ final class CaptureAudioMonitor: Sendable {
             mailbox.mutate(generation) {
                 $0.audioReceived += 1
                 $0.audioDropped += result.dropped
+                $0.audioHistoryEvicted += result.evictedHistory
                 $0.audioFormat = AppText(
                     "\(Int(audio.mSampleRate)) Hz · \(audio.mChannelsPerFrame) 声道 PCM",
                     "\(Int(audio.mSampleRate)) Hz · \(audio.mChannelsPerFrame)-channel PCM")
@@ -1030,13 +1209,75 @@ final class CaptureAudioMonitor: Sendable {
 
     func pump() {
         let controls = mailbox.audioControls()
-        state.withLock {
-            pumpLocked(&$0, controls: controls)
+        let requestedOutput = controls.normalizedOutputDeviceID
+        let now = hostTime()
+        let check: (needed: Bool, flushed: Bool) = state.withLock { state in
+            guard state.active, let output = state.playback else { return (false, false) }
+            let flushed = output.consumeAutomaticFlush()
+            if state.appliedOutputRequested != requestedOutput {
+                state.failedOutputDevices.removeValue(forKey: requestedOutput)
+                return (true, flushed)
+            }
+            let blacklisted =
+                !requestedOutput.isEmpty
+                && state.failedOutputDevices[requestedOutput].map { now - $0 < Self.failedDeviceCooldownSeconds }
+                    == true
+            let periodicRetry =
+                !requestedOutput.isEmpty && !blacklisted && now - state.lastOutputRouteCheck >= 1.0
+            return (flushed || periodicRetry, flushed)
+        }
+        let resolved = check.needed ? resolveOutputRoute(requestedOutput) : nil
+        let (observedDeviceID, needsAsyncFallbackIdentity) = state.withLock {
+            state -> (AudioObjectID?, Bool) in
+            guard state.active else { return (nil, false) }
+            let fellBack = pumpLocked(
+                &state, controls: controls, preResolvedRoute: resolved, preFlushed: check.flushed)
+            return (state.appliedOutputIdentity?.deviceID, fellBack)
+        }
+        if check.needed, let observer = routeObserver.withLock({ $0 }) {
+            observer.observeDevice(observedDeviceID)
+        }
+        if needsAsyncFallbackIdentity {
+            notifyAudioOutputChanged(devicesChanged: false)
         }
     }
 
-    private func pumpLocked(_ state: inout State, controls: AudioPlaybackControls) {
-        guard state.active, var output = state.playback else { return }
+    private func applyResolvedOutput(
+        _ resolution: AudioOutputRouteResolution, requestedOutput: String, now: Double, flushed: Bool,
+        output: any CaptureAudioPlayback, state: inout State
+    ) {
+        let uidChanged = resolution.targetUID != state.appliedOutputUID
+        let physicalChanged = resolution.physical != nil && resolution.physical != state.appliedOutputIdentity
+        state.appliedOutputRequested = requestedOutput
+        state.lastOutputRouteCheck = now
+        if uidChanged || physicalChanged {
+            if uidChanged {
+                output.setOutputDevice(uniqueID: resolution.targetUID)
+            }
+            if let latency = resolution.physical?.outputLatencySeconds {
+                output.updateOutputLatency(latency)
+            }
+            state.appliedOutputUID = resolution.targetUID
+            state.appliedOutputIdentity = resolution.physical
+        }
+        if flushed || ((uidChanged || physicalChanged) && state.controller.rate > 0) {
+            if trace {
+                if flushed { state.trace.automaticFlushes += 1 }
+                Self.emitTrace(
+                    String(
+                        format: "PLAYGLIDE_AUDIO_EVENT kind=%@ now=%.3f outLatMs=%.2f",
+                        flushed ? "automaticFlush" : "routeChanged", now, output.outputLatencySeconds * 1000))
+            }
+            resetPlayback(&state, clearBuffers: false)
+        }
+    }
+
+    @discardableResult
+    private func pumpLocked(
+        _ state: inout State, controls: AudioPlaybackControls,
+        preResolvedRoute: AudioOutputRouteResolution? = nil, preFlushed: Bool = false
+    ) -> Bool {
+        guard state.active, var output = state.playback else { return false }
         let now = hostTime()
         let gain = (volume: controls.clampedVolume, muted: controls.muted)
         if state.appliedGain?.volume != gain.volume || state.appliedGain?.muted != gain.muted {
@@ -1044,46 +1285,41 @@ final class CaptureAudioMonitor: Sendable {
             state.appliedGain = gain
         }
         let requestedOutput = controls.normalizedOutputDeviceID
-        let flushed = output.consumeAutomaticFlush()
-        let shouldCheckRoute =
-            flushed || state.appliedOutputRequested != requestedOutput
-            || (!requestedOutput.isEmpty && now - state.lastOutputRouteCheck >= 1.0)
-        if shouldCheckRoute {
-            let resolvedOutput = resolveOutputDevice(requestedOutput)
-            let routeChanged = resolvedOutput != state.appliedOutputUID
-            state.appliedOutputRequested = requestedOutput
-            state.lastOutputRouteCheck = now
-            if routeChanged {
-                output.setOutputDevice(uniqueID: resolvedOutput)
-                state.appliedOutputUID = resolvedOutput
+        if let preResolvedRoute {
+            applyResolvedOutput(
+                preResolvedRoute, requestedOutput: requestedOutput, now: now, flushed: preFlushed,
+                output: output, state: &state)
+        } else if preFlushed {
+            if trace {
+                state.trace.automaticFlushes += 1
+                Self.emitTrace(
+                    String(
+                        format: "PLAYGLIDE_AUDIO_EVENT kind=automaticFlush now=%.3f outLatMs=%.2f",
+                        now, output.outputLatencySeconds * 1000))
             }
-            if flushed || (routeChanged && state.controller.rate > 0) {
-                if trace {
-                    if flushed { state.trace.automaticFlushes += 1 }
-                    Self.emitTrace(
-                        String(
-                            format: "PLAYGLIDE_AUDIO_EVENT kind=%@ now=%.3f outLatMs=%.2f",
-                            flushed ? "automaticFlush" : "routeChanged", now, output.outputLatencySeconds * 1000))
-                }
-                resetPlayback(&state, clearBuffers: false)
-            }
+            resetPlayback(&state, clearBuffers: false)
         }
+        var fellBackToDefault = false
         if let error = output.failure {
-            if state.appliedOutputUID != nil {
-                // Dedicated output device failed or unplugged: recreate playback on system default.
+            if let failedUID = state.appliedOutputUID {
+                // Dedicated output device failed or unplugged: blacklist it during cooldown so 1 Hz checks
+                // do not create an endless disconnect loop, and recreate playback on system default.
+                state.failedOutputDevices[failedUID] = now
                 resetPlayback(&state, clearBuffers: false)
                 let fallback = makePlayback()
                 fallback.setOutputDevice(uniqueID: nil)
                 fallback.setGain(volume: gain.volume, muted: gain.muted)
                 state.playback = fallback
                 state.appliedOutputUID = nil
+                state.appliedOutputIdentity = nil
                 state.lastOutputRouteCheck = now
                 output = fallback
+                fellBackToDefault = true
             } else {
                 fail(
                     AppText("音频播放失败：\(error.chinese)", "Audio playback failed: \(error.english)"),
                     state: &state)
-                return
+                return false
             }
         }
         let anchor =
@@ -1216,7 +1452,7 @@ final class CaptureAudioMonitor: Sendable {
                     $0.audioOffsetMilliseconds = telemetry.offsetMilliseconds
                 }
             }
-            return
+            return fellBackToDefault
         }
         let start = alignment?.0 ?? playback
         let horizon = CMTimeSubtract(anchor.mediaTime(at: max(playbackNow, hostTime()) + 0.08), offsetTime)
@@ -1239,7 +1475,7 @@ final class CaptureAudioMonitor: Sendable {
                 fail(
                     AppText("无法构建采集卡音频播放缓冲", "Could not create the capture audio playback buffer."),
                     state: &state, aligning: alignment != nil)
-                return
+                return false
             }
             enqueuedCount += 1
             state.lastEnqueuedEnd = entry.end
@@ -1300,13 +1536,13 @@ final class CaptureAudioMonitor: Sendable {
                     $0.audioVolume = telemetry.volume
                     $0.audioOffsetMilliseconds = telemetry.offsetMilliseconds
                 }
-                return
+                return fellBackToDefault
             }
             if let error = output.failure {
                 fail(
                     AppText("音频播放失败：\(error.chinese)", "Audio playback failed: \(error.english)"),
                     state: &state, aligning: true)
-                return
+                return false
             }
             output.setRate(1, time: time, hostTime: CMTime(seconds: hostTime, preferredTimescale: 1_000_000_000))
             finishAlignmentWait(&state, at: now)
@@ -1341,6 +1577,7 @@ final class CaptureAudioMonitor: Sendable {
                 $0.audioOffsetMilliseconds = telemetry.offsetMilliseconds
             }
         }
+        return fellBackToDefault
     }
 
     private func finishAlignmentWait(_ value: inout State, at now: Double, failed: Bool = false) {
@@ -1381,6 +1618,12 @@ final class CaptureAudioMonitor: Sendable {
     }
 
     func stop() {
+        let observer = routeObserver.withLock { current -> CoreAudioOutputObserver? in
+            let existing = current
+            current = nil
+            return existing
+        }
+        observer?.stop()
         state.withLock {
             $0.active = false
             $0.timer?.cancel()
@@ -1395,6 +1638,128 @@ final class CaptureAudioMonitor: Sendable {
     }
 }
 
+/// Event-driven CoreAudio output route and device-parameter observer. All HAL queries run on its dedicated
+/// background queue so real-time audio locks never block on `coreaudiod` IPC.
+private final class CoreAudioOutputObserver: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "com.playglide.audio.route", qos: .utility)
+    private let onChange: @Sendable (Bool) -> Void
+    private var active = false
+    private var observedDeviceID: AudioObjectID?
+    private var defaultOutputListener: AudioObjectPropertyListenerBlock?
+    private var devicesListener: AudioObjectPropertyListenerBlock?
+    private var deviceParamListener: AudioObjectPropertyListenerBlock?
+
+    init(onChange: @escaping @Sendable (Bool) -> Void) {
+        self.onChange = onChange
+    }
+
+    func start(observingDeviceID deviceID: AudioObjectID?) {
+        queue.async { [weak self] in
+            guard let self, !self.active else { return }
+            self.active = true
+            let handler = self.onChange
+            let defaultBlock: AudioObjectPropertyListenerBlock = { _, _ in
+                NotificationCenter.default.post(name: .playGlideAudioOutputDevicesDidChange, object: nil)
+                handler(false)
+            }
+            let devicesBlock: AudioObjectPropertyListenerBlock = { _, _ in
+                NotificationCenter.default.post(name: .playGlideAudioOutputDevicesDidChange, object: nil)
+                handler(true)
+            }
+            self.defaultOutputListener = defaultBlock
+            self.devicesListener = devicesBlock
+            var defaultAddress = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain)
+            var devicesAddress = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDevices,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain)
+            AudioObjectAddPropertyListenerBlock(
+                AudioObjectID(kAudioObjectSystemObject), &defaultAddress, self.queue, defaultBlock)
+            AudioObjectAddPropertyListenerBlock(
+                AudioObjectID(kAudioObjectSystemObject), &devicesAddress, self.queue, devicesBlock)
+            self.attachDeviceListenersLocked(deviceID)
+        }
+    }
+
+    func observeDevice(_ deviceID: AudioObjectID?) {
+        queue.async { [weak self] in
+            guard let self, self.active else { return }
+            self.attachDeviceListenersLocked(deviceID)
+        }
+    }
+
+    func stop() {
+        queue.sync {
+            guard active else { return }
+            active = false
+            detachDeviceListenersLocked()
+            if let defaultOutputListener {
+                var address = AudioObjectPropertyAddress(
+                    mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                    mScope: kAudioObjectPropertyScopeGlobal,
+                    mElement: kAudioObjectPropertyElementMain)
+                AudioObjectRemovePropertyListenerBlock(
+                    AudioObjectID(kAudioObjectSystemObject), &address, queue, defaultOutputListener)
+                self.defaultOutputListener = nil
+            }
+            if let devicesListener {
+                var address = AudioObjectPropertyAddress(
+                    mSelector: kAudioHardwarePropertyDevices,
+                    mScope: kAudioObjectPropertyScopeGlobal,
+                    mElement: kAudioObjectPropertyElementMain)
+                AudioObjectRemovePropertyListenerBlock(
+                    AudioObjectID(kAudioObjectSystemObject), &address, queue, devicesListener)
+                self.devicesListener = nil
+            }
+        }
+    }
+
+    private func attachDeviceListenersLocked(_ deviceID: AudioObjectID?) {
+        guard observedDeviceID != deviceID else { return }
+        detachDeviceListenersLocked()
+        guard let deviceID, deviceID != AudioObjectID(kAudioObjectUnknown) else { return }
+        let handler = onChange
+        let block: AudioObjectPropertyListenerBlock = { _, _ in
+            handler(false)
+        }
+        deviceParamListener = block
+        observedDeviceID = deviceID
+        var bufferAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyBufferFrameSize,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain)
+        var rateAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+        AudioObjectAddPropertyListenerBlock(deviceID, &bufferAddress, queue, block)
+        AudioObjectAddPropertyListenerBlock(deviceID, &rateAddress, queue, block)
+    }
+
+    private func detachDeviceListenersLocked() {
+        guard let deviceID = observedDeviceID, let block = deviceParamListener else {
+            observedDeviceID = nil
+            deviceParamListener = nil
+            return
+        }
+        var bufferAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyBufferFrameSize,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain)
+        var rateAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+        AudioObjectRemovePropertyListenerBlock(deviceID, &bufferAddress, queue, block)
+        AudioObjectRemovePropertyListenerBlock(deviceID, &rateAddress, queue, block)
+        observedDeviceID = nil
+        deviceParamListener = nil
+    }
+}
+
 /// Kept behind an injectable boundary so synchronization tests never open an audio output device.
 protocol CaptureAudioPlayback: AnyObject {
     var currentTime: CMTime { get }
@@ -1404,6 +1769,7 @@ protocol CaptureAudioPlayback: AnyObject {
     func setRate(_ rate: Float, time: CMTime, hostTime: CMTime)
     func setGain(volume: Float, muted: Bool)
     func setOutputDevice(uniqueID: String?)
+    func updateOutputLatency(_ seconds: Double)
     func consumeAutomaticFlush() -> Bool
     func enqueue(_ buffer: CMSampleBuffer)
     func flush()
@@ -1411,6 +1777,7 @@ protocol CaptureAudioPlayback: AnyObject {
 
 extension CaptureAudioPlayback {
     var outputLatencySeconds: Double { 0 }
+    func updateOutputLatency(_ seconds: Double) {}
 }
 
 final class SampleBufferAudioPlayback: CaptureAudioPlayback {
@@ -1424,7 +1791,7 @@ final class SampleBufferAudioPlayback: CaptureAudioPlayback {
     private(set) var outputLatencySeconds: Double
 
     init() {
-        outputLatencySeconds = CaptureCatalog.audioOutputLatencySeconds(uniqueID: nil)
+        outputLatencySeconds = 0
         synchronizer.addRenderer(renderer)
         synchronizer.delaysRateChangeUntilHasSufficientMediaData = false
         renderer.audioTimePitchAlgorithm = .varispeed
@@ -1459,7 +1826,11 @@ final class SampleBufferAudioPlayback: CaptureAudioPlayback {
         if renderer.audioOutputDeviceUniqueID != uniqueID {
             renderer.audioOutputDeviceUniqueID = uniqueID
         }
-        outputLatencySeconds = CaptureCatalog.audioOutputLatencySeconds(uniqueID: uniqueID)
+    }
+    func updateOutputLatency(_ seconds: Double) {
+        if seconds.isFinite {
+            outputLatencySeconds = min(0.25, max(0, seconds))
+        }
     }
     func consumeAutomaticFlush() -> Bool {
         flushedAutomatically.value.withLock {

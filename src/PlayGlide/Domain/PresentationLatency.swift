@@ -33,19 +33,33 @@ struct AudioBufferQueue<Payload> {
     }
 
     /// A discontinuity invalidates already-scheduled audio as well as the local queue.
+    /// When `committedBeforeSequence` is provided, evicting already-enqueued history (`entry.sequence < committedBeforeSequence`)
+    /// is accounted under `evictedHistory` instead of `dropped` so true unplayed overflow remains visible.
     mutating func append(
-        time: CMTime, duration: CMTime, payload: Payload, negativeJitterTolerance: Double = 0.000_001
-    ) -> (accepted: Bool, reset: Bool, dropped: Int) {
+        time: CMTime, duration: CMTime, payload: Payload, negativeJitterTolerance: Double = 0.000_001,
+        committedBeforeSequence: Int64? = nil
+    ) -> (accepted: Bool, reset: Bool, dropped: Int, evictedHistory: Int) {
         guard time.isNumeric, duration.isNumeric, time.seconds >= 0,
             duration.seconds > 0, duration.seconds <= 0.1
-        else { return (false, false, 1) }
+        else { return (false, false, 1, 0) }
         let end = CMTimeAdd(time, duration)
         let gap = previousEnd.map { CMTimeSubtract(time, $0).seconds } ?? 0
         lastGapSeconds = gap
         let reset = gap < -max(0.000_001, negativeJitterTolerance) || gap > 0.25
         var dropped = 0
+        var evictedHistory = 0
         if reset {
-            dropped = entries.count
+            if let committedBeforeSequence {
+                for entry in entries {
+                    if entry.sequence < committedBeforeSequence {
+                        evictedHistory += 1
+                    } else {
+                        dropped += 1
+                    }
+                }
+            } else {
+                dropped = entries.count
+            }
             entries.removeAll(keepingCapacity: true)
         }
         entries.append(Entry(sequence: sequence, time: time, end: end, payload: payload))
@@ -54,10 +68,14 @@ struct AudioBufferQueue<Payload> {
         while entries.count > capacity
             || (entries.count > 1 && CMTimeSubtract(end, entries[0].time).seconds > maximumDuration)
         {
-            entries.removeFirst()
-            dropped += 1
+            let removed = entries.removeFirst()
+            if let committedBeforeSequence, removed.sequence < committedBeforeSequence {
+                evictedHistory += 1
+            } else {
+                dropped += 1
+            }
         }
-        return (true, reset, dropped)
+        return (true, reset, dropped, evictedHistory)
     }
 
     func contains(_ time: CMTime) -> Bool {

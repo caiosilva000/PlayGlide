@@ -727,9 +727,13 @@ final class ContentDetector {
         guard CVPixelBufferLockBaseAddress(previousBuffer, .readOnly) == kCVReturnSuccess else { return false }
         defer { CVPixelBufferUnlockBaseAddress(previousBuffer, .readOnly) }
         let planar = CVPixelBufferIsPlanar(currentBuffer)
-        guard CVPixelBufferGetPixelFormatType(currentBuffer) == CVPixelBufferGetPixelFormatType(previousBuffer)
+        guard planar == CVPixelBufferIsPlanar(previousBuffer),
+            CVPixelBufferGetPixelFormatType(currentBuffer) == CVPixelBufferGetPixelFormatType(previousBuffer),
+            CVPixelBufferGetWidth(currentBuffer) == CVPixelBufferGetWidth(previousBuffer),
+            CVPixelBufferGetHeight(currentBuffer) == CVPixelBufferGetHeight(previousBuffer)
         else { return false }
         let planes = planar ? CVPixelBufferGetPlaneCount(currentBuffer) : 1
+        guard !planar || planes == CVPixelBufferGetPlaneCount(previousBuffer) else { return false }
         let tolerance = SIMD16<UInt8>(repeating: UInt8(PictureSignature.duplicateByteTolerance))
         let strongTolerance = SIMD16<UInt8>(repeating: strongByteTolerance)
         let limit = PictureSignature.duplicateChangedByteLimit
@@ -740,6 +744,9 @@ final class ContentDetector {
             let height =
                 planar
                 ? CVPixelBufferGetHeightOfPlane(currentBuffer, plane) : CVPixelBufferGetHeight(currentBuffer)
+            let oldHeight =
+                planar
+                ? CVPixelBufferGetHeightOfPlane(previousBuffer, plane) : CVPixelBufferGetHeight(previousBuffer)
             let row =
                 planar
                 ? CVPixelBufferGetBytesPerRowOfPlane(currentBuffer, plane)
@@ -748,10 +755,14 @@ final class ContentDetector {
                 planar
                 ? CVPixelBufferGetBytesPerRowOfPlane(previousBuffer, plane)
                 : CVPixelBufferGetBytesPerRow(previousBuffer)
-            let width =
+            let planeWidth =
                 planar
-                ? CVPixelBufferGetWidthOfPlane(currentBuffer, plane) * (plane == 0 ? 1 : 2)
-                : CVPixelBufferGetWidth(currentBuffer) * 4
+                ? CVPixelBufferGetWidthOfPlane(currentBuffer, plane) : CVPixelBufferGetWidth(currentBuffer)
+            let oldPlaneWidth =
+                planar
+                ? CVPixelBufferGetWidthOfPlane(previousBuffer, plane) : CVPixelBufferGetWidth(previousBuffer)
+            guard height == oldHeight, planeWidth == oldPlaneWidth else { return false }
+            let width = planar ? planeWidth * (plane == 0 ? 1 : 2) : planeWidth * 4
             guard row >= width, oldRow >= width,
                 let base = planar
                     ? CVPixelBufferGetBaseAddressOfPlane(currentBuffer, plane)

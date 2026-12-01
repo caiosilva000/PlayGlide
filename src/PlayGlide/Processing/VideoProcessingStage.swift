@@ -175,6 +175,7 @@ actor FrameProcessor: VideoProcessingStage {
     private var destinationPool: PixelBufferPool?
     private var readOnlyOutputPool: PixelBufferPool?
     private let converter = PixelConverter()
+    private var consecutiveTransientVTErrors = 0
     private var previous: (converted: VideoFrame?, original: VideoFrame)?
     private var submittedPair = false
     private var inFlight: Task<Void, Error>?
@@ -476,7 +477,12 @@ actor FrameProcessor: VideoProcessingStage {
                 return
             }
             let hitchPeriod = contentHitch ? schedulingInterval : nil
-            if plan.multiplier == 4 && delta.seconds < 1.0 / 31.0 && hitchPeriod == nil { return }
+            if plan.multiplier == 4 && delta.seconds < 1.0 / 31.0 && hitchPeriod == nil {
+                let passthroughDuration =
+                    delta.seconds < frame.duration.seconds * 1.45 ? delta : (schedulingInterval ?? frame.duration)
+                emitPassthrough(frame, duration: passthroughDuration, anchor: anchor, plan: plan, emit: emit)
+                return
+            }
             let duration = CMTimeMultiplyByRatio(hitchPeriod ?? delta, multiplier: 1, divisor: Int32(plan.multiplier))
             let placements = ContentCadence.interpolationPlacements(
                 previous: previous.original.presentationTime, current: frame.presentationTime,
@@ -496,16 +502,30 @@ actor FrameProcessor: VideoProcessingStage {
                 return
             }
             if let hybrid {
-                if try await hybridInterpolate(
-                    hybrid, previous: previous.original, current: frame, placements: placements,
-                    outputDuration: duration, multiplier: plan.multiplier, plan: plan, emit: emit)
-                {
-                    if !probe { emit(packet(endpoint, original: frame, generated: false, plan: plan)) }
-                    completed = true
+                do {
+                    if try await hybridInterpolate(
+                        hybrid, previous: previous.original, current: frame, placements: placements,
+                        outputDuration: duration, multiplier: plan.multiplier, plan: plan, emit: emit)
+                    {
+                        consecutiveTransientVTErrors = 0
+                        if !probe { emit(packet(endpoint, original: frame, generated: false, plan: plan)) }
+                        completed = true
+                        return
+                    }
+                    try configureOpticalFlow(size: frame.size)
+                    self.hybrid = nil
+                } catch {
+                    guard !(error is CancellationError), consecutiveTransientVTErrors < 2 else { throw error }
+                    consecutiveTransientVTErrors += 1
+                    self.plan = nil
+                    self.hybrid = nil
+                    self.processor = nil
+                    submittedPair = false
+                    emitPassthrough(
+                        frame, duration: frame.duration, anchor: anchor, plan: plan,
+                        countAsPassthrough: false, activatePassthrough: false, emit: emit)
                     return
                 }
-                try configureOpticalFlow(size: frame.size)
-                self.hybrid = nil
             }
             if let flowInterpolator, let placement = placements.first {
                 let pixel = try flowInterpolator.interpolate(
@@ -563,7 +583,13 @@ actor FrameProcessor: VideoProcessingStage {
         // Do not generate above 120 fps while content cadence is being established.
         // A 30/60 stream may start on its second copy; retain the next true endpoint.
         let hitchPeriod = contentHitch ? schedulingInterval : nil
-        if plan.multiplier == 4 && delta.seconds < 1.0 / 31.0 && hitchPeriod == nil { return }
+        if plan.multiplier == 4 && delta.seconds < 1.0 / 31.0 && hitchPeriod == nil {
+            let passthroughDuration =
+                delta.seconds < frame.duration.seconds * 1.45 ? delta : (schedulingInterval ?? frame.duration)
+            submittedPair = false
+            emitPassthrough(frame, duration: passthroughDuration, anchor: anchor, plan: plan, emit: emit)
+            return
+        }
         let outputDuration = CMTimeMultiplyByRatio(hitchPeriod ?? delta, multiplier: 1, divisor: Int32(plan.multiplier))
         beginPair(frame, anchor: anchor, interval: period ?? delta.seconds, plan: plan)
         let endpoint = frame.timed(at: frame.presentationTime, duration: outputDuration)
@@ -647,29 +673,44 @@ actor FrameProcessor: VideoProcessingStage {
             }
             var ready: [Int: VTFrameProcessorFrame.ReadOnlyFrame] = [:]
             var nextIndex = 0
-            for try await output in processor.process(parameters: parameters) {
-                guard
-                    let index = destinations.firstIndex(where: {
-                        CMTimeCompare($0.presentationTimeStamp, output.timeStamp) == 0
-                    }),
-                    ready[index] == nil, index >= nextIndex
-                else {
+            do {
+                for try await output in processor.process(parameters: parameters) {
+                    guard
+                        let index = destinations.firstIndex(where: {
+                            CMTimeCompare($0.presentationTimeStamp, output.timeStamp) == 0
+                        }),
+                        ready[index] == nil, index >= nextIndex
+                    else {
+                        throw PipelineError(
+                            AppText(
+                                "处理器返回重复或未知的输出时间戳", "The processor returned a duplicate or unknown output timestamp."))
+                    }
+                    ready[index] = output
+                    while let next = ready.removeValue(forKey: nextIndex) {
+                        let video = VideoFrame(
+                            pixelBuffer: next.frame, presentationTime: next.timeStamp,
+                            duration: outputDuration, sequence: frame.sequence, arrivalTime: frame.arrivalTime,
+                            windowStamp: frame.windowStamp)
+                        emit(packet(video, original: previous.original, generated: true, plan: plan))
+                        nextIndex += 1
+                    }
+                }
+                guard nextIndex == destinations.count else {
                     throw PipelineError(
-                        AppText("处理器返回重复或未知的输出时间戳", "The processor returned a duplicate or unknown output timestamp."))
+                        AppText(
+                            "处理器未返回预期数量的生成帧", "The processor returned an unexpected number of interpolated frames."))
                 }
-                ready[index] = output
-                while let next = ready.removeValue(forKey: nextIndex) {
-                    let video = VideoFrame(
-                        pixelBuffer: next.frame, presentationTime: next.timeStamp,
-                        duration: outputDuration, sequence: frame.sequence, arrivalTime: frame.arrivalTime,
-                        windowStamp: frame.windowStamp)
-                    emit(packet(video, original: previous.original, generated: true, plan: plan))
-                    nextIndex += 1
-                }
-            }
-            guard nextIndex == destinations.count else {
-                throw PipelineError(
-                    AppText("处理器未返回预期数量的生成帧", "The processor returned an unexpected number of interpolated frames."))
+                consecutiveTransientVTErrors = 0
+            } catch {
+                guard !(error is CancellationError), consecutiveTransientVTErrors < 2 else { throw error }
+                consecutiveTransientVTErrors += 1
+                self.plan = nil
+                self.processor = nil
+                submittedPair = false
+                emitPassthrough(
+                    frame, duration: frame.duration, anchor: anchor, plan: plan,
+                    countAsPassthrough: false, activatePassthrough: false, emit: emit)
+                return
             }
         }
         submittedPair = true
