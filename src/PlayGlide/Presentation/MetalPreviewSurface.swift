@@ -212,6 +212,7 @@ final class PreviewImageRenderer {
     var hdr10DebandOverride: Bool?
     var preDetailHDRDebandOverride: Bool?
     var strictFBConsistencyOverride: Bool?
+    var identityHybridSitingFixOverride: Bool?
     private var resolvedReferencePQ: Bool { hdr10ReferencePQOverride ?? Self.hdr10ReferencePQEnabled }
     /// The frame whose MetalFX output is still in the upscaler's output texture.
     private var spatialKey: Key?
@@ -391,8 +392,10 @@ final class PreviewImageRenderer {
             }
             // The Core Image path overwrites the shared MetalFX output.
             spatialKey = nil
+            let isHDR10 = video.pixelBuffer.withUnsafeBuffer { PixelConverter.isHDR10PQ($0) }
             image = try spatial.encode(
-                image, input: video.size, output: frame.outputSize, context: context, command: command)
+                image, input: video.size, output: frame.outputSize, context: context, command: command,
+                hdr10PQ: isHDR10)
         }
         let bounds = CGRect(x: 0, y: 0, width: size.width, height: size.height)
         let fitted = fittedPreviewImage(image, inputSize: video.size, contentRect: video.contentRect, bounds: bounds)
@@ -527,7 +530,8 @@ final class PreviewImageRenderer {
                     needsRec709ToSRGB: rawVideo.needsRec709ToSRGB, isHDR10PQ: rawVideo.isHDR10PQ,
                     chromaOffset: rawVideo.chromaOffset)
                 try drawPass(
-                    pipeline: inputPipeline, primary: fullSource, original: nil, compare: false, pqOutput: false,
+                    pipeline: inputPipeline, primary: fullSource, original: nil, compare: false,
+                    pqOutput: rawVideo.isHDR10PQ,
                     suppressDither: spatialPrecision != .unorm8, suppressRCAS: true, suppressDeband: false,
                     to: resources.input, command: command)
                 resources.scaler.encode(commandBuffer: command)
@@ -699,7 +703,7 @@ final class PreviewImageRenderer {
         let sampleOffsetV = downscaling ? Float(0.25 * vSpan / fitH) : 0
         let colorMode: Float
         if source.isHDR10PQ {
-            colorMode = 0
+            colorMode = pqOutput ? 0 : 4
         } else if pqOutput {
             colorMode = source.needsRec709ToSRGB ? 3 : 2
         } else {
@@ -714,7 +718,7 @@ final class PreviewImageRenderer {
             flags: SIMD4<Float>(
                 source.isNV12
                     ? (source.isHDR10PQ ? Float(Self.hdr10ShaderModeBits(referencePQ: resolvedReferencePQ) + 1) : 1)
-                    : 0,
+                    : (source.isHDR10PQ ? -1 : 0),
                 colorMode,
                 source.chromaOffset.x, source.chromaOffset.y))
     }
@@ -814,7 +818,7 @@ final class PreviewImageRenderer {
             spatialKey = nil
             guard
                 try encodeDeferredHybrid(
-                    frame, recipe: recipe, compare: false, pqOutput: false, to: resources.input,
+                    frame, recipe: recipe, compare: false, pqOutput: recipe.isHDR10PQ, to: resources.input,
                     size: recipe.inputSize, ignoreContentRect: true, suppressDither: spatialPrecision != .unorm8,
                     suppressRCAS: true, suppressDeband: false, command: command, retainedViews: &spatialInputViews)
             else { return false }
@@ -1027,9 +1031,13 @@ final class PreviewImageRenderer {
         let preDetailHDRDeband = preDetailHDRDebandOverride ?? Self.preDetailHDRDebandEnabled
         let postFlags: Float = Float(
             (bilateralChroma ? 1 : 0) | (hdr10Deband ? 2 : 0) | (preDetailHDRDeband ? 4 : 0))
+        let identityLow =
+            (identityHybridSitingFixOverride ?? HybridInterpolator.identityHybridSitingFixEnabled)
+            && recipe.lowSize == recipe.inputSize
         let qualityFlags =
             (Self.hybridEdgeRefineEnabled ? 1 : 0) | (hudDehalo ? 4 : 0)
             | (stabilizesSpatialDetail ? 8 : 0) | (iconEnvelope ? 16 : 0) | (adaptiveCAS ? 32 : 0)
+            | (identityLow ? 64 : 0)
         var uniforms = HybridPreviewUniforms(
             primary: primaryUniforms,
             split: SIMD4<Float>(
@@ -1519,19 +1527,22 @@ final class PreviewLayerContainerController: Sendable {
 
     @MainActor
     func applyOnMainThread(_ target: PreviewLayerContainerState, to layer: CAMetalLayer) {
-        let shouldUpdate = state.withLock { state -> Bool in
-            let changed = PreviewLayerContainerState.needsLayerUpdate(from: state.applied, to: target)
-            state.applied = target
+        let resolvedTarget = state.withLock { state -> PreviewLayerContainerState? in
+            // Converge to the latest desired target so superseded async dispatches (e.g. SDR -> PQ -> SDR)
+            // never overwrite a newer request or trigger a stale container flip.
+            let desired = state.pending ?? target
+            let changed = PreviewLayerContainerState.needsLayerUpdate(from: state.applied, to: desired)
+            state.applied = desired
             state.pending = nil
-            return changed
+            return changed ? desired : nil
         }
-        guard shouldUpdate else { return }
+        guard let desired = resolvedTarget else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        layer.wantsExtendedDynamicRangeContent = target.pqActive
-        layer.colorspace = target.pqActive ? PixelConverter.itur2100PQ : PixelConverter.sRGB
+        layer.wantsExtendedDynamicRangeContent = desired.pqActive
+        layer.colorspace = desired.pqActive ? PixelConverter.itur2100PQ : PixelConverter.sRGB
         layer.edrMetadata =
-            target.pqActive ? MetalPreviewView.makeHDR10EDRMetadata(referencePQ: target.referencePQ) : nil
+            desired.pqActive ? MetalPreviewView.makeHDR10EDRMetadata(referencePQ: desired.referencePQ) : nil
         CATransaction.commit()
     }
 
@@ -1542,15 +1553,10 @@ final class PreviewLayerContainerController: Sendable {
         let (activeForDrawable, toSchedule) = state.withLock {
             state -> (PreviewLayerContainerState, PreviewLayerContainerState?) in
             let applied = state.applied
-            if PreviewLayerContainerState.needsLayerUpdate(from: applied, to: desired) {
-                let alreadyQueued =
-                    state.pending.map {
-                        !PreviewLayerContainerState.needsLayerUpdate(from: $0, to: desired)
-                    } ?? false
-                if !alreadyQueued {
-                    state.pending = desired
-                    return (applied, desired)
-                }
+            let effectiveTarget = state.pending ?? applied
+            if PreviewLayerContainerState.needsLayerUpdate(from: effectiveTarget, to: desired) {
+                state.pending = desired
+                return (applied, desired)
             }
             return (applied, nil)
         }
@@ -1562,9 +1568,10 @@ final class PreviewLayerContainerController: Sendable {
 
     /// Commits a scheduled container transition in deterministic unit tests without requiring a live `CAMetalLayer`.
     func commitPendingForTesting(_ target: PreviewLayerContainerState) {
-        state.withLock {
-            $0.applied = target
-            $0.pending = nil
+        state.withLock { state in
+            let desired = state.pending ?? target
+            state.applied = desired
+            state.pending = nil
         }
     }
 }
@@ -2287,6 +2294,7 @@ private final class PreviewRenderer: NSObject, CAMetalDisplayLinkDelegate {
             return
         }
         do {
+            imageRenderer.hdr10ReferencePQOverride = drawableContainer.referencePQ
             let fallbacksBefore = imageRenderer.deferredHybridFallbacks
             let reused = try imageRenderer.encode(
                 frame, compare: compare, pqOutput: effectivePQ, to: texture, command: command)

@@ -251,6 +251,9 @@ final class FlowInterpolator {
         let backwardSeconds = mediaHostTime() - forwardEstimated
         let estimated = mediaHostTime()
         let isHDR10Output = preservesHDR10 && first.isHDR10PQ && second.isHDR10PQ
+        let isSourceSRGB =
+            !isHDR10Output && first.chroma == nil
+            && first.frame.pixelBuffer.withUnsafeBuffer { PixelConverter.isSRGB($0) }
         var hdrMode: UInt32 =
             isHDR10Output
             ? UInt32(
@@ -261,6 +264,8 @@ final class FlowInterpolator {
         try output.withUnsafeBuffer { outputRaw in
             if isHDR10Output {
                 PixelConverter.attachHDR10PQ(to: outputRaw)
+            } else if isSourceSRGB {
+                PixelConverter.attachSRGB(to: outputRaw)
             } else {
                 PixelConverter.attach709(to: outputRaw)
             }

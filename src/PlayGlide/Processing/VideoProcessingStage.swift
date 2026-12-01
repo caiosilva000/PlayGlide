@@ -244,13 +244,16 @@ actor FrameProcessor: VideoProcessingStage {
             plan.backend == .frameRateConversion && (plan.multiplier == 3 || plan.multiplier == 4) && hybridAllowed
             && settings.backend == .automatic && settings.source != .window
             && (size == InputPreset.uhd4K.size || size == InputPreset.qhd1440.size)
+        // Tall windows can pass VT's size limits and still fail during frame processing.
+        let hybridHeight = settings.hybridQuality.maxLowHeight ?? (settings.source == .window ? 1080 : nil)
         if hybrid2x || hybridHighRefresh,
             let low = HybridInterpolator.lowSize(
-                for: size, maxHeight: plan.multiplier >= 3 ? 720 : settings.hybridQuality.maxLowHeight,
+                for: size, maxHeight: plan.multiplier >= 3 ? 720 : hybridHeight,
                 allowIdentity: hybrid1080pAllowed && plan.multiplier == 2)
         {
             do {
                 let hybrid = try HybridInterpolator(size: size, low: low, multiplier: plan.multiplier)
+                hybrid.hdr10ReferencePQOverride = settings.hdrDisplayStyle == .reference ? true : nil
                 self.hybrid = hybrid
                 mailbox.mutate(generation) {
                     $0.backend = AppText(
@@ -264,14 +267,7 @@ actor FrameProcessor: VideoProcessingStage {
             }
         }
         if plan.backend == .opticalFlow && plan.multiplier == 2 {
-            let flow = try FlowInterpolator(
-                size: size, preferFlowTextureViews: preferFlowTextureViews, preservesHDR10: preservesFlowHDR10)
-            flowInterpolator = flow
-            mailbox.mutate(generation) {
-                $0.backend = AppText(
-                    "原尺寸光流补帧 2×（运动估计 \(flow.work)）",
-                    "Native Optical Flow 2× (motion estimation \(flow.work))")
-            }
+            try configureOpticalFlow(size: size)
             return
         }
         guard plan.multiplier > 1 else {
@@ -325,6 +321,18 @@ actor FrameProcessor: VideoProcessingStage {
         try session.startSession(configuration: configuration)
         processor = session
         mailbox.mutate(generation) { $0.backend = plan.title }
+    }
+
+    private func configureOpticalFlow(size: VideoSize) throws {
+        let flow = try FlowInterpolator(
+            size: size, preferFlowTextureViews: preferFlowTextureViews, preservesHDR10: preservesFlowHDR10)
+        flow.hdr10ReferencePQOverride = settings.hdrDisplayStyle == .reference ? true : nil
+        flowInterpolator = flow
+        mailbox.mutate(generation) {
+            $0.backend = AppText(
+                "原尺寸光流补帧 2×（运动估计 \(flow.work)）",
+                "Native Optical Flow 2× (motion estimation \(flow.work))")
+        }
     }
 
     func process(
@@ -483,12 +491,16 @@ actor FrameProcessor: VideoProcessingStage {
                 return
             }
             if let hybrid {
-                try await hybridInterpolate(
+                if try await hybridInterpolate(
                     hybrid, previous: previous.original, current: frame, placements: placements,
                     outputDuration: duration, multiplier: plan.multiplier, plan: plan, emit: emit)
-                if !probe { emit(packet(endpoint, original: frame, generated: false, plan: plan)) }
-                completed = true
-                return
+                {
+                    if !probe { emit(packet(endpoint, original: frame, generated: false, plan: plan)) }
+                    completed = true
+                    return
+                }
+                try configureOpticalFlow(size: frame.size)
+                self.hybrid = nil
             }
             if let flowInterpolator, let placement = placements.first {
                 let pixel = try flowInterpolator.interpolate(
@@ -675,16 +687,22 @@ actor FrameProcessor: VideoProcessingStage {
 
     /// Streams native low-latency VT phases (0.5 for 2×; 0.25/0.5/0.75 for 4×), sharing one media-engine
     /// motion-estimation pass across all generated phases of the pair and emitting each phase as soon as ready.
+    /// Returns false when a window pair can still be rendered entirely by optical flow.
     private func hybridInterpolate(
         _ hybrid: HybridInterpolator, previous: VideoFrame, current: VideoFrame,
         placements: [(phase: Float, time: CMTime)], outputDuration: CMTime, multiplier: Int,
         plan: ProcessingPlan, emit: @escaping @Sendable (PresentationFrame) -> Void
-    ) async throws {
+    ) async throws -> Bool {
         let started = mediaHostTime()
         let previousLow = try hybrid.lowFrame(previous)
         let currentLow = try hybrid.lowFrame(current)
         let phases = ContentCadence.lowLatencyPhases(count: placements.count, multiplier: multiplier)
-        let destinations = try placements.map { try hybrid.destination(at: $0.time) }
+        let destinationIsHDR10 =
+            hybrid.input == hybrid.low && current.pixelBuffer.withUnsafeBuffer { PixelConverter.isHDR10PQ($0) }
+        let destinations = try placements.map {
+            try hybrid.destination(
+                at: $0.time, hdr10PQ: destinationIsHDR10, copyChromaLocationFrom: current.pixelBuffer)
+        }
         var previousVT: VTFrameProcessorFrame?
         var currentVT: VTFrameProcessorFrame?
         previousLow.withUnsafeBuffer {
@@ -780,15 +798,20 @@ actor FrameProcessor: VideoProcessingStage {
                     nextIndex += 1
                 }
             }
+            guard nextIndex == destinations.count else {
+                throw PipelineError(
+                    AppText("混合插帧未返回预期数量的生成帧", "Hybrid interpolation returned an unexpected number of frames."))
+            }
         } catch {
-            if !boundedMotionWaitEnabled && !awaitedMotion { _ = await motionHandle?.value }
+            let canFallback =
+                settings.source == .window && multiplier == 2 && nextIndex == 0
+                && !(error is CancellationError)
+            if canFallback || (!boundedMotionWaitEnabled && !awaitedMotion) { _ = await motionHandle?.value }
+            if canFallback { return false }
             throw error
         }
         if !boundedMotionWaitEnabled && !awaitedMotion { _ = await motionHandle?.value }
-        guard nextIndex == destinations.count else {
-            throw PipelineError(
-                AppText("混合插帧未返回预期数量的生成帧", "Hybrid interpolation returned an unexpected number of frames."))
-        }
+        return true
     }
 
     static func shouldPassthroughHighRefresh(
@@ -943,6 +966,9 @@ actor FrameProcessor: VideoProcessingStage {
         let presentationModeChanged = settings.presentationMode != next.presentationMode
         settings = next
         usesStableWindowCadence = next.usesStableWindowCadence
+        let referencePQOverride: Bool? = next.hdrDisplayStyle == .reference ? true : nil
+        hybrid?.hdr10ReferencePQOverride = referencePQOverride
+        flowInterpolator?.hdr10ReferencePQOverride = referencePQOverride
         if onlyPresentationOrDisplayPolicy {
             if presentationModeChanged {
                 presentation.resetTiming(retainingReadinessAt: nil)

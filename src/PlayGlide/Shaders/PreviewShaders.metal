@@ -70,7 +70,36 @@ static inline half3 encodeSDRToBT2020PQ(half3 rgb, bool fromRec709) {
     float3 pq = pow((c1 + c2 * ym1) / (1.0f + c3 * ym1), float3(m2));
     return half3(saturate(select(pq, float3(0.0f), y <= 0.0f)));
 }
+static inline half3 decodeBT2020PQToSRGB(half3 pqRGB) {
+    float3 v = clamp(float3(pqRGB), 0.0f, 1.0f);
+    constexpr float invM1 = 1.0f / 0.1593017578125f;
+    constexpr float invM2 = 1.0f / 78.84375f;
+    constexpr float c1 = 0.8359375f;
+    constexpr float c2 = 18.8515625f;
+    constexpr float c3 = 18.6875f;
+    float3 p = pow(v, float3(invM2));
+    float3 num = max(p - c1, 0.0f);
+    float3 den = max(c2 - c3 * p, 1e-6f);
+    // Normalize ST.2084 linear luminance to ITU-R BT.2408 203-nit SDR reference white.
+    float3 lin2020 = pow(num / den, float3(invM1)) * (10000.0f / 203.0f);
+    float y = dot(lin2020, float3(0.2627f, 0.6780f, 0.0593f));
+    if (y > 0.75f) {
+        float yKnee = 0.75f + 0.25f * (y - 0.75f) / (0.25f + (y - 0.75f));
+        lin2020 *= yKnee / y;
+    }
+    // Linear BT.2020 -> Rec.709 / sRGB primaries, then sRGB OETF.
+    float3 lin709 = saturate(float3(
+        dot(lin2020, float3(1.6604910f, -0.5876411f, -0.0728499f)),
+        dot(lin2020, float3(-0.1245505f, 1.1328999f, -0.0083494f)),
+        dot(lin2020, float3(-0.0181508f, -0.1005789f, 1.1187297f))));
+    float3 low = lin709 * 12.92f;
+    float3 high = fma(1.055f, pow(lin709, float3(1.0f / 2.4f)), -0.055f);
+    return half3(saturate(select(high, low, lin709 <= 0.0031308f)));
+}
 static inline half3 finalizePreviewColor(half3 rgb, float colorMode) {
+    if (colorMode > 3.5f) {
+        return decodeBT2020PQToSRGB(rgb);
+    }
     if (colorMode > 2.5f) {
         return encodeSDRToBT2020PQ(rgb, true);
     }
@@ -320,7 +349,7 @@ fragment half4 previewFragment(
         half3 w = useOriginal
             ? sampleSource(originalTex, originalChroma, activeSrc, px + float2(-1.0f, 0.0f), bilateralChroma, hdr10Deband)
             : sampleSource(primaryTex, primaryChroma, activeSrc, px + float2(-1.0f, 0.0f), bilateralChroma, hdr10Deband);
-        bool bt2020 = activeSrc.flags.x > 1.5f;
+        bool bt2020 = activeSrc.flags.x > 1.5f || activeSrc.flags.x < -0.5f;
         rgb = previewApplyRCAS(rgb, n, s, e, w, half(uniforms.post.x), bt2020);
     }
     if (uniforms.split.z > 0.0f) {
@@ -762,7 +791,7 @@ fragment half4 previewHybridFragment(
             half3 s = sampleSource(aTex, aChroma, src, px + float2(0.0f, 1.0f), bilateralChroma, hdr10Deband);
             half3 e = sampleSource(aTex, aChroma, src, px + float2(1.0f, 0.0f), bilateralChroma, hdr10Deband);
             half3 w = sampleSource(aTex, aChroma, src, px + float2(-1.0f, 0.0f), bilateralChroma, hdr10Deband);
-            orig = previewApplyRCAS(orig, n, s, e, w, half(u.post.x), src.flags.x > 1.5f);
+            orig = previewApplyRCAS(orig, n, s, e, w, half(u.post.x), src.flags.x > 1.5f || src.flags.x < -0.5f);
         }
         if (u.split.z > 0.0f) {
             orig = saturate(orig + half3(triangularDither(px) * half(u.split.z)));
@@ -792,6 +821,8 @@ fragment half4 previewHybridFragment(
     bool spatialMovingDetail = (qualityFlags & 8u) != 0u && previewHasMotion;
     bool iconEnvelope = (qualityFlags & 16u) != 0u;
     bool adaptiveCAS = (qualityFlags & 32u) != 0u;
+    bool identityLow = (qualityFlags & 64u) != 0u;
+    float2 lowChromaOffset = identityLow ? 0.5f * (u.offsets.xy + u.offsets.zw) : float2(0.0f);
     half rcasStrength = half(u.post.x);
     float2 pxUVStep = src.fitRect.zw * src.uvRect.zw;
     half pairedConfidence = spatialMovingDetail
@@ -825,13 +856,16 @@ fragment half4 previewHybridFragment(
                 lowATex, lowAChroma, lowBTex, lowBChroma, lowMidTex, lowMidChroma, uv);
         }
         if (staticW >= half(0.999) && pairedConfidence == half(0.0)) {
-            half rawStaticY = mix(yA, yB, tHalf);
+            half debYA = yA;
+            half debYB = yB;
+            if (hdr10Deband && hdrMode >= 1u && !windowAA) {
+                debYA = debandHDR10Luma(aTex, uv, px, src.clampRect, yA);
+                debYB = debandHDR10Luma(bTex, uv, px, src.clampRect, yB);
+            }
+            half rawStaticY = mix(debYA, debYB, tHalf);
             half2 rawStaticUV = (bilateralChroma && !windowAA)
                 ? sampleBilateralChroma(aTex, aChroma, uv, u.offsets.xy, rawStaticY)
                 : mix(caUV, cbUV, tHalf);
-            if (hdr10Deband && hdrMode >= 1u && !windowAA) {
-                rawStaticY = debandHDR10Luma(aTex, uv, px, src.clampRect, rawStaticY);
-            }
             half yStatic = saturate(previewNv12Luma(rawStaticY));
             if (rcasStrength > half(0.001)) {
                 half yN = saturate(previewNv12Luma(mix(
@@ -879,8 +913,8 @@ fragment half4 previewHybridFragment(
     }
     half midRawY = clamp(fma(midY, half(219.0 / 255.0), half(16.0 / 255.0)), half(16.0 / 255.0), half(235.0 / 255.0));
     half2 midUV = bilateralChroma
-        ? sampleBilateralChroma(lowMidTex, lowMidChroma, uv, float2(0.0f), midRawY)
-        : lowMidChroma.sample(previewSampler, uv).rg;
+        ? sampleBilateralChroma(lowMidTex, lowMidChroma, uv, lowChromaOffset, midRawY)
+        : lowMidChroma.sample(previewSampler, uv + lowChromaOffset).rg;
     half y = midY;
     half alignedY = midY;
     half alignedWeight = half(0.0);
@@ -942,29 +976,47 @@ fragment half4 previewHybridFragment(
             half2 hiAUV = half2(0.0), hiBUV = half2(0.0);
             if (wA > half(0.01)) {
                 half rawAY = aTex.sample(previewSampler, uvA).r;
-                half rawBaseAY = lowATex.sample(previewSampler, uvA).r;
-                if (preDebandActive) {
-                    rawAY = debandHDR10LumaWithStep(aTex, uvA, px, src.clampRect, srcTexStep, rawAY, false);
-                    rawBaseAY = debandHDR10LumaWithStep(lowATex, uvA, px, src.clampRect, srcTexStep, rawBaseAY, true);
+                if (identityLow) {
+                    if (preDebandActive) {
+                        rawAY = debandHDR10LumaWithStep(aTex, uvA, px, src.clampRect, srcTexStep, rawAY, false);
+                    }
+                    srcAY = saturate(previewNv12Luma(rawAY));
+                    baseAY = srcAY;
+                    srcAUV = aChroma.sample(previewSampler, uvA + u.offsets.xy).rg;
+                } else {
+                    half rawBaseAY = lowATex.sample(previewSampler, uvA).r;
+                    if (preDebandActive) {
+                        rawAY = debandHDR10LumaWithStep(aTex, uvA, px, src.clampRect, srcTexStep, rawAY, false);
+                        rawBaseAY = debandHDR10LumaWithStep(lowATex, uvA, px, src.clampRect, srcTexStep, rawBaseAY, true);
+                    }
+                    srcAY = saturate(previewNv12Luma(rawAY));
+                    baseAY = saturate(previewNv12Luma(rawBaseAY));
+                    hiAY = srcAY - baseAY;
+                    srcAUV = aChroma.sample(previewSampler, uvA + u.offsets.xy).rg;
+                    hiAUV = srcAUV - lowAChroma.sample(previewSampler, uvA).rg;
                 }
-                srcAY = saturate(previewNv12Luma(rawAY));
-                baseAY = saturate(previewNv12Luma(rawBaseAY));
-                hiAY = srcAY - baseAY;
-                srcAUV = aChroma.sample(previewSampler, uvA + u.offsets.xy).rg;
-                hiAUV = srcAUV - lowAChroma.sample(previewSampler, uvA).rg;
             }
             if (wB > half(0.01)) {
                 half rawBY = bTex.sample(previewSampler, uvB).r;
-                half rawBaseBY = lowBTex.sample(previewSampler, uvB).r;
-                if (preDebandActive) {
-                    rawBY = debandHDR10LumaWithStep(bTex, uvB, px, src.clampRect, srcTexStep, rawBY, false);
-                    rawBaseBY = debandHDR10LumaWithStep(lowBTex, uvB, px, src.clampRect, srcTexStep, rawBaseBY, true);
+                if (identityLow) {
+                    if (preDebandActive) {
+                        rawBY = debandHDR10LumaWithStep(bTex, uvB, px, src.clampRect, srcTexStep, rawBY, false);
+                    }
+                    srcBY = saturate(previewNv12Luma(rawBY));
+                    baseBY = srcBY;
+                    srcBUV = bChroma.sample(previewSampler, uvB + u.offsets.zw).rg;
+                } else {
+                    half rawBaseBY = lowBTex.sample(previewSampler, uvB).r;
+                    if (preDebandActive) {
+                        rawBY = debandHDR10LumaWithStep(bTex, uvB, px, src.clampRect, srcTexStep, rawBY, false);
+                        rawBaseBY = debandHDR10LumaWithStep(lowBTex, uvB, px, src.clampRect, srcTexStep, rawBaseBY, true);
+                    }
+                    srcBY = saturate(previewNv12Luma(rawBY));
+                    baseBY = saturate(previewNv12Luma(rawBaseBY));
+                    hiBY = srcBY - baseBY;
+                    srcBUV = bChroma.sample(previewSampler, uvB + u.offsets.zw).rg;
+                    hiBUV = srcBUV - lowBChroma.sample(previewSampler, uvB).rg;
                 }
-                srcBY = saturate(previewNv12Luma(rawBY));
-                baseBY = saturate(previewNv12Luma(rawBaseBY));
-                hiBY = srcBY - baseBY;
-                srcBUV = bChroma.sample(previewSampler, uvB + u.offsets.zw).rg;
-                hiBUV = srcBUV - lowBChroma.sample(previewSampler, uvB).rg;
             }
             half baseY = midY;
             if (hudDehalo) {
@@ -1039,10 +1091,13 @@ fragment half4 previewHybridFragment(
         y = mix(y, alignedY, alignedWeight);
     }
     if (staticW > half(0.001)) {
-        half rawStaticMixY = mix(yA, yB, tHalf);
+        half debYA = yA;
+        half debYB = yB;
         if (preDebandActive) {
-            rawStaticMixY = debandHDR10LumaWithStep(aTex, uv, px, src.clampRect, srcTexStep, rawStaticMixY, false);
+            debYA = debandHDR10LumaWithStep(aTex, uv, px, src.clampRect, srcTexStep, yA, false);
+            debYB = debandHDR10LumaWithStep(bTex, uv, px, src.clampRect, srcTexStep, yB, false);
         }
+        half rawStaticMixY = mix(debYA, debYB, tHalf);
         y = mix(y, saturate(previewNv12Luma(rawStaticMixY)), staticW);
         outChroma = mix(outChroma, mix(caUV, cbUV, tHalf), staticW);
     }

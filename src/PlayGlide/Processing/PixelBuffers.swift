@@ -100,6 +100,39 @@ final class PixelConverter {
             buffer, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_2020, .shouldPropagate)
     }
 
+    static func attachSRGB(to buffer: CVPixelBuffer) {
+        CVBufferSetAttachment(buffer, kCVImageBufferCGColorSpaceKey, sRGB, .shouldPropagate)
+        CVBufferSetAttachment(
+            buffer, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
+        CVBufferSetAttachment(
+            buffer, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_sRGB, .shouldPropagate)
+        CVBufferRemoveAttachment(buffer, kCVImageBufferYCbCrMatrixKey)
+    }
+
+    static func isSRGB(_ buffer: CVPixelBuffer) -> Bool {
+        if let colorSpace = CVBufferCopyAttachment(buffer, kCVImageBufferCGColorSpaceKey, nil),
+            CFEqual(colorSpace, sRGB)
+        {
+            return true
+        }
+        if let transfer = CVBufferCopyAttachment(buffer, kCVImageBufferTransferFunctionKey, nil) as? String,
+            transfer == kCVImageBufferTransferFunction_sRGB as String
+        {
+            return true
+        }
+        return false
+    }
+
+    static func copyChromaLocation(from source: CVPixelBuffer, to destination: CVPixelBuffer) {
+        for key in [kCVImageBufferChromaLocationTopFieldKey, kCVImageBufferChromaLocationBottomFieldKey] {
+            if let value = CVBufferCopyAttachment(source, key, nil) {
+                CVBufferSetAttachment(destination, key, value, .shouldPropagate)
+            } else {
+                CVBufferRemoveAttachment(destination, key)
+            }
+        }
+    }
+
     static func isHDR10PQ(_ buffer: CVPixelBuffer) -> Bool {
         if let transfer = CVBufferCopyAttachment(buffer, kCVImageBufferTransferFunctionKey, nil) as? String,
             transfer == kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ as String

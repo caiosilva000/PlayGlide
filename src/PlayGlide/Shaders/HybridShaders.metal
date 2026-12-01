@@ -488,6 +488,8 @@ kernel void merge(texture2d<half, access::sample> a [[texture(0)]],
     uint hdrMode = qualityFlags & 3u;
     bool iconEnvelope = (qualityFlags & 16u) != 0u;
     bool adaptiveCAS = (qualityFlags & 32u) != 0u;
+    bool identityLow = (qualityFlags & 64u) != 0u;
+    float2 lowChromaOffset = identityLow ? 0.5f * (offsets.xy + offsets.zw) : float2(0.0f);
     half4 md = half4(0.0);
     bool lowStatic = false;
     if (hasMotion) {
@@ -516,7 +518,7 @@ kernel void merge(texture2d<half, access::sample> a [[texture(0)]],
         }
     }
     half midRawY = half(catmullRom(lowMid, uv).r);
-    half2 midUV = lowMidChroma.sample(linearSampler, uv).rg;
+    half2 midUV = lowMidChroma.sample(linearSampler, uv + lowChromaOffset).rg;
     half3 midpoint = nv12Color(midRawY, midUV, hdrMode);
     half3 color = midpoint;
     half motionConf = half(0.0);
@@ -532,15 +534,23 @@ kernel void merge(texture2d<half, access::sample> a [[texture(0)]],
             half3 hiA = half3(0.0), hiB = half3(0.0);
             if (wA > half(0.01)) {
                 srcA = sourceColor(a, aChroma, uvA, offsets.xy, hdrMode);
-                half3 baseA = nv12Color(
-                    lowA.sample(linearSampler, uvA).r, lowAChroma.sample(linearSampler, uvA).rg, hdrMode);
-                hiA = srcA - baseA;
+                if (!identityLow || !nv12) {
+                    half3 baseA = nv12Color(
+                        lowA.sample(linearSampler, uvA).r,
+                        lowAChroma.sample(linearSampler, uvA + (identityLow ? offsets.xy : float2(0.0f))).rg,
+                        hdrMode);
+                    hiA = srcA - baseA;
+                }
             }
             if (wB > half(0.01)) {
                 srcB = sourceColor(b, bChroma, uvB, offsets.zw, hdrMode);
-                half3 baseB = nv12Color(
-                    lowB.sample(linearSampler, uvB).r, lowBChroma.sample(linearSampler, uvB).rg, hdrMode);
-                hiB = srcB - baseB;
+                if (!identityLow || !nv12) {
+                    half3 baseB = nv12Color(
+                        lowB.sample(linearSampler, uvB).r,
+                        lowBChroma.sample(linearSampler, uvB + (identityLow ? offsets.zw : float2(0.0f))).rg,
+                        hdrMode);
+                    hiB = srcB - baseB;
+                }
             }
             half wa = half(1.0 - t) * wA;
             half wb = half(t) * wB;
@@ -637,6 +647,8 @@ kernel void mergeNV12Out(texture2d<half, access::sample> a [[texture(0)]],
     bool hudDehalo = (qualityFlags & 4u) != 0u;
     bool iconEnvelope = (qualityFlags & 16u) != 0u;
     bool adaptiveCAS = (qualityFlags & 32u) != 0u;
+    bool identityLow = (qualityFlags & 64u) != 0u;
+    float2 lowChromaOffset = identityLow ? 0.5f * (offsets.xy + offsets.zw) : float2(0.0f);
     half iconRelease = (iconEnvelope && lowStatic)
         ? iconEnvelopeRelease(lowA, lowAChroma, lowB, lowBChroma, lowMid, lowMidChroma, uvCenter)
         : half(0.0);
@@ -680,7 +692,7 @@ kernel void mergeNV12Out(texture2d<half, access::sample> a [[texture(0)]],
             return;
         }
     }
-    half2 midUV = lowMidChroma.sample(linearSampler, uvCenter).rg;
+    half2 midUV = lowMidChroma.sample(linearSampler, uvCenter + lowChromaOffset).rg;
     float t = weights.x;
     float2 bestDUV = float2(md.xy);
     half wA = md.z;
@@ -698,11 +710,15 @@ kernel void mergeNV12Out(texture2d<half, access::sample> a [[texture(0)]],
         half2 hiAUV = half2(0.0), hiBUV = half2(0.0);
         if (wA > half(0.01)) {
             srcAUV = aChroma.sample(linearSampler, uvAC + offsets.xy).rg;
-            hiAUV = srcAUV - lowAChroma.sample(linearSampler, uvAC).rg;
+            if (!identityLow) {
+                hiAUV = srcAUV - lowAChroma.sample(linearSampler, uvAC).rg;
+            }
         }
         if (wB > half(0.01)) {
             srcBUV = bChroma.sample(linearSampler, uvBC + offsets.zw).rg;
-            hiBUV = srcBUV - lowBChroma.sample(linearSampler, uvBC).rg;
+            if (!identityLow) {
+                hiBUV = srcBUV - lowBChroma.sample(linearSampler, uvBC).rg;
+            }
         }
         half2 detailUV = (hiAUV * wa + hiBUV * wb) * invWAB;
         half2 uvMin = min(midUV, min(wA > half(0.1) ? srcAUV : midUV, wB > half(0.1) ? srcBUV : midUV));
@@ -778,13 +794,21 @@ kernel void mergeNV12Out(texture2d<half, access::sample> a [[texture(0)]],
                 half hiAY = half(0.0), hiBY = half(0.0);
                 if (wA > half(0.01)) {
                     srcAY = saturate(nv12Luma(a.sample(linearSampler, uvA).r));
-                    baseAY = saturate(nv12Luma(lowA.sample(linearSampler, uvA).r));
-                    hiAY = srcAY - baseAY;
+                    if (identityLow) {
+                        baseAY = srcAY;
+                    } else {
+                        baseAY = saturate(nv12Luma(lowA.sample(linearSampler, uvA).r));
+                        hiAY = srcAY - baseAY;
+                    }
                 }
                 if (wB > half(0.01)) {
                     srcBY = saturate(nv12Luma(b.sample(linearSampler, uvB).r));
-                    baseBY = saturate(nv12Luma(lowB.sample(linearSampler, uvB).r));
-                    hiBY = srcBY - baseBY;
+                    if (identityLow) {
+                        baseBY = srcBY;
+                    } else {
+                        baseBY = saturate(nv12Luma(lowB.sample(linearSampler, uvB).r));
+                        hiBY = srcBY - baseBY;
+                    }
                 }
                 half baseY = midY;
                 if (hudDehalo) {

@@ -261,6 +261,11 @@ final class HybridInterpolator {
     static var boundedMotionWaitEnabled: Bool {
         ProcessInfo.processInfo.environment["PLAYGLIDE_BOUNDED_ME_WAIT"] != "0"
     }
+    /// Align 4:2:0 chroma siting and skip redundant 1:1 luma/chroma difference taps when `low == input`
+    /// (`PLAYGLIDE_IDENTITY_HYBRID_SITING_FIX=0` opts out for A/B rollback).
+    static var identityHybridSitingFixEnabled: Bool {
+        ProcessInfo.processInfo.environment["PLAYGLIDE_IDENTITY_HYBRID_SITING_FIX"] != "0"
+    }
 
     let input: VideoSize
     let low: VideoSize
@@ -297,7 +302,10 @@ final class HybridInterpolator {
     var precomputedMotionInUseCount: Int { motionDetailPool?.inUseCount ?? 0 }
     private let cache: CVMetalTextureCache
     private let transfer: VTPixelTransferSession
-    private let sourcePool: PixelBufferPool
+    private let sourceFormat: OSType
+    private let sourceRequirements: [String: any Sendable]
+    private var sourcePool: PixelBufferPool?
+    var hasAllocatedSourcePool: Bool { sourcePool != nil }
     private let requiredSourceRowAlignment: Int
     private let motionSourcePool: PixelBufferPool?
     private let forwardSourcePool: PixelBufferPool?
@@ -305,6 +313,7 @@ final class HybridInterpolator {
     private var outputPool: PixelBufferPool?
     private var outputNV12Pool: PixelBufferPool?
     var hasAllocatedOutputPools: Bool { outputPool != nil || outputNV12Pool != nil }
+    private(set) var lastPrecomputedHDRModeBits: Int = 0
     private let outputsNV12 = ProcessInfo.processInfo.environment["PLAYGLIDE_HYBRID_NV12_OUT"] != "0"
     private final class ForwardLowCache: Sendable {
         private let entries = Mutex<[(source: CVReadOnlyPixelBuffer, low: CVReadOnlyPixelBuffer)]>([])
@@ -350,6 +359,8 @@ final class HybridInterpolator {
     var hudDehaloOverride: Bool?
     var adaptiveCASOverride: Bool?
     var strictFBConsistencyOverride: Bool?
+    var identityHybridSitingFixOverride: Bool?
+    var hdr10ReferencePQOverride: Bool?
 
     /// Queries VideoToolbox low-latency interpolation dimension limits on macOS 27+, falling back to macOS 26's
     /// 1080p / 360p bounds when running on macOS 26 or compiling with the Xcode 26 SDK.
@@ -550,7 +561,11 @@ final class HybridInterpolator {
                 configuration.sourcePixelBufferAttributes, with: motionSession?.sourcePixelBufferAttributes)
             : configuration.sourcePixelBufferAttributes
         requiredSourceRowAlignment = Self.rowAlignmentRequirement(in: sourceRequirements)
-        sourcePool = try PixelBufferPool(size: low, format: format, requirements: sourceRequirements)
+        self.sourceFormat = format
+        self.sourceRequirements = sourceRequirements
+        sourcePool =
+            size == low
+            ? nil : try PixelBufferPool(size: low, format: format, requirements: sourceRequirements)
         motionSourcePool =
             upgradedLowMotion && detailMode.usesMotion
             ? try PixelBufferPool(
@@ -661,6 +676,13 @@ final class HybridInterpolator {
             mergeDetailNV12Out2x: try pipeline("mergeNV12Out", nv12: true, hasMotion: true, exactTwoX: true))
     }
 
+    private func resolveSourcePool() throws -> PixelBufferPool {
+        if let existing = sourcePool { return existing }
+        let pool = try PixelBufferPool(size: low, format: sourceFormat, requirements: sourceRequirements)
+        sourcePool = pool
+        return pool
+    }
+
     private func resolveOutputPool(nv12: Bool) throws -> PixelBufferPool {
         if nv12 {
             if let existing = outputNV12Pool { return existing }
@@ -766,7 +788,7 @@ final class HybridInterpolator {
             cachedLow = Array((cachedLow + [(frame.pixelBuffer, low)]).suffix(2))
             return low
         }
-        let output = try sourcePool.makeMutable()
+        let output = try resolveSourcePool().makeMutable()
         if usesCPUDownscale && input.width == low.width * 2 && input.height == low.height * 2,
             Self.shrinkNV12HalfOnCPU(
                 from: frame.pixelBuffer, sourceSize: input, to: output, targetSize: low,
@@ -871,8 +893,16 @@ final class HybridInterpolator {
         return low
     }
 
-    func destination(at time: CMTime) throws -> VTFrameProcessorFrame {
-        try destinationPool.makeVTFrame(at: time)
+    func destination(
+        at time: CMTime, hdr10PQ: Bool = false, copyChromaLocationFrom reference: CVReadOnlyPixelBuffer? = nil
+    ) throws -> VTFrameProcessorFrame {
+        let frame = try destinationPool.makeVTFrame(at: time, hdr10PQ: hdr10PQ)
+        if input == low, let reference {
+            reference.withUnsafeBuffer { source in
+                PixelConverter.copyChromaLocation(from: source, to: frame.buffer)
+            }
+        }
+        return frame
     }
 
     private final class ExclusiveMutableBuffer: @unchecked Sendable {
@@ -1061,9 +1091,12 @@ final class HybridInterpolator {
         } else {
             select.setComputePipelineState(forwardMotionTexture != nil ? selectMotionBidir : selectMotion)
         }
+        let resolvedReferencePQ =
+            hdr10ReferencePQOverride ?? PreviewImageRenderer.hdr10ReferencePQEnabled
         let hdrBits =
             isHDR10PQ
-            ? PreviewImageRenderer.hdr10ShaderModeBits(referencePQ: PreviewImageRenderer.hdr10ReferencePQEnabled) : 0
+            ? PreviewImageRenderer.hdr10ShaderModeBits(referencePQ: resolvedReferencePQ) : 0
+        lastPrecomputedHDRModeBits = hdrBits
         let hudDehalo = hudDehaloOverride ?? Self.hudDehaloEnabled
         let strictFB = strictFBConsistencyOverride ?? Self.strictFBConsistencyEnabled
         let motionFlags =
@@ -1205,11 +1238,15 @@ final class HybridInterpolator {
                 outputsNV12 && first.chroma != nil && second.chroma != nil
                 && input.width.isMultiple(of: 2) && input.height.isMultiple(of: 2)
             let isHDR10 = previous.pixelBuffer.withUnsafeBuffer { PixelConverter.isHDR10PQ($0) }
+            let isSourceSRGB =
+                !emitNV12 && !isHDR10 && previous.pixelBuffer.withUnsafeBuffer { PixelConverter.isSRGB($0) }
             let output = try resolveOutputPool(nv12: emitNV12).makeMutable()
             let motionDetail = motionTexture != nil ? resolveMotionDetailTexture() : nil
             try output.withUnsafeBuffer { raw in
                 if isHDR10 {
                     PixelConverter.attachHDR10PQ(to: raw)
+                } else if isSourceSRGB {
+                    PixelConverter.attachSRGB(to: raw)
                 } else {
                     PixelConverter.attach709(to: raw)
                 }
@@ -1220,10 +1257,13 @@ final class HybridInterpolator {
                 let iconEnvelope = iconEnvelopeOverride ?? Self.iconEnvelopeEnabled
                 let adaptiveCAS = adaptiveCASOverride ?? Self.adaptiveCASEnabled
                 let strictFB = strictFBConsistencyOverride ?? Self.strictFBConsistencyEnabled
+                let identityLow =
+                    (identityHybridSitingFixOverride ?? Self.identityHybridSitingFixEnabled) && input == low
+                let resolvedReferencePQ =
+                    hdr10ReferencePQOverride ?? PreviewImageRenderer.hdr10ReferencePQEnabled
                 let hdrBits =
                     isHDR10
-                    ? PreviewImageRenderer.hdr10ShaderModeBits(
-                        referencePQ: PreviewImageRenderer.hdr10ReferencePQEnabled) : 0
+                    ? PreviewImageRenderer.hdr10ShaderModeBits(referencePQ: resolvedReferencePQ) : 0
                 let motionFlags =
                     hdrBits | (hudDehalo ? 8 : 0) | (Self.shaderSafeFiniteEnabled ? 16 : 0) | (strictFB ? 32 : 0)
                 var weights = SIMD4<Float>(
@@ -1231,7 +1271,7 @@ final class HybridInterpolator {
                     sharpenStrength ?? detailMode.sharpenStrength,
                     Float(
                         hdrBits | (hudDehalo ? 4 : 0) | (stabilizesSpatialDetail ? 8 : 0)
-                            | (iconEnvelope ? 16 : 0) | (adaptiveCAS ? 32 : 0)))
+                            | (iconEnvelope ? 16 : 0) | (adaptiveCAS ? 32 : 0) | (identityLow ? 64 : 0)))
                 var motionParams = SIMD4<Float>(
                     1 / Float(motionSize.width), 1 / Float(motionSize.height),
                     Float(motionSize.width) / Float(forwardMotionSize.width),

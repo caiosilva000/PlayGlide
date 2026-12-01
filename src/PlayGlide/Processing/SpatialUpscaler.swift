@@ -52,14 +52,15 @@ final class SpatialUpscaler {
 
     func encode(
         _ image: CIImage, input: VideoSize, output: VideoSize,
-        context: CIContext, command: any MTLCommandBuffer
+        context: CIContext, command: any MTLCommandBuffer, hdr10PQ: Bool = false
     ) throws -> CIImage {
         let resources = try prepare(input: input, output: output)
+        let colorSpace = hdr10PQ ? PixelConverter.itur2100PQ : PixelConverter.sRGB
         context.render(
             image, to: resources.input, commandBuffer: command,
-            bounds: image.extent, colorSpace: PixelConverter.sRGB)
+            bounds: image.extent, colorSpace: colorSpace)
         resources.scaler.encode(commandBuffer: command)
-        guard let result = CIImage(mtlTexture: resources.output, options: [.colorSpace: PixelConverter.sRGB]) else {
+        guard let result = CIImage(mtlTexture: resources.output, options: [.colorSpace: colorSpace]) else {
             throw PipelineError(AppText("无法读取 Spatial 输出", "Could not read MetalFX Spatial output."))
         }
         return result
