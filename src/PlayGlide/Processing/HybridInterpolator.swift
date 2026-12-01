@@ -351,17 +351,84 @@ final class HybridInterpolator {
     var adaptiveCASOverride: Bool?
     var strictFBConsistencyOverride: Bool?
 
+    /// Queries VideoToolbox low-latency interpolation dimension limits on macOS 27+, falling back to macOS 26's
+    /// 1080p / 360p bounds when running on macOS 26 or compiling with the Xcode 26 SDK.
+    static func lowLatencyLimits(spatialScaleFactor: Int = 1) -> (maximumDimension: Int, maximumPixelCount: Int)? {
+        guard VTLowLatencyFrameInterpolationConfiguration.isSupported else { return nil }
+        #if compiler(>=6.4)
+            if #available(macOS 27.0, *) {
+                guard
+                    let maximum = VTLowLatencyFrameInterpolationConfiguration.maximumDimension(
+                        forSpatialScaleFactor: spatialScaleFactor),
+                    let pixels = VTLowLatencyFrameInterpolationConfiguration.maximumPixelCount(
+                        forSpatialScaleFactor: spatialScaleFactor),
+                    maximum > 0, pixels > 0
+                else { return nil }
+                return (maximum, pixels)
+            }
+        #endif
+        switch spatialScaleFactor {
+        case 1: return (1920, 1920 * 1080)
+        case 2: return (640, 640 * 360)
+        default: return nil
+        }
+    }
+
+    /// Checks whether VideoToolbox low-latency temporal interpolation accepts `size` on the current OS.
+    /// macOS 27 supports arbitrary even dimensions within `lowLatencyLimits`; macOS 26 validates aspect/size
+    /// support via the lightweight `VTLowLatencyFrameInterpolationConfiguration` initializer.
+    static func supportsLowLatencySize(
+        _ size: VideoSize,
+        interpolatedFrames: Int = 1,
+        limits: (maximumDimension: Int, maximumPixelCount: Int)? = lowLatencyLimits(spatialScaleFactor: 1),
+        validatesConfiguration: Bool? = nil,
+        configurationProbe: ((VideoSize, Int) -> Bool)? = nil
+    ) -> Bool {
+        guard let limits, size.width > 0, size.height > 0,
+            max(size.width, size.height) <= limits.maximumDimension,
+            size.pixels <= limits.maximumPixelCount
+        else { return false }
+        let needsProbe: Bool
+        if let validatesConfiguration {
+            needsProbe = validatesConfiguration
+        } else {
+            #if compiler(>=6.4)
+                if #available(macOS 27.0, *) {
+                    needsProbe = false
+                } else {
+                    needsProbe = true
+                }
+            #else
+                needsProbe = true
+            #endif
+        }
+        guard needsProbe else { return true }
+        if let configurationProbe {
+            return configurationProbe(size, interpolatedFrames)
+        }
+        return VTLowLatencyFrameInterpolationConfiguration(
+            frameWidth: size.width, frameHeight: size.height,
+            numberOfInterpolatedFrames: interpolatedFrames) != nil
+    }
+
     /// The largest even size within VT low-latency's limits that keeps the input aspect ratio.
     /// Passing `maxHeight: 720` (or `PLAYGLIDE_HYBRID_LOW=720`) stays inside Apple Neural Engine
     /// on-chip SRAM without spatial tiling (`SpatialSplitGenericDAG`), cutting VT time from ~12 ms to ~3.5 ms.
     /// Setting `allowIdentity: true` also permits `low == input` for <=1080p inputs so `hd1080` gains zero-copy
     /// 1:1 hybrid HUD locking and 10-bit fused presentation.
-    static func lowSize(for input: VideoSize, maxHeight: Int? = nil, allowIdentity: Bool = false) -> VideoSize? {
-        let maximum = VTLowLatencyFrameInterpolationConfiguration.maximumDimension(forSpatialScaleFactor: 1) ?? 0
-        let pixels = VTLowLatencyFrameInterpolationConfiguration.maximumPixelCount(forSpatialScaleFactor: 1) ?? 0
-        guard VTLowLatencyFrameInterpolationConfiguration.isSupported, maximum > 0, pixels > 0,
+    static func lowSize(
+        for input: VideoSize,
+        maxHeight: Int? = nil,
+        allowIdentity: Bool = false,
+        limits: (maximumDimension: Int, maximumPixelCount: Int)? = lowLatencyLimits(spatialScaleFactor: 1),
+        validatesConfiguration: Bool? = nil,
+        configurationProbe: ((VideoSize, Int) -> Bool)? = nil
+    ) -> VideoSize? {
+        guard let limits, limits.maximumDimension > 0, limits.maximumPixelCount > 0,
             input.width > 0, input.height > 0
         else { return nil }
+        let maximum = limits.maximumDimension
+        let pixels = limits.maximumPixelCount
         var scale = min(1, Double(maximum) / Double(max(input.width, input.height)))
         scale = min(scale, (Double(pixels) / Double(input.pixels)).squareRoot())
         let envCap = ProcessInfo.processInfo.environment["PLAYGLIDE_HYBRID_LOW"].flatMap(Int.init)
@@ -377,10 +444,20 @@ final class HybridInterpolator {
                 height: Int((Double(input.height) * scale / 2).rounded(.down)) * 2)
         }
         guard size.width > 0, size.height > 0 else { return nil }
-        if allowIdentity {
-            return size.width <= input.width && size.height <= input.height ? size : nil
-        }
-        return size.width < input.width && size.height < input.height ? size : nil
+        let fitsRelative =
+            allowIdentity
+            ? (size.width <= input.width && size.height <= input.height)
+            : (size.width < input.width && size.height < input.height)
+        guard fitsRelative else { return nil }
+        guard
+            supportsLowLatencySize(
+                size,
+                interpolatedFrames: 1,
+                limits: limits,
+                validatesConfiguration: validatesConfiguration,
+                configurationProbe: configurationProbe)
+        else { return nil }
+        return size
     }
 
     init(

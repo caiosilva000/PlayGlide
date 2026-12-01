@@ -8,7 +8,7 @@
 
 [English](../README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [한국어](README.ko.md)
 
-[![Release](https://img.shields.io/github/v/release/eliosxie/PlayGlide?style=flat-square&color=0ea5e9&label=Release)](https://github.com/eliosxie/PlayGlide/releases) [![Platform](https://img.shields.io/badge/macOS-27%2B%20Apple%20Silicon-111827?style=flat-square&logo=apple&logoColor=white)](#시스템-요구-사항) [![Swift](https://img.shields.io/badge/Swift-6.0%20%7C%20Metal%203.1-f97316?style=flat-square&logo=swift&logoColor=white)](#소스에서-빌드) [![License](https://img.shields.io/badge/License-GPL--3.0-22c55e?style=flat-square)](../LICENSE)
+[![Release](https://img.shields.io/github/v/release/eliosxie/PlayGlide?style=flat-square&color=0ea5e9&label=Release)](https://github.com/eliosxie/PlayGlide/releases) [![Platform](https://img.shields.io/badge/macOS-26%2B%20Apple%20Silicon-111827?style=flat-square&logo=apple&logoColor=white)](#시스템-요구-사항) [![Swift](https://img.shields.io/badge/Swift-6.0%20%7C%20Metal%203.1-f97316?style=flat-square&logo=swift&logoColor=white)](#소스에서-빌드) [![License](https://img.shields.io/badge/License-GPL--3.0-22c55e?style=flat-square)](../LICENSE)
 
 [주요 기능](#주요-기능) · [빠른 시작](#빠른-시작) · [단축키](#키보드-단축키) · [아키텍처](#아키텍처) · [소스에서 빌드](#소스에서-빌드) · [자주 묻는 질문](#자주-묻는-질문)
 
@@ -64,7 +64,7 @@
 | 항목 | 세부 사항 |
 | :--- | :--- |
 | **Mac** | Apple Silicon Mac(`arm64`) — M3 Max에서 개발 및 테스트됨 |
-| **OS** | macOS 27 이상 |
+| **OS** | macOS 26 이상 |
 | **캡처 카드** | macOS에서 인식되는 모든 USB HDMI 캡처 카드(UVC) |
 | **HDMI 신호** | 비암호화 HDMI 출력(콘솔/소스 기기에서 HDCP 비활성화 필요) |
 | **HDR10(선택)** | HDR 입력 신호, HDR 패스스루 지원 캡처 카드(하드웨어 톤 매핑 끄기) 및 HDR 지원 디스플레이 |
@@ -147,7 +147,7 @@ PlayGlide는 엄격 동시성(Strict Concurrency)이 적용된 **Swift 6** Actor
 
 ```text
 PlayGlide/
-├── project.yml                         # XcodeGen 설정 파일 (Swift 6, macOS 27, arm64)
+├── project.yml                         # XcodeGen 설정 파일 (Swift 6, macOS 26+, arm64)
 ├── PlayGlide.xcodeproj/                # 바로 열 수 있는 Xcode 프로젝트
 ├── config/
 │   ├── Info.plist                      # 앱 번들 메타데이터 및 카메라/마이크 권한 안내
@@ -171,8 +171,8 @@ PlayGlide/
 
 ### 사전 요구 사항
 
-- **macOS 27** 이상을 실행하는 **Apple Silicon Mac**
-- **macOS 27 SDK**가 포함된 **Xcode 27** 이상(Metal Toolchain 설치 시 `default.metallib` 자동 사전 컴파일, 미설치 시 번들된 `.metal` 셰이더로 자동 폴백)
+- **macOS 26** 이상을 실행하는 **Apple Silicon Mac**
+- **macOS 26 SDK**가 포함된 **Xcode 26** 이상(Xcode 27 / macOS 27 SDK 호환; Metal Toolchain 설치 시 `default.metallib` 자동 사전 컴파일, 미설치 시 번들된 `.metal` 셰이더로 자동 폴백)
 
 ### Xcode로 빌드
 

@@ -5,19 +5,19 @@ constant bool hasMotion [[function_constant(1)]];
 constant bool hasForwardMotion [[function_constant(2)]];
 constant bool exactTwoX [[function_constant(3)]];
 constant bool sampleMid [[function_constant(4)]];
-constexpr sampler linearSampler(coord::normalized, address::clamp_to_edge, filter::linear);
-constexpr sampler nearestSampler(coord::normalized, address::clamp_to_edge, filter::nearest);
-inline half nv12Luma(half luma) {
+static constexpr sampler linearSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+static constexpr sampler nearestSampler(coord::normalized, address::clamp_to_edge, filter::nearest);
+static inline half nv12Luma(half luma) {
     return fma(luma, half(255.0 / 219.0), half(-16.0 / 219.0));
 }
-inline half3 nv12FromY(half y, half2 chroma) {
+static inline half3 nv12FromY(half y, half2 chroma) {
     half2 cbcr = fma(chroma, half(255.0 / 224.0), half(-128.0 / 224.0));
     return saturate(half3(
         fma(half(1.5748), cbcr.y, y),
         fma(half(-0.468124), cbcr.y, fma(half(-0.187324), cbcr.x, y)),
         fma(half(1.8556), cbcr.x, y)));
 }
-inline half3 decodeLowYCbCr(half y, half2 cbcr, uint hdrMode) {
+static inline half3 decodeLowYCbCr(half y, half2 cbcr, uint hdrMode) {
     if (hdrMode == 3u) {
         // Strict ITU-R BT.2100 / BT.2020 non-constant-luminance PQ decode without chroma boost or gamma crush.
         half yClamped = saturate(y);
@@ -49,19 +49,19 @@ inline half3 decodeLowYCbCr(half y, half2 cbcr, uint hdrMode) {
         fma(half(-0.468124), cbcr.y, fma(half(-0.187324), cbcr.x, y)),
         fma(half(1.8556), cbcr.x, y)));
 }
-inline half3 nv12Color(half luma, half2 chroma, uint hdrMode = 0u) {
+static inline half3 nv12Color(half luma, half2 chroma, uint hdrMode = 0u) {
     if (hdrMode == 0u) return nv12FromY(nv12Luma(luma), chroma);
     half2 cbcr = fma(chroma, half(255.0 / 224.0), half(-128.0 / 224.0));
     return decodeLowYCbCr(nv12Luma(luma), cbcr, hdrMode);
 }
-inline half3 sourceColor(texture2d<half, access::sample> image, texture2d<half, access::sample> chroma,
+static inline half3 sourceColor(texture2d<half, access::sample> image, texture2d<half, access::sample> chroma,
                          float2 uv, float2 offset, uint hdrMode = 0u) {
     half3 value = image.sample(linearSampler, uv).rgb;
     if (!nv12) return value;
     return nv12Color(value.r, chroma.sample(linearSampler, uv + offset).rg, hdrMode);
 }
 // Low-frequency color over about three downscaled pixels; ignores moire that VT adds to fine detail.
-inline half3 lowBlur(texture2d<half, access::sample> luma, texture2d<half, access::sample> chroma,
+static inline half3 lowBlur(texture2d<half, access::sample> luma, texture2d<half, access::sample> chroma,
                      float2 uv, uint hdrMode = 0u) {
     float2 step = 1.0f / float2(luma.get_width(), luma.get_height());
     half y = (luma.sample(linearSampler, uv + float2(-step.x, -step.y)).r
@@ -75,7 +75,7 @@ inline half3 lowBlur(texture2d<half, access::sample> luma, texture2d<half, acces
 // Local 3x3 envelope breakout with low-contrast background gating: VT blur on static fine text stays
 // inside or adjacent to high-contrast 3x3 extrema (rangeY/rangeC large -> 0 release), while a fast-moving
 // icon gliding across a smooth static background breaks out of the local [min3x3, max3x3] envelope.
-inline half iconEnvelopeRelease(
+static inline half iconEnvelopeRelease(
     texture2d<half, access::sample> lowA, texture2d<half, access::sample> lowAChroma,
     texture2d<half, access::sample> lowB, texture2d<half, access::sample> lowBChroma,
     texture2d<half, access::sample> lowMid, texture2d<half, access::sample> lowMidChroma,
@@ -176,7 +176,7 @@ kernel void shrinkChroma(texture2d<half, access::sample> source [[texture(0)]],
     output.write(half4(value, half(0.0), half(0.0)), gid);
 }
 // Catmull-Rom from nine bilinear taps with 2x2 neighborhood anti-ringing clamp.
-inline float4 catmullRom(texture2d<half, access::sample> image, float2 uv) {
+static inline float4 catmullRom(texture2d<half, access::sample> image, float2 uv) {
     float2 size = float2(image.get_width(), image.get_height());
     float2 position = uv * size;
     float2 center = floor(position - 0.5f) + 0.5f;
@@ -209,7 +209,7 @@ inline float4 catmullRom(texture2d<half, access::sample> image, float2 uv) {
 }
 // Edge-aware weighted 5-tap patch mismatch so cross taps across a sharp object silhouette
 // do not corrupt motion-vector selection at the 1-pixel boundary.
-inline half patchDiff(texture2d<half, access::sample> img, float2 uv, float2 step,
+static inline half patchDiff(texture2d<half, access::sample> img, float2 uv, float2 step,
                       half m0, half m1, half m2, half m3, half m4,
                       half wg1, half wg2, half wg3, half wg4, half invW) {
     half d = abs(img.sample(linearSampler, uv).r - m0);
@@ -220,11 +220,11 @@ inline half patchDiff(texture2d<half, access::sample> img, float2 uv, float2 ste
     return d * invW;
 }
 // Bit-level IEEE 754 exponent checks survive Metal's default fast-math optimization.
-inline bool isFiniteHalf2(half2 value) {
+static inline bool isFiniteHalf2(half2 value) {
     return (as_type<ushort>(value.x) & 0x7C00u) != 0x7C00u
         && (as_type<ushort>(value.y) & 0x7C00u) != 0x7C00u;
 }
-inline bool isFiniteMotion(half2 raw, float2 value, bool safeFinite) {
+static inline bool isFiniteMotion(half2 raw, float2 value, bool safeFinite) {
     if (safeFinite) return isFiniteHalf2(raw);
     return isfinite(value.x) && isfinite(value.y);
 }
@@ -573,7 +573,7 @@ kernel void merge(texture2d<half, access::sample> a [[texture(0)]],
     }
     output.write(half4(color, half(1.0)), gid);
 }
-inline half lumaToNV12Y(half y) {
+static inline half lumaToNV12Y(half y) {
     return clamp(fma(y, half(219.0 / 255.0), half(16.0 / 255.0)), half(16.0 / 255.0), half(235.0 / 255.0));
 }
 // Emits native Rec.709 420v (12.4 MB vs 33.2 MB BGRA at 4K), running 1 thread per 2x2 luma block.

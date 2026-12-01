@@ -8,7 +8,7 @@
 
 [English](../README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [한국어](README.ko.md)
 
-[![Release](https://img.shields.io/github/v/release/eliosxie/PlayGlide?style=flat-square&color=0ea5e9&label=Release)](https://github.com/eliosxie/PlayGlide/releases) [![Platform](https://img.shields.io/badge/macOS-27%2B%20Apple%20Silicon-111827?style=flat-square&logo=apple&logoColor=white)](#動作環境) [![Swift](https://img.shields.io/badge/Swift-6.0%20%7C%20Metal%203.1-f97316?style=flat-square&logo=swift&logoColor=white)](#ソースからビルド) [![License](https://img.shields.io/badge/License-GPL--3.0-22c55e?style=flat-square)](../LICENSE)
+[![Release](https://img.shields.io/github/v/release/eliosxie/PlayGlide?style=flat-square&color=0ea5e9&label=Release)](https://github.com/eliosxie/PlayGlide/releases) [![Platform](https://img.shields.io/badge/macOS-26%2B%20Apple%20Silicon-111827?style=flat-square&logo=apple&logoColor=white)](#動作環境) [![Swift](https://img.shields.io/badge/Swift-6.0%20%7C%20Metal%203.1-f97316?style=flat-square&logo=swift&logoColor=white)](#ソースからビルド) [![License](https://img.shields.io/badge/License-GPL--3.0-22c55e?style=flat-square)](../LICENSE)
 
 [主な機能](#主な機能) · [クイックスタート](#クイックスタート) · [ショートカット](#キーボードショートカット) · [アーキテクチャ](#アーキテクチャ) · [ソースからビルド](#ソースからビルド) · [よくある質問](#よくある質問)
 
@@ -64,7 +64,7 @@
 | 項目 | 要件 |
 | :--- | :--- |
 | **Mac** | Apple シリコン搭載 Mac（`arm64`）— M3 Max にて開発・テスト済み |
-| **OS** | macOS 27 以降 |
+| **OS** | macOS 26 以降 |
 | **キャプチャカード** | macOS で認識される任意の USB HDMI キャプチャカード（UVC） |
 | **HDMI 信号** | 非暗号化 HDMI 出力（ゲーム機／出力側で HDCP をオフにしてください） |
 | **HDR10（任意）** | HDR 映像ソース、HDR パススルー対応（ハードウェアトーンマッピングオフ）のキャプチャカード、HDR 対応ディスプレイ |
@@ -147,7 +147,7 @@ PlayGlide は、厳格な並行性チェックを有効にした **Swift 6** Act
 
 ```text
 PlayGlide/
-├── project.yml                         # XcodeGen 仕様ファイル（Swift 6, macOS 27, arm64）
+├── project.yml                         # XcodeGen 仕様ファイル（Swift 6, macOS 26+, arm64）
 ├── PlayGlide.xcodeproj/                # そのまま開ける Xcode プロジェクト
 ├── config/
 │   ├── Info.plist                      # アプリメタデータおよびカメラ／マイク使用説明
@@ -171,8 +171,8 @@ PlayGlide/
 
 ### 前提条件
 
-- **macOS 27** 以降を搭載した **Apple シリコン Mac**
-- **macOS 27 SDK** を含む **Xcode 27** 以降（Metal Toolchain 導入時は `default.metallib` を自動プリコンパイル、未導入時は同梱の `.metal` シェーダーへ自動フォールバック）
+- **macOS 26** 以降を搭載した **Apple シリコン Mac**
+- **macOS 26 SDK** を含む **Xcode 26** 以降（Xcode 27 / macOS 27 SDK 対応；Metal Toolchain 導入時は `default.metallib` を自動プリコンパイル、未導入時は同梱の `.metal` シェーダーへ自動フォールバック）
 
 ### Xcode でビルド
 

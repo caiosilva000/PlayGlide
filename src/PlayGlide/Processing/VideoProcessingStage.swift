@@ -60,11 +60,8 @@ struct ProcessingPlan: Sendable, Equatable {
         }
         var backend = settings.backend
         if multiplier > 1 {
-            let maximum = VTLowLatencyFrameInterpolationConfiguration.maximumDimension(forSpatialScaleFactor: 1) ?? 0
-            let pixels = VTLowLatencyFrameInterpolationConfiguration.maximumPixelCount(forSpatialScaleFactor: 1) ?? 0
-            let lowLatencyFits =
-                VTLowLatencyFrameInterpolationConfiguration.isSupported
-                && max(size.width, size.height) <= maximum && size.pixels <= pixels
+            let lowLatencyFits = HybridInterpolator.supportsLowLatencySize(
+                size, interpolatedFrames: multiplier > 2 ? 2 : 1)
             if backend == .automatic {
                 let fourK = size == InputPreset.uhd4K.size
                 let fourKWindow = settings.source == .window && fourK

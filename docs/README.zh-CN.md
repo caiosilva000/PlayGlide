@@ -8,7 +8,7 @@
 
 [English](../README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [한국어](README.ko.md)
 
-[![Release](https://img.shields.io/github/v/release/eliosxie/PlayGlide?style=flat-square&color=0ea5e9&label=Release)](https://github.com/eliosxie/PlayGlide/releases) [![Platform](https://img.shields.io/badge/macOS-27%2B%20Apple%20Silicon-111827?style=flat-square&logo=apple&logoColor=white)](#系统要求) [![Swift](https://img.shields.io/badge/Swift-6.0%20%7C%20Metal%203.1-f97316?style=flat-square&logo=swift&logoColor=white)](#从源码构建) [![License](https://img.shields.io/badge/License-GPL--3.0-22c55e?style=flat-square)](../LICENSE)
+[![Release](https://img.shields.io/github/v/release/eliosxie/PlayGlide?style=flat-square&color=0ea5e9&label=Release)](https://github.com/eliosxie/PlayGlide/releases) [![Platform](https://img.shields.io/badge/macOS-26%2B%20Apple%20Silicon-111827?style=flat-square&logo=apple&logoColor=white)](#系统要求) [![Swift](https://img.shields.io/badge/Swift-6.0%20%7C%20Metal%203.1-f97316?style=flat-square&logo=swift&logoColor=white)](#从源码构建) [![License](https://img.shields.io/badge/License-GPL--3.0-22c55e?style=flat-square)](../LICENSE)
 
 [核心特性](#核心特性) · [快速开始](#快速开始) · [快捷键](#快捷键) · [技术架构](#技术架构) · [从源码构建](#从源码构建) · [常见问题](#常见问题)
 
@@ -64,7 +64,7 @@
 | 项目 | 要求 |
 | :--- | :--- |
 | **Mac 机型** | 搭载 Apple 芯片的 Mac（`arm64`）—— 开发与实测环境为 M3 Max |
-| **操作系统** | macOS 27 或更高版本 |
+| **操作系统** | macOS 26 或更高版本 |
 | **采集卡** | 任意 macOS 原生识别的 USB HDMI 采集卡（UVC） |
 | **HDMI 信号** | 未受 HDCP 保护的 HDMI 输出（请在主机设置中关闭 HDCP） |
 | **HDR10（可选）** | HDR 信号源、支持 HDR 直通（关闭硬件色调映射）的采集卡及支持 HDR 的显示器 |
@@ -147,7 +147,7 @@ PlayGlide 采用启用完整严格并发检查的 **Swift 6** Actor 管线（`Pl
 
 ```text
 PlayGlide/
-├── project.yml                         # XcodeGen 工程配置（Swift 6, macOS 27, arm64）
+├── project.yml                         # XcodeGen 工程配置（Swift 6, macOS 26+, arm64）
 ├── PlayGlide.xcodeproj/                # 可直接打开的 Xcode 工程
 ├── config/
 │   ├── Info.plist                      # 应用元信息与相机/麦克风权限说明
@@ -171,8 +171,8 @@ PlayGlide/
 
 ### 环境准备
 
-- 搭载 **Apple 芯片**、运行 **macOS 27** 或更高版本的 Mac
-- **Xcode 27** 或更高版本及 **macOS 27 SDK**（可选安装 Metal Toolchain 自动预编译 `default.metallib`，未安装时自动回退至内置 `.metal` 着色器）
+- 搭载 **Apple 芯片**、运行 **macOS 26** 或更高版本的 Mac
+- **Xcode 26** 或更高版本及 **macOS 26 SDK**（兼容 Xcode 27 / macOS 27 SDK；可选安装 Metal Toolchain 自动预编译 `default.metallib`，未安装时自动回退至内置 `.metal` 着色器）
 
 ### 使用 Xcode 运行
 

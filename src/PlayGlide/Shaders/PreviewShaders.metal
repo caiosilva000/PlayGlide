@@ -26,8 +26,8 @@ constant bool previewSampleMid [[function_constant(2)]];
 struct PreviewVertex {
     float4 position [[position]];
 };
-constexpr sampler previewSampler(coord::normalized, address::clamp_to_edge, filter::linear);
-constexpr sampler previewNearestSampler(coord::normalized, address::clamp_to_edge, filter::nearest);
+static constexpr sampler previewSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+static constexpr sampler previewNearestSampler(coord::normalized, address::clamp_to_edge, filter::nearest);
 vertex PreviewVertex previewVertex(uint vid [[vertex_id]]) {
     constexpr float2 positions[3] = {
         float2(-1.0f, -1.0f),
@@ -38,14 +38,14 @@ vertex PreviewVertex previewVertex(uint vid [[vertex_id]]) {
     out.position = float4(positions[vid], 0.0f, 1.0f);
     return out;
 }
-inline half3 rec709ToSRGB(half3 value) {
+static inline half3 rec709ToSRGB(half3 value) {
     float3 v = clamp(float3(value), 0.0f, 1.0f);
     // Match macOS CGColorSpace.itur_709 (BT.1886 gamma 2.4) -> sRGB to <= 1/255 across 0..255.
     float3 low = 12.92f * pow(v, 2.4f);
     float3 high = fma(1.055f, v, -0.055f);
     return half3(saturate(select(high, low, v <= 0.0906066f)));
 }
-inline half3 encodeSDRToBT2020PQ(half3 rgb, bool fromRec709) {
+static inline half3 encodeSDRToBT2020PQ(half3 rgb, bool fromRec709) {
     float3 v = clamp(float3(rgb), 0.0f, 1.0f);
     float3 lin709;
     if (fromRec709) {
@@ -70,7 +70,7 @@ inline half3 encodeSDRToBT2020PQ(half3 rgb, bool fromRec709) {
     float3 pq = pow((c1 + c2 * ym1) / (1.0f + c3 * ym1), float3(m2));
     return half3(saturate(select(pq, float3(0.0f), y <= 0.0f)));
 }
-inline half3 finalizePreviewColor(half3 rgb, float colorMode) {
+static inline half3 finalizePreviewColor(half3 rgb, float colorMode) {
     if (colorMode > 2.5f) {
         return encodeSDRToBT2020PQ(rgb, true);
     }
@@ -82,7 +82,7 @@ inline half3 finalizePreviewColor(half3 rgb, float colorMode) {
     }
     return rgb;
 }
-inline half3 decodeYCbCr(half y, half2 cbcr, uint hdrMode) {
+static inline half3 decodeYCbCr(half y, half2 cbcr, uint hdrMode) {
     if (hdrMode == 3u) {
         // ITU-R BT.2100 / BT.2020 reference PQ decode: exact non-constant-luminance matrix,
         // no chroma boost, and no shadow gamma crush (PLAYGLIDE_HDR10_REFERENCE_PQ=1 / Reference style).
@@ -118,7 +118,7 @@ inline half3 decodeYCbCr(half y, half2 cbcr, uint hdrMode) {
         fma(half(-0.468124), cbcr.y, fma(half(-0.187324), cbcr.x, y)),
         fma(half(1.8556), cbcr.x, y)));
 }
-inline half2 sampleBilateralChroma(
+static inline half2 sampleBilateralChroma(
     texture2d<half, access::sample> lumaTex,
     texture2d<half, access::sample> chromaTex,
     float2 uv, float2 chromaOffset, half centerRawY
@@ -168,7 +168,7 @@ inline half2 sampleBilateralChroma(
 // Uses two L1-coherent nearest texel taps (zero bilinear edge bleed, zero trig, branchless ALU) so
 // 1..2 LSB PQ quantization bands blend continuously into 10-bit output while fine text/edges (>3 LSB)
 // strictly bypass.
-inline half debandHDR10LumaWithStep(
+static inline half debandHDR10LumaWithStep(
     texture2d<half, access::sample> lumaTex,
     float2 uv, float2 px, float4 clampRect, float2 texStep, half rawY, bool linearTap = false
 ) {
@@ -189,14 +189,14 @@ inline half debandHDR10LumaWithStep(
     half wY = half(1.0) - smoothstep(half(1.8 / 255.0), half(3.2 / 255.0), maxDiffY);
     return mix(rawY, (y0 + y1) * half(0.5), wY);
 }
-inline half debandHDR10Luma(
+static inline half debandHDR10Luma(
     texture2d<half, access::sample> lumaTex,
     float2 uv, float2 px, float4 clampRect, half rawY
 ) {
     float2 texStep = 1.0f / float2(lumaTex.get_width(), lumaTex.get_height());
     return debandHDR10LumaWithStep(lumaTex, uv, px, clampRect, texStep, rawY, false);
 }
-inline half3 sampleSource(
+static inline half3 sampleSource(
     texture2d<half, access::sample> primaryTex,
     texture2d<half, access::sample> chromaTex,
     SourceUniforms src,
@@ -252,17 +252,17 @@ inline half3 sampleSource(
     }
     return finalizePreviewColor(rgb, src.flags.y);
 }
-inline half triangularDither(float2 px) {
+static inline half triangularDither(float2 px) {
     float n0 = fract(52.9829189f * fract(dot(px, float2(0.06711056f, 0.00583715f))));
     float n1 = fract(52.9829189f * fract(dot(px + float2(17.0f, 31.0f), float2(0.06711056f, 0.00583715f))));
     return half((n0 - n1) * 0.5f);
 }
 // 5-tap overshoot-clamped RCAS with high-contrast static-text guard (zero ringing, zero white halos).
-inline half previewRCASLuma(half3 rgb, bool bt2020) {
+static inline half previewRCASLuma(half3 rgb, bool bt2020) {
     return bt2020 ? dot(rgb, half3(0.2627, 0.6780, 0.0593))
                   : dot(rgb, half3(0.2126, 0.7152, 0.0722));
 }
-inline half3 previewApplyRCAS(half3 c, half3 n, half3 s, half3 e, half3 w, half strength, bool bt2020) {
+static inline half3 previewApplyRCAS(half3 c, half3 n, half3 s, half3 e, half3 w, half strength, bool bt2020) {
     half lC = previewRCASLuma(c, bt2020);
     half lN = previewRCASLuma(n, bt2020);
     half lS = previewRCASLuma(s, bt2020);
@@ -279,7 +279,7 @@ inline half3 previewApplyRCAS(half3 c, half3 n, half3 s, half3 e, half3 w, half 
     half3 rgbMax = max(c, max(max(n, s), max(e, w)));
     return clamp(out, rgbMin, rgbMax);
 }
-inline half previewApplyLumaRCAS(half c, half n, half s, half e, half w, half strength) {
+static inline half previewApplyLumaRCAS(half c, half n, half s, half e, half w, half strength) {
     half lMin = min(c, min(min(n, s), min(e, w)));
     half lMax = max(c, max(max(n, s), max(e, w)));
     half contrast = lMax - lMin;
@@ -329,18 +329,18 @@ fragment half4 previewFragment(
     return half4(rgb, half(1.0));
 }
 // Bit-level IEEE 754 exponent checks survive Metal's default fast-math optimization.
-inline bool previewIsFiniteHalf2(half2 value) {
+static inline bool previewIsFiniteHalf2(half2 value) {
     return (as_type<ushort>(value.x) & 0x7C00u) != 0x7C00u
         && (as_type<ushort>(value.y) & 0x7C00u) != 0x7C00u;
 }
-inline bool previewIsFiniteMotion(half2 raw, float2 value, bool safeFinite) {
+static inline bool previewIsFiniteMotion(half2 raw, float2 value, bool safeFinite) {
     if (safeFinite) return previewIsFiniteHalf2(raw);
     return isfinite(value.x) && isfinite(value.y);
 }
-inline half previewNv12Luma(half luma) {
+static inline half previewNv12Luma(half luma) {
     return fma(luma, half(255.0 / 219.0), half(-16.0 / 219.0));
 }
-inline void sampleStaticPlane(
+static inline void sampleStaticPlane(
     texture2d<half, access::sample> lumaTex,
     texture2d<half, access::sample> chromaTex,
     float2 uv, float2 chromaOffset, SourceUniforms src, bool windowAA, bool bilateralChroma,
@@ -367,7 +367,7 @@ inline void sampleStaticPlane(
             : chromaTex.sample(previewSampler, uv + chromaOffset).rg;
     }
 }
-inline half3 previewLowBlur(
+static inline half3 previewLowBlur(
     texture2d<half, access::sample> luma, texture2d<half, access::sample> chroma,
     float2 uv, uint hdrMode
 ) {
@@ -381,7 +381,7 @@ inline half3 previewLowBlur(
 }
 // Local 3x3 envelope breakout with low-contrast background gating: keeps static fine text at staticW == 1.0
 // while preserving fast-moving midpoint icons gliding over smooth static backgrounds.
-inline half previewIconEnvelopeRelease(
+static inline half previewIconEnvelopeRelease(
     texture2d<half, access::sample> lowA, texture2d<half, access::sample> lowAChroma,
     texture2d<half, access::sample> lowB, texture2d<half, access::sample> lowBChroma,
     texture2d<half, access::sample> lowMid, texture2d<half, access::sample> lowMidChroma,
@@ -453,7 +453,7 @@ inline half previewIconEnvelopeRelease(
         smoothstep(half(0.055), half(0.12), chromaBreak));
     return bgSmooth * breakout;
 }
-inline float4 previewCatmullRom(texture2d<half, access::sample> image, float2 uv, bool antiRing) {
+static inline float4 previewCatmullRom(texture2d<half, access::sample> image, float2 uv, bool antiRing) {
     float2 size = float2(image.get_width(), image.get_height());
     float2 position = uv * size;
     float2 center = floor(position - 0.5f) + 0.5f;
@@ -486,7 +486,7 @@ inline float4 previewCatmullRom(texture2d<half, access::sample> image, float2 uv
     }
     return result;
 }
-inline half previewPatchDiff(texture2d<half, access::sample> img, float2 uv, float2 step,
+static inline half previewPatchDiff(texture2d<half, access::sample> img, float2 uv, float2 step,
                              half m0, half m1, half m2, half m3, half m4,
                              half wg1, half wg2, half wg3, half wg4, half invW) {
     half d = abs(img.sample(previewSampler, uv).r - m0);

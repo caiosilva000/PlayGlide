@@ -9,6 +9,7 @@ import MetalFX
 import QuartzCore
 import SwiftUI
 import Synchronization
+import os
 
 struct DeferredHybridUnavailableError: Error {}
 
@@ -216,6 +217,9 @@ final class PreviewImageRenderer {
     private var spatialKey: Key?
     private var reusedSpatialOutput = false
 
+    private static let logger = Logger(subsystem: "com.eliosxie.PlayGlide", category: "PreviewImageRenderer")
+    private(set) var shaderLoadErrorDescription: String?
+
     init(
         device: any MTLDevice, context: CIContext, caching: Bool = true, prefersDirectDownsampling: Bool = true,
         spatialPrecision: SpatialUpscaler.Precision = SpatialUpscaler.configuredPrecision
@@ -225,18 +229,22 @@ final class PreviewImageRenderer {
         self.caching = caching
         self.prefersDirectDownsampling = prefersDirectDownsampling
         self.spatialPrecision = spatialPrecision
-        if let loaded = try? MetalLibraryLoader.loadLibrary(
-            device: device,
-            requiredFunctions: [
-                "previewVertex", "previewFragment", "previewSelectMotion", "previewHybridFragment",
-            ],
-            shaderFile: "PreviewShaders.metal")
-        {
+        do {
+            let loaded = try MetalLibraryLoader.loadLibrary(
+                device: device,
+                requiredFunctions: [
+                    "previewVertex", "previewFragment", "previewSelectMotion", "previewHybridFragment",
+                ],
+                shaderFile: "PreviewShaders.metal")
             renderLibrary = loaded.library
             loadedFromPrecompiledMetallib = loaded.precompiled
-        } else {
+            shaderLoadErrorDescription = nil
+        } catch {
             renderLibrary = nil
             loadedFromPrecompiledMetallib = false
+            shaderLoadErrorDescription = String(describing: error)
+            let message = error.localizedDescription
+            Self.logger.error("Failed to load PreviewShaders Metal library: \(message, privacy: .public)")
         }
         var cache: CVMetalTextureCache?
         let attributes = [kCVMetalTextureCacheMaximumTextureAgeKey as String: 1.0] as CFDictionary
@@ -880,6 +888,7 @@ final class PreviewImageRenderer {
             let lowB = mapNV12Planes(recipe.currentLow, size: recipe.lowSize),
             let lowMid = mapNV12Planes(recipe.midpoint, size: recipe.lowSize)
         else { return false }
+        var retainedSelectViews = false
         var motionView: CVMetalTexture?
         var forwardMotionView: CVMetalTexture?
         var activeMotionDetailTexture: (any MTLTexture)?
@@ -936,6 +945,7 @@ final class PreviewImageRenderer {
                     activeMotionDetailTexture = hybridMotionDetailTexture
                     useMotion = true
                 } else if let detailTex = hybridMotionDetailTexture,
+                    (try hybridRenderPipeline(for: destination.pixelFormat, hasMotion: true)) != nil,
                     let selectPipeline = try selectMotionPipeline(
                         hasForwardMotion: hasForward, sampleMid: recipe.selectSize != recipe.lowSize),
                     let select = command.makeComputeCommandEncoder()
@@ -969,6 +979,12 @@ final class PreviewImageRenderer {
                         MTLSize(width: recipe.selectSize.width, height: recipe.selectSize.height, depth: 1),
                         threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
                     select.endEncoding()
+                    retainedViews.append(contentsOf: lowA.views)
+                    retainedViews.append(contentsOf: lowB.views)
+                    retainedViews.append(contentsOf: lowMid.views)
+                    if let motionView { retainedViews.append(motionView) }
+                    if let forwardMotionView { retainedViews.append(forwardMotionView) }
+                    retainedSelectViews = true
                     hybridMotionDetailFrameID = frame.id
                     hybridMotionDetailHasForward = hasForward
                     selectMotionDispatches += 1
@@ -1043,11 +1059,13 @@ final class PreviewImageRenderer {
         encoder.endEncoding()
         retainedViews.append(contentsOf: srcA.views)
         retainedViews.append(contentsOf: srcB.views)
-        retainedViews.append(contentsOf: lowA.views)
-        retainedViews.append(contentsOf: lowB.views)
-        retainedViews.append(contentsOf: lowMid.views)
-        if let motionView { retainedViews.append(motionView) }
-        if let forwardMotionView { retainedViews.append(forwardMotionView) }
+        if !retainedSelectViews {
+            retainedViews.append(contentsOf: lowA.views)
+            retainedViews.append(contentsOf: lowB.views)
+            retainedViews.append(contentsOf: lowMid.views)
+            if let motionView { retainedViews.append(motionView) }
+            if let forwardMotionView { retainedViews.append(forwardMotionView) }
+        }
         return true
     }
 
@@ -1368,6 +1386,11 @@ final class SystemDisplayHDRController {
         }
     }
 
+    private static func safeValue<T>(forKey key: String, on object: NSObject) -> T? {
+        guard object.responds(to: NSSelectorFromString(key)) else { return nil }
+        return object.value(forKey: key) as? T
+    }
+
     private func loadMonitorPanel() -> [NSObject] {
         if !bundleLoaded {
             bundleLoaded =
@@ -1377,18 +1400,20 @@ final class SystemDisplayHDRController {
             let cls = NSClassFromString("MPDisplayMgr") as? NSObject.Type
         else { return [] }
         let manager = cls.init()
-        return (manager.value(forKey: "displays") as? [NSObject]) ?? []
+        return Self.safeValue(forKey: "displays", on: manager) ?? []
     }
 
     private func currentDisplays() -> [SystemDisplayHDRDescriptor] {
         if let listDisplays { return listDisplays() }
         let setSelector = NSSelectorFromString("setPreferHDRModes:")
         return loadMonitorPanel().compactMap { display in
-            guard let id = display.value(forKey: "displayID") as? Int else { return nil }
+            guard let id: Int = Self.safeValue(forKey: "displayID", on: display) else { return nil }
+            let hasHDRModes: Bool = Self.safeValue(forKey: "hasHDRModes", on: display) ?? false
+            let preferHDRModes: Bool = Self.safeValue(forKey: "preferHDRModes", on: display) ?? false
             return SystemDisplayHDRDescriptor(
                 displayID: id,
-                hasHDRModes: (display.value(forKey: "hasHDRModes") as? Bool) == true,
-                preferHDRModes: (display.value(forKey: "preferHDRModes") as? Bool) == true,
+                hasHDRModes: hasHDRModes,
+                preferHDRModes: preferHDRModes,
                 canToggleHDR: display.responds(to: setSelector)
             )
         }
@@ -1402,8 +1427,8 @@ final class SystemDisplayHDRController {
         let setSelector = NSSelectorFromString("setPreferHDRModes:")
         guard
             let target = loadMonitorPanel().first(where: {
-                ($0.value(forKey: "displayID") as? Int) == displayID
-                    && ($0.value(forKey: "hasHDRModes") as? Bool) == true
+                (Self.safeValue(forKey: "displayID", on: $0) as Int?) == displayID
+                    && (Self.safeValue(forKey: "hasHDRModes", on: $0) as Bool?) == true
                     && $0.responds(to: setSelector)
             })
         else { return }

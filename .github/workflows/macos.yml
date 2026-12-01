@@ -46,6 +46,9 @@ jobs:
 
           app="$RUNNER_TEMP/PlayGlide/Build/Products/Release/PlayGlide.app"
           xcrun lipo -verify_arch arm64 "$app/Contents/MacOS/PlayGlide"
+          min_os="$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$app/Contents/Info.plist")"
+          test "$min_os" = "26.0"
+          xcrun vtool -show-build "$app/Contents/MacOS/PlayGlide" | grep -q 'minos 26.0'
           test -f "$app/Contents/Resources/zh-Hans.lproj/InfoPlist.strings"
           test -f "$app/Contents/Resources/AppIcon.icns"
           if xcrun --sdk macosx metal --version >/dev/null 2>&1; then

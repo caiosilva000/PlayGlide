@@ -31,7 +31,7 @@ done < <(/usr/bin/find "$repo_root/src/PlayGlide" -type f -name '*.swift' -print
 
 "$swift_compiler" \
     "${swift_options[@]}" \
-    -target arm64-apple-macos27.0 -sdk "$sdk_path" \
+    -target arm64-apple-macos26.0 -sdk "$sdk_path" \
     -module-cache-path "$build_directory/ModuleCache" \
     -o "$preview_app/Contents/MacOS/PlayGlide" "${swift_sources[@]}"
 
@@ -72,7 +72,7 @@ fi
 /usr/bin/plutil -replace CFBundleDevelopmentRegion -string en "$preview_info"
 /usr/bin/plutil -replace CFBundleShortVersionString -string 0.1.0 "$preview_info"
 /usr/bin/plutil -replace CFBundleVersion -string 1 "$preview_info"
-/usr/bin/plutil -replace LSMinimumSystemVersion -string 27.0 "$preview_info"
+/usr/bin/plutil -replace LSMinimumSystemVersion -string 26.0 "$preview_info"
 
 # Ad-hoc signing is for this local preview only, not Developer ID distribution.
 /usr/bin/codesign --force --sign - --options runtime \

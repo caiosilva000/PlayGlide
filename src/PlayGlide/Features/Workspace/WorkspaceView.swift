@@ -108,31 +108,23 @@ struct WorkspaceView: View {
         .animation(.easeInOut(duration: 0.2), value: model.inspectorVisible)
         .toolbarBackground(studioBackground, for: .windowToolbar)
         .toolbar {
-            if !model.previewOnly {
-                if #available(macOS 26.0, *) {
-                    ToolbarItem(placement: .navigation) {
-                        Text("PlayGlide")
-                            .font(.headline.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .padding(.horizontal, 4)
-                    }
-                    .sharedBackgroundVisibility(.hidden)
-                    ToolbarItem(placement: .navigation) {
-                        toolbarStatusPill
-                    }
-                    ToolbarSpacer(.flexible)
-                } else {
-                    ToolbarItem(placement: .navigation) {
-                        Text("PlayGlide")
-                            .font(.headline.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .padding(.horizontal, 4)
-                    }
-                    ToolbarItem(placement: .navigation) {
-                        toolbarStatusPill
-                    }
+            ToolbarItem(placement: .navigation) {
+                if !model.previewOnly {
+                    Text("PlayGlide")
+                        .font(.headline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, 4)
                 }
-                ToolbarItemGroup(placement: .primaryAction) {
+            }
+            .sharedBackgroundVisibility(.hidden)
+            ToolbarItem(placement: .navigation) {
+                if !model.previewOnly {
+                    toolbarStatusPill
+                }
+            }
+            ToolbarSpacer(.flexible)
+            ToolbarItemGroup(placement: .primaryAction) {
+                if !model.previewOnly {
                     Button {
                         model.originalComparison.toggle()
                     } label: {
@@ -154,7 +146,9 @@ struct WorkspaceView: View {
                     .keyboardShortcut("f", modifiers: [.command, .control])
                     .help(language.text("全屏预览（⌃⌘F）", "Enter Fullscreen (⌃⌘F)"))
                 }
-                ToolbarItem(placement: .primaryAction) {
+            }
+            ToolbarItem(placement: .primaryAction) {
+                if !model.previewOnly {
                     Menu {
                         ForEach(AppLanguage.allCases, id: \.self) { option in
                             Button {
@@ -177,7 +171,9 @@ struct WorkspaceView: View {
                     .menuIndicator(.hidden)
                     .help(language.text("切换界面语言", "Switch Interface Language"))
                 }
-                ToolbarItemGroup(placement: .primaryAction) {
+            }
+            ToolbarItemGroup(placement: .primaryAction) {
+                if !model.previewOnly {
                     Button(appearanceActionTitle, systemImage: usesLightAppearance ? "moon.fill" : "sun.max.fill") {
                         usesLightAppearance.toggle()
                     }

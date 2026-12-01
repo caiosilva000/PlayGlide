@@ -275,13 +275,15 @@ final class WindowSharingPicker: NSObject, SCContentSharingPickerObserver {
 
     func present() {
         let picker = SCContentSharingPicker.shared
-        guard picker.isAvailable else {
-            onDismiss?(
-                AppText(
-                    "系统当前不允许窗口采集，请检查屏幕使用限制后重试。",
-                    "macOS is blocking window capture. Check screen capture restrictions and try again."))
-            return
-        }
+        #if compiler(>=6.4)
+            if #available(macOS 27.0, *), !picker.isAvailable {
+                onDismiss?(
+                    AppText(
+                        "系统当前不允许窗口采集，请检查屏幕使用限制后重试。",
+                        "macOS is blocking window capture. Check screen capture restrictions and try again."))
+                return
+            }
+        #endif
         if !observing {
             picker.add(self)
             observing = true
