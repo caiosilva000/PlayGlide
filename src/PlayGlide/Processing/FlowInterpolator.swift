@@ -22,7 +22,8 @@ struct HybridReadinessTiming: Sendable, Equatable {
         motionStartedAt: Double?,
         backwardFinishedAt: Double?,
         forwardFinishedAt: Double?,
-        afterMotionWaitAt: Double
+        afterMotionWaitAt: Double,
+        timedOut: Bool = false
     ) -> HybridReadinessTiming {
         let vtReady = max(0, vtReadyAt - submittedAt)
         let backward: Double? =
@@ -37,7 +38,7 @@ struct HybridReadinessTiming: Sendable, Equatable {
             } else {
                 nil
             }
-        let motionFinished = forwardFinishedAt ?? backwardFinishedAt
+        let motionFinished = timedOut ? nil : (forwardFinishedAt ?? backwardFinishedAt)
         let motionWait: Double
         if let motionFinished {
             motionWait = max(0, motionFinished - vtReadyAt)

@@ -744,7 +744,7 @@ final class FrameMailbox: Sendable {
                 (previous.starting && $0.statistics.lastOutputTime > 0)
                     || isWaiting != previous.waitingForInput
                     || $0.statistics.inputSize != previous.inputSize
-                    || $0.statistics.outputFrameDuration != previous.outputFrameDuration
+                    || abs($0.statistics.outputFrameDuration - previous.outputFrameDuration) > 0.00005
                     || $0.statistics.signalWarning != previous.signalWarning
                     || $0.statistics.detectedHDR10 != previous.detectedHDR10
                     || (!previous.stopping && $0.statistics.error != nil)

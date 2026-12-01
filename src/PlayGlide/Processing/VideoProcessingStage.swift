@@ -436,11 +436,16 @@ actor FrameProcessor: VideoProcessingStage {
             interval: period ?? contentDuration?.seconds ?? frame.duration.seconds)
         mailbox.mutate(generation) { $0.captureJitterMilliseconds = presentation.clock.jitter * 1000 }
         if didReset, plan.multiplier > 1, let contentDuration, contentDuration.isNumeric, contentDuration.seconds > 0 {
-            if interactiveSixtyGuardEnabled, dynamicCadenceCapEnabled, plan.multiplier == 2,
-                settings.source != .window, ContentCadence.isSixtyHzTransport(frame.duration.seconds)
-            {
+            let sixtyHzGuard =
+                interactiveSixtyGuardEnabled && dynamicCadenceCapEnabled && plan.multiplier == 2
+                && settings.source != .window && ContentCadence.isSixtyHzTransport(frame.duration.seconds)
+            if sixtyHzGuard || presentation.hasLearnedDelay {
+                let resetDuration =
+                    sixtyHzGuard
+                    ? frame.duration
+                    : CMTimeMultiplyByRatio(contentDuration, multiplier: 1, divisor: Int32(plan.multiplier))
                 emitPassthrough(
-                    frame, duration: frame.duration, anchor: anchor, plan: plan,
+                    frame, duration: resetDuration, anchor: anchor, plan: plan,
                     countAsPassthrough: false, activatePassthrough: false, emit: emit)
             } else {
                 let duration = CMTimeMultiplyByRatio(contentDuration, multiplier: 1, divisor: Int32(plan.multiplier))
@@ -519,7 +524,13 @@ actor FrameProcessor: VideoProcessingStage {
             return
         }
         if plan.multiplier == 1 {
-            emit(packet(frame, original: frame, generated: false, plan: plan))
+            let contentHint =
+                (contentDuration?.isNumeric == true && (contentDuration?.seconds ?? 0) > 0)
+                ? contentDuration?.seconds : nil
+            emit(
+                packet(
+                    frame, original: frame, generated: false, plan: plan,
+                    displayIntervalOverride: contentHint))
             return
         }
         guard let sourcePool, let destinationPool, let processor else {
@@ -675,11 +686,13 @@ actor FrameProcessor: VideoProcessingStage {
     /// Computes the remaining scheduling budget (in seconds) that `hybridInterpolate` can afford to wait
     /// for concurrent media-engine motion estimation after the VT midpoint is already ready.
     static func motionWaitBudget(
-        pair: LivePairTiming?, midpointPTS: Double, now: Double, deferredCompose: Bool
+        pair: LivePairTiming?, midpointPTS: Double, now: Double, deferredCompose: Bool,
+        audioDelayFloor: Double = 0
     ) -> Double {
-        guard let pair, pair.evaluate, !pair.probe, midpointPTS.isFinite, now.isFinite else { return 0 }
+        guard let pair, pair.evaluate, midpointPTS.isFinite, now.isFinite else { return 0 }
         let composeReserve = deferredCompose ? 0.0025 : 0.0045
-        let midpointDeadline = pair.anchor + pair.delay + midpointPTS - pair.sourcePTS
+        let effectiveDelay = max(pair.delay, audioDelayFloor.isFinite && audioDelayFloor > 0 ? audioDelayFloor : 0)
+        let midpointDeadline = pair.anchor + effectiveDelay + midpointPTS - pair.sourcePTS
         let remaining = midpointDeadline - now - composeReserve
         let maximumWait = min(0.006, pair.outputInterval * 0.45)
         return max(0, min(maximumWait, remaining))
@@ -744,16 +757,26 @@ actor FrameProcessor: VideoProcessingStage {
                 ready[index] = (output, vtReadyAt)
                 while let entry = ready.removeValue(forKey: nextIndex) {
                     let next = entry.frame
+                    var motionTimedOut = false
                     if !awaitedMotion {
                         if boundedMotionWaitEnabled {
+                            let audioFloor =
+                                settings.source == .captureCard && settings.audioEnabled
+                                ? settings.presentationMode.audioVideoDelayFloor(multiplier: plan.multiplier) : 0
                             let budget = Self.motionWaitBudget(
                                 pair: activePair, midpointPTS: next.timeStamp.seconds,
-                                now: entry.vtReadyAt, deferredCompose: usesDeferredCompose)
+                                now: entry.vtReadyAt, deferredCompose: usesDeferredCompose,
+                                audioDelayFloor: audioFloor)
                             resolvedMotion = await motionHandle?.wait(budget: budget)
+                            motionTimedOut = motionHandle.map { !$0.isFinished } ?? false
                         } else {
                             resolvedMotion = await motionHandle?.value
                         }
                         awaitedMotion = true
+                    } else if let latest = motionHandle?.currentBest {
+                        // Multi-phase (3×/4×) pairs pick up completed bidirectional ME on later phases
+                        // without blocking if phase 0 timed out early.
+                        resolvedMotion = latest
                     }
                     let interpolated = mediaHostTime()
                     let hybridTiming = HybridReadinessTiming.compute(
@@ -762,7 +785,8 @@ actor FrameProcessor: VideoProcessingStage {
                         motionStartedAt: resolvedMotion?.timing?.startedAt,
                         backwardFinishedAt: resolvedMotion?.timing?.backwardFinishedAt,
                         forwardFinishedAt: resolvedMotion?.timing?.forwardFinishedAt,
-                        afterMotionWaitAt: interpolated)
+                        afterMotionWaitAt: interpolated,
+                        timedOut: motionTimedOut)
                     let deferredRecipe: HybridPreviewRecipe?
                     if usesDeferredCompose {
                         deferredRecipe = hybrid.makePreviewRecipe(
@@ -905,13 +929,16 @@ actor FrameProcessor: VideoProcessingStage {
             learnsCaptureBursts: learnsCaptureBursts)
     }
 
-    private func packet(_ video: VideoFrame, original: VideoFrame, generated: Bool, plan: ProcessingPlan)
-        -> PresentationFrame
-    {
+    private func packet(
+        _ video: VideoFrame, original: VideoFrame, generated: Bool, plan: ProcessingPlan,
+        displayIntervalOverride: Double? = nil
+    ) -> PresentationFrame {
         var video = video
         video.contentRect = original.contentRect
         let displayInterval: Double?
-        if settings.source == .window {
+        if let displayIntervalOverride {
+            displayInterval = displayIntervalOverride
+        } else if settings.source == .window {
             let fixedInterval = settings.windowSampling.duration.map { $0.seconds / Double(plan.multiplier) }
             displayInterval = fixedInterval ?? (usesStableWindowCadence ? activePair?.outputInterval : nil)
         } else {

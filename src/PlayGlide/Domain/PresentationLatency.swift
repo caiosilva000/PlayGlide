@@ -550,6 +550,13 @@ struct LivePresentationController: Sendable {
         let budget: Double
         let severe: Bool
     }
+    /// Back off shrink cooldown to 2.5–4.0 s when recurring ANE DVFS waves repeatedly trigger re-expansion
+    /// within 4 s of shrinking, so `selectedDelay` stops shrinking repeatedly off the same cliff
+    /// (`PLAYGLIDE_ADAPTIVE_SHRINK_COOLDOWN=0` restores fixed 0.25 s cooldown for A/B rollback).
+    static var adaptiveShrinkCooldownEnabled: Bool {
+        ProcessInfo.processInfo.environment["PLAYGLIDE_ADAPTIVE_SHRINK_COOLDOWN"] != "0"
+    }
+
     private var samples: [Sample] = []
     private var resumeSampleWindow: (oldest: Double, expires: Double)?
     private var needsResumeSeed = false
@@ -558,7 +565,12 @@ struct LivePresentationController: Sendable {
     private var passthroughFramesSinceStart = 0
     private var selectedDelay = 0.0
     private var shrinkNotBefore = 0.0
+    private var shrinkCooldownSeconds = 0.25
+    private var lastShrinkAt: Double?
+    private var lastReexpansionAt: Double?
+    private var recurringReexpansions = 0
     private var settlingAfterBootstrap = false
+    private let adaptiveShrinkCooldown: Bool
     private var overrunEndedAt: Double?
     private var previousInterval = 0.0
     private var work: [WorkSample] = []
@@ -572,6 +584,11 @@ struct LivePresentationController: Sendable {
     private(set) var transitions = 0
     private(set) var clock = CaptureClock()
     var sampleCount: Int { samples.count }
+    var hasLearnedDelay: Bool { selectedDelay > 0 || passthroughDelay != nil }
+
+    init(adaptiveShrinkCooldown: Bool = LivePresentationController.adaptiveShrinkCooldownEnabled) {
+        self.adaptiveShrinkCooldown = adaptiveShrinkCooldown
+    }
 
     mutating func resetTiming(retainingReadinessAt now: Double? = nil, preservingClock: Bool = false) {
         if !preservingClock {
@@ -607,6 +624,10 @@ struct LivePresentationController: Sendable {
         passthroughFramesSinceStart = 0
         selectedDelay = 0
         shrinkNotBefore = 0
+        shrinkCooldownSeconds = 0.25
+        lastShrinkAt = nil
+        lastReexpansionAt = nil
+        recurringReexpansions = 0
         settlingAfterBootstrap = false
         overrunEndedAt = nil
         hasWorkInCurrentTiming = false
@@ -722,18 +743,53 @@ struct LivePresentationController: Sendable {
         if bootstrap {
             selectedDelay = interval + extra
             shrinkNotBefore = now + 0.25
+            shrinkCooldownSeconds = 0.25
+            lastShrinkAt = nil
+            lastReexpansionAt = nil
+            recurringReexpansions = 0
             settlingAfterBootstrap = true
         } else if target >= selectedDelay {
-            if target > selectedDelay + 0.0001 { shrinkNotBefore = now + 0.25 }
+            let recentOverrun = overrunEndedAt.map { now - $0 <= 2.0 } ?? false
+            if adaptiveShrinkCooldown, !recentOverrun, target > selectedDelay + 0.001,
+                let lastShrinkAt, now >= lastShrinkAt, now - lastShrinkAt <= 4.0
+            {
+                if let lastReexpansionAt, now - lastReexpansionAt <= 6.0 {
+                    recurringReexpansions += 1
+                } else {
+                    recurringReexpansions = 1
+                }
+                lastReexpansionAt = now
+                if recurringReexpansions >= 2 {
+                    shrinkCooldownSeconds = min(4.0, max(2.5, shrinkCooldownSeconds * 2))
+                }
+                shrinkNotBefore = now + shrinkCooldownSeconds
+            } else if target > selectedDelay + 0.0001 {
+                shrinkNotBefore = now + (recentOverrun ? 0.25 : shrinkCooldownSeconds)
+            } else if adaptiveShrinkCooldown, !recentOverrun, shrinkCooldownSeconds > 0.25 {
+                // Current elevated delay was actively needed again; renew cooldown so recurring waves stay smooth.
+                shrinkNotBefore = max(shrinkNotBefore, now + shrinkCooldownSeconds)
+            }
             selectedDelay = target
             settlingAfterBootstrap = false
         } else {
             selectedDelay = min(interval * 2, selectedDelay)
             let excess = selectedDelay - target
             if excess <= 0.004 { settlingAfterBootstrap = false }
-            if now >= shrinkNotBefore {
+            if adaptiveShrinkCooldown, !recoveringFromOverrun, shrinkCooldownSeconds > 0.25, excess <= 0.0005 {
+                shrinkNotBefore = max(shrinkNotBefore, now + shrinkCooldownSeconds)
+            }
+            if recoveringFromOverrun || now >= shrinkNotBefore {
                 let step = recoveringFromOverrun ? 0.001 : (settlingAfterBootstrap ? min(0.001, excess / 4) : 0.00025)
-                selectedDelay = max(target, selectedDelay - min(step, outputInterval / 8))
+                let nextDelay = max(target, selectedDelay - min(step, outputInterval / 8))
+                if !settlingAfterBootstrap && !recoveringFromOverrun && nextDelay < selectedDelay - 1e-9 {
+                    lastShrinkAt = now
+                }
+                selectedDelay = nextDelay
+                if let lastReexpansionAt, now - lastReexpansionAt > 8.0 {
+                    shrinkCooldownSeconds = 0.25
+                    recurringReexpansions = 0
+                    self.lastReexpansionAt = nil
+                }
             }
         }
         let probe = held && now >= nextProbe

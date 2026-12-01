@@ -308,17 +308,37 @@ struct PreviewFrameRateRange: Sendable, Equatable {
     let preferred: Float
 }
 
-struct PreviewDisplayTiming: Sendable {
+struct PreviewDisplayTiming: Sendable, Equatable {
     /// Enable 60/100Hz late selection, non-integer high-refresh VRR harmonic pacing (e.g. 144/165Hz -> 119.88Hz),
     /// and 5-sample median filtering on `outputFrameDuration` (`PLAYGLIDE_VRR_HARMONIC_PACING=0` opts out).
     static var vrrHarmonicPacingEnabled: Bool {
         ProcessInfo.processInfo.environment["PLAYGLIDE_VRR_HARMONIC_PACING"] != "0"
     }
 
+    private static let canonicalOutputRates: [Double] = [
+        24000.0 / 1001.0, 24.0, 25.0,
+        30000.0 / 1001.0, 30.0,
+        48000.0 / 1001.0, 48.0, 50.0,
+        60000.0 / 1001.0, 60.0,
+        100.0, 120000.0 / 1001.0, 120.0,
+    ]
+
+    /// Quantizes UVC nanosecond-jittered output durations to stable canonical rates (within ±0.2%) or 0.1 Hz steps
+    /// so `CAMetalDisplayLink.preferredFrameRateRange` does not thrash every 500 ms during steady playback.
+    static func quantizedOutputFPS(from outputInterval: Double) -> Float {
+        guard outputInterval.isFinite, outputInterval > 0 else { return 60 }
+        let raw = 1.0 / outputInterval
+        for rate in canonicalOutputRates where abs(raw - rate) <= rate * 0.002 {
+            return Float(rate)
+        }
+        return Float((raw * 10.0).rounded() / 10.0)
+    }
+
     var outputInterval = 1.0 / 60
     var mode: PresentationMode = .steady
     var prefersLateSelection = false
     var maximumFPS: Float = 120
+    var supportsVariableRefreshRate = true
 
     func frameRateRange(
         vrrHarmonicPacing: Bool = PreviewDisplayTiming.vrrHarmonicPacingEnabled
@@ -329,7 +349,12 @@ struct PreviewDisplayTiming: Sendable {
             return PreviewFrameRateRange(
                 minimum: legacyTarget, maximum: max(legacyTarget, maximum), preferred: legacyTarget)
         }
-        let rawOutput = outputInterval.isFinite && outputInterval > 0 ? Float(1 / outputInterval) : 60
+        // On fixed-refresh high-refresh panels (e.g. fixed 100/144 Hz), keep full refresh so QuartzCore
+        // does not drop physical scanout callbacks in software to synthesize a non-divisor preferred rate.
+        guard supportsVariableRefreshRate else {
+            return PreviewFrameRateRange(minimum: maximum, maximum: maximum, preferred: maximum)
+        }
+        let rawOutput = Self.quantizedOutputFPS(from: outputInterval)
         let outputFPS = min(maximum, max(24, rawOutput))
         let ratio = maximum / outputFPS
         let nearestMultiple = max(Float(1), ratio.rounded())

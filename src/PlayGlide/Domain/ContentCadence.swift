@@ -719,6 +719,8 @@ struct FrameTimeline: Sendable {
     private var hostAnchor: Double = 0
     private var lastPTS: Double?
     private var lastLiveTakeTime: Double?
+    private var lastLiveTakeGap: Double?
+    private var pingPongPairs = 0
     private(set) var dropped = 0
     private(set) var expiredGenerated = 0
     private(set) var generatedTimedOut = 0
@@ -727,8 +729,17 @@ struct FrameTimeline: Sendable {
     private(set) var supersededReal = 0
     private(set) var capacityDropped = 0
     let capacity: Int
+    private let fullEarlySlotDefer: Bool
 
-    init(capacity: Int = 8) { self.capacity = max(1, capacity) }
+    /// Opt-in half-slot ping-pong breaker (`PLAYGLIDE_FULL_EARLY_SLOT_DEFER=1`) pending hardware ABBA gate.
+    static var fullEarlySlotDeferEnabled: Bool {
+        ProcessInfo.processInfo.environment["PLAYGLIDE_FULL_EARLY_SLOT_DEFER"] == "1"
+    }
+
+    init(capacity: Int = 8, fullEarlySlotDefer: Bool = FrameTimeline.fullEarlySlotDeferEnabled) {
+        self.capacity = max(1, capacity)
+        self.fullEarlySlotDefer = fullEarlySlotDefer
+    }
 
     mutating func clearDropCounters() {
         expiredGenerated = 0
@@ -765,6 +776,8 @@ struct FrameTimeline: Sendable {
             supersededReal += items.filter { !$0.generated }.count
             items.removeAll()
             lastLiveTakeTime = nil
+            lastLiveTakeGap = nil
+            pingPongPairs = 0
         } else if queuePolicy == .trimMidpoints {
             var timedOut = 0
             items.removeAll { item in
@@ -838,14 +851,19 @@ struct FrameTimeline: Sendable {
         return lateness <= first.latenessAllowance
     }
 
-    /// Prevents ±0.35 ms locked clock/sawtooth wobble on a high-refresh display (e.g. 120 Hz showing 60 fps) from
-    /// pulling the very next frame one refresh early (8.33 ms interval) right after a 25 ms beat crossing
-    /// while that frame's deadline sits within 0.75 ms of the early-selection tolerance edge.
+    /// Prevents high-refresh displays (e.g. 120 Hz showing 60 fps) from pulling a near-boundary frame one
+    /// refresh early (8.33 ms interval) right after a 25 ms late-ready slip or beat crossing when no backlog
+    /// is waiting behind it, breaking 25.0/8.33 ms half-slot ping-pong limit cycles without delaying overload recovery.
     private func defersEarlyHalfSlot(_ first: Item, at now: Double, refresh: Double?, tolerance: Double) -> Bool {
         guard first.live, let refresh, let lastLiveTakeTime else { return false }
         guard refresh <= first.latenessAllowance / 2 + 0.0001 else { return false }
         guard now - lastLiveTakeTime < first.latenessAllowance * 0.75 else { return false }
-        let hysteresis = min(0.00075, tolerance * 0.2)
+        let prevWasThreeRefresh = lastLiveTakeGap.map { $0 >= refresh * 2.5 && $0 <= refresh * 3.5 } ?? false
+        let breaking = fullEarlySlotDefer && prevWasThreeRefresh && pingPongPairs >= 2
+        let hysteresis =
+            breaking
+            ? min(0.0020, tolerance * 0.48)
+            : min(0.00075, tolerance * 0.2)
         guard first.time > now + tolerance - hysteresis else { return false }
         if items.count > 1, items[1].time <= now + refresh + 0.001 { return false }
         return true
@@ -944,7 +962,23 @@ struct FrameTimeline: Sendable {
         {
             return (nil, skipped, timedOut)
         }
-        if first.live { lastLiveTakeTime = now }
+        if first.live {
+            let gap = lastLiveTakeTime.map { now - $0 }
+            if let refresh, let gap, refresh <= first.latenessAllowance / 2 + 0.0001 {
+                let isThreeRefresh = gap >= refresh * 2.5 && gap <= refresh * 3.5
+                let isOneRefresh = gap < first.latenessAllowance * 0.75
+                let prevWasThreeRefresh = lastLiveTakeGap.map { $0 >= refresh * 2.5 && $0 <= refresh * 3.5 } ?? false
+                if isOneRefresh && prevWasThreeRefresh {
+                    pingPongPairs += 1
+                } else if !isThreeRefresh {
+                    pingPongPairs = 0
+                }
+            } else {
+                pingPongPairs = 0
+            }
+            lastLiveTakeGap = gap
+            lastLiveTakeTime = now
+        }
         items.removeFirst()
         return (first.id, skipped, timedOut)
     }

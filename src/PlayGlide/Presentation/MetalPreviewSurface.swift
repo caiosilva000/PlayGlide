@@ -1296,8 +1296,9 @@ struct MetalPreviewSurface: NSViewRepresentable {
             mailbox.setPreviewPixelSize(size)
             coordinator?.setDrawableSize(size)
         }
-        view.onScreenChange = { [weak coordinator = context.coordinator] maximumFPS in
-            coordinator?.setMaximumFPS(maximumFPS)
+        view.onScreenChange = { [weak view, weak coordinator = context.coordinator] maximumFPS in
+            coordinator?.setScreenCapabilities(
+                maximumFPS: maximumFPS, supportsVariableRefreshRate: view?.supportsVariableRefreshRate ?? false)
         }
         view.onDisplayEDRChange = { [weak coordinator = context.coordinator] headroom in
             coordinator?.setDisplayEDRHeadroom(headroom)
@@ -1319,7 +1320,8 @@ struct MetalPreviewSurface: NSViewRepresentable {
         view.setImmersive(immersive)
         context.coordinator.update(
             active: active, interval: outputFrameDuration,
-            maximumFPS: view.maximumFPS, presentationMode: presentationMode,
+            maximumFPS: view.maximumFPS, supportsVariableRefreshRate: view.supportsVariableRefreshRate,
+            presentationMode: presentationMode,
             prefersLateSelection: prefersLateSelection, immersive: immersive,
             displayEDRHeadroom: view.displayEDRHeadroom, hdrDisplayStyle: hdrDisplayStyle)
     }
@@ -1610,6 +1612,10 @@ final class MetalPreviewView: NSView {
         let rate = window?.screen?.maximumFramesPerSecond ?? 120
         return rate > 0 ? Float(rate) : 60
     }
+    var supportsVariableRefreshRate: Bool {
+        guard let screen = window?.screen else { return false }
+        return (screen.maximumRefreshInterval - screen.minimumRefreshInterval) > 0.0005
+    }
     var displayEDRHeadroom: CGFloat {
         window?.screen?.maximumExtendedDynamicRangeColorComponentValue ?? 1.0
     }
@@ -1659,6 +1665,7 @@ final class MetalPreviewView: NSView {
         syncLayerColorContainer()
     }
     func setHDR10Active(_ value: Bool) {
+        guard hdr10Active != value else { return }
         hdr10Active = value
         syncLayerColorContainer()
     }
@@ -1732,7 +1739,9 @@ final class MetalPreviewView: NSView {
     }
     @objc private func screenParametersDidChange(_ notification: Notification) {
         onDisplayIDChange?(displayID)
+        onScreenChange?(maximumFPS)
         syncLayerColorContainer()
+        resizeSurface()
     }
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
@@ -1791,14 +1800,20 @@ final class PreviewCoordinator {
     }
     func setDrawableSize(_ size: VideoSize) { worker?.setDrawableSize(size) }
     func setMaximumFPS(_ rate: Float) { worker?.setMaximumFPS(rate) }
+    func setScreenCapabilities(maximumFPS: Float, supportsVariableRefreshRate: Bool) {
+        worker?.setScreenCapabilities(
+            maximumFPS: maximumFPS, supportsVariableRefreshRate: supportsVariableRefreshRate)
+    }
     func setDisplayEDRHeadroom(_ headroom: CGFloat) { worker?.setDisplayEDRHeadroom(headroom) }
     func update(
-        active: Bool, interval: Double, maximumFPS: Float, presentationMode: PresentationMode,
+        active: Bool, interval: Double, maximumFPS: Float, supportsVariableRefreshRate: Bool = true,
+        presentationMode: PresentationMode,
         prefersLateSelection: Bool, immersive: Bool = false, displayEDRHeadroom: CGFloat = 1.0,
         hdrDisplayStyle: HDRDisplayStyle = .defaultStyle
     ) {
         worker?.update(
-            active: active, interval: interval, maximumFPS: maximumFPS, presentationMode: presentationMode,
+            active: active, interval: interval, maximumFPS: maximumFPS,
+            supportsVariableRefreshRate: supportsVariableRefreshRate, presentationMode: presentationMode,
             prefersLateSelection: prefersLateSelection, immersive: immersive,
             displayEDRHeadroom: displayEDRHeadroom, hdrDisplayStyle: hdrDisplayStyle)
     }
@@ -1949,35 +1964,64 @@ private final class PreviewWorker: Sendable {
         thread.start()
     }
     func update(
-        active: Bool, interval: Double, maximumFPS: Float, presentationMode: PresentationMode,
+        active: Bool, interval: Double, maximumFPS: Float, supportsVariableRefreshRate: Bool = true,
+        presentationMode: PresentationMode,
         prefersLateSelection: Bool, immersive: Bool = false, displayEDRHeadroom: CGFloat = 1.0,
         hdrDisplayStyle: HDRDisplayStyle = .defaultStyle
     ) {
-        control.state.withLock {
-            $0.active = active
-            $0.immersive = immersive
-            $0.displayEDRHeadroom = displayEDRHeadroom
-            $0.hdrDisplayStyle = hdrDisplayStyle
-            $0.timing = PreviewDisplayTiming(
-                outputInterval: interval, mode: presentationMode, prefersLateSelection: prefersLateSelection,
-                maximumFPS: maximumFPS)
-            $0.revision &+= 1
+        let nextTiming = PreviewDisplayTiming(
+            outputInterval: interval, mode: presentationMode, prefersLateSelection: prefersLateSelection,
+            maximumFPS: maximumFPS, supportsVariableRefreshRate: supportsVariableRefreshRate)
+        let changed = control.state.withLock { state -> Bool in
+            let sameEffectiveTiming =
+                state.timing.frameRateRange == nextTiming.frameRateRange
+                && state.timing.lateSelection == nextTiming.lateSelection
+                && state.timing.maximumFPS == nextTiming.maximumFPS
+                && state.timing.supportsVariableRefreshRate == nextTiming.supportsVariableRefreshRate
+            guard
+                state.active != active || state.immersive != immersive
+                    || abs(state.displayEDRHeadroom - displayEDRHeadroom) > 0.001
+                    || state.hdrDisplayStyle != hdrDisplayStyle || !sameEffectiveTiming
+            else { return false }
+            state.active = active
+            state.immersive = immersive
+            state.displayEDRHeadroom = displayEDRHeadroom
+            state.hdrDisplayStyle = hdrDisplayStyle
+            state.timing = nextTiming
+            state.revision &+= 1
+            return true
         }
-        signal.wake()
+        if changed { signal.wake() }
     }
     func setMaximumFPS(_ rate: Float) {
-        control.state.withLock {
-            $0.timing.maximumFPS = rate
-            $0.revision &+= 1
+        let changed = control.state.withLock { state -> Bool in
+            guard state.timing.maximumFPS != rate else { return false }
+            state.timing.maximumFPS = rate
+            state.revision &+= 1
+            return true
         }
-        signal.wake()
+        if changed { signal.wake() }
+    }
+    func setScreenCapabilities(maximumFPS rate: Float, supportsVariableRefreshRate vrr: Bool) {
+        let changed = control.state.withLock { state -> Bool in
+            guard state.timing.maximumFPS != rate || state.timing.supportsVariableRefreshRate != vrr else {
+                return false
+            }
+            state.timing.maximumFPS = rate
+            state.timing.supportsVariableRefreshRate = vrr
+            state.revision &+= 1
+            return true
+        }
+        if changed { signal.wake() }
     }
     func setDisplayEDRHeadroom(_ headroom: CGFloat) {
-        control.state.withLock {
-            $0.displayEDRHeadroom = headroom
-            $0.revision &+= 1
+        let changed = control.state.withLock { state -> Bool in
+            guard abs(state.displayEDRHeadroom - headroom) > 0.001 else { return false }
+            state.displayEDRHeadroom = headroom
+            state.revision &+= 1
+            return true
         }
-        signal.wake()
+        if changed { signal.wake() }
     }
     func setDrawableSize(_ size: VideoSize) { control.state.withLock { $0.drawableSize = size } }
     func stop() {
