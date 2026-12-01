@@ -12,6 +12,7 @@ xcuserdata/
 
 # Local development guides, QA tools and results
 /.dev-docs/
+/dev-docs/
 
 # Credentials, signing material and local agent settings
 .aws/
