@@ -335,6 +335,7 @@ struct PipelineStatistics: Sendable {
     var captureJitterMilliseconds = 0.0
     var phaseSamples = 0
     var fgHeld = false
+    var activeEffectiveMultiplier = 1
     var fgProbePairs = 0
     var fgBypassedPairs = 0
     var fgHoldTransitions = 0
@@ -664,7 +665,8 @@ final class FrameMailbox: Sendable {
     /// Callback entry to an owned read-only image, and the borrowed surface's color contract when it changes.
     func recordCaptureIngest(
         copied: Bool, seconds: Double, surface: AppText?, rehandshaked: Bool = false,
-        detectedHDR10: Bool = false, sampleAgeSeconds: Double? = nil, generation: UUID
+        detectedHDR10: Bool = false, sampleAgeSeconds: Double? = nil,
+        signalWarning: AppText? = nil, updateWarning: Bool = true, generation: UUID
     ) {
         state.withLock {
             guard $0.accepting, $0.generation == generation else { return }
@@ -676,7 +678,11 @@ final class FrameMailbox: Sendable {
             if let surface { $0.statistics.captureSurface = surface }
             if rehandshaked { $0.statistics.formatRehandshakes += 1 }
             $0.statistics.detectedHDR10 = detectedHDR10
-            if $0.statistics.signalWarning != nil { $0.statistics.signalWarning = nil }
+            if updateWarning {
+                $0.statistics.signalWarning = signalWarning
+            } else if signalWarning == nil, $0.statistics.signalWarning != nil {
+                $0.statistics.signalWarning = nil
+            }
         }
     }
     func recordStreamQueueWait(seconds: Double, generation: UUID) {

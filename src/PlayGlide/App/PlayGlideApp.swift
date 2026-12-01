@@ -52,6 +52,7 @@ struct PlayGlideApp: App {
             .preferredColorScheme(usesLightAppearance ? .light : .dark)
             .frame(minWidth: 1000, minHeight: 680)
             .task {
+                await workspace.checkForUpdatesIfDue()
                 #if PLAYGLIDE_DEVELOPMENT
                     if ProcessInfo.processInfo.arguments.contains("--demo-autostart") {
                         workspace.draft.source = .testPattern
@@ -65,6 +66,12 @@ struct PlayGlideApp: App {
         .windowToolbarStyle(.unified(showsTitle: false))
         .restorationBehavior(.disabled)
         .commands {
+            CommandGroup(after: .appInfo) {
+                Button(interfaceLanguage.text("检查更新…", "Check for Updates…")) {
+                    Task { await workspace.checkForUpdatesManually() }
+                }
+                .disabled(workspace.updateStatus == .checking)
+            }
             CommandMenu("Language / 语言") {
                 Picker("Language / 语言", selection: $language) {
                     ForEach(AppLanguage.allCases, id: \.self) { option in
@@ -76,8 +83,8 @@ struct PlayGlideApp: App {
             CommandGroup(after: .toolbar) {
                 Button(
                     workspace.active
-                        ? interfaceLanguage.text("停止采集", "Stop Capture")
-                        : interfaceLanguage.text("开始采集", "Start Capture")
+                        ? interfaceLanguage.text("停止会话", "Stop Session")
+                        : interfaceLanguage.text("开始会话", "Start Session")
                 ) {
                     if workspace.active { workspace.stop() } else { workspace.start() }
                 }
@@ -102,6 +109,23 @@ struct PlayGlideApp: App {
                 .keyboardShortcut("m", modifiers: [.command, .shift])
                 .disabled(workspace.immersive)
                 Button(
+                    workspace.originalComparison
+                        ? interfaceLanguage.text("关闭原画分屏对照", "Hide Original Comparison")
+                        : interfaceLanguage.text("左右分屏对照原画", "Compare Original & Processed")
+                ) {
+                    workspace.originalComparison.toggle()
+                }
+                .keyboardShortcut("c", modifiers: [.command, .option])
+                .disabled(!workspace.active || workspace.statistics.lastOutputTime == 0)
+                Button(
+                    workspace.fullscreenHUDVisible
+                        ? interfaceLanguage.text("隐藏全屏帧率角标", "Hide Fullscreen FPS Badge")
+                        : interfaceLanguage.text("显示全屏帧率角标", "Show Fullscreen FPS Badge")
+                ) {
+                    workspace.toggleFullscreenHUD()
+                }
+                .keyboardShortcut("s", modifiers: [.command, .option])
+                Button(
                     workspace.audioControls.muted
                         ? interfaceLanguage.text("取消静音", "Unmute Capture Audio")
                         : interfaceLanguage.text("静音采集卡音频", "Mute Capture Audio")
@@ -123,16 +147,6 @@ struct PlayGlideApp: App {
                     workspace.selectQuickProfile(interpolation: .double, hybridQuality: .fast720)
                 }
                 .keyboardShortcut("2", modifiers: [.command])
-            }
-            CommandMenu(Text(verbatim: interfaceLanguage.text("视图", "View"))) {
-                Button(
-                    workspace.fullscreenHUDVisible
-                        ? interfaceLanguage.text("隐藏全屏帧率角标", "Hide Fullscreen FPS Badge")
-                        : interfaceLanguage.text("显示全屏帧率角标", "Show Fullscreen FPS Badge")
-                ) {
-                    workspace.toggleFullscreenHUD()
-                }
-                .keyboardShortcut("s", modifiers: [.command, .option])
                 if BuildFeatures.developerUI {
                     Divider()
                     Button(interfaceLanguage.text("开发者性能诊断", "Developer Diagnostics")) {

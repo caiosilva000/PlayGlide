@@ -93,12 +93,12 @@
 
 ### 3. 플레이 시작
 
-1. **PlayGlide**를 실행하고 캡처 카드와 원하는 **Capture Format**을 선택한 뒤 **Start Capture**(`⌘ Return`)를 클릭합니다.
+1. **PlayGlide**를 실행하고 캡처 카드와 원하는 **Capture Format**을 선택(또는 **Window**로 전환해 임의의 macOS 창 보간)한 뒤 **Start Session**(`⌘ Return`)을 클릭합니다.
 2. UVC 장치에서 비디오를 캡처할 수 있도록 메시지가 표시되면 **카메라** 권한을 허용합니다.
-3. 게임 소리를 재생하려면 **Play and Sync Capture Audio**를 켜고, 캡처 카드의 동반 HDMI 오디오 스트림을 읽을 수 있도록 **마이크** 권한을 허용합니다.
+3. 게임 소리를 재생하려면 인스펙터의 **Audio** 스위치를 켜고, 캡처 카드의 동반 HDMI 오디오 스트림을 읽을 수 있도록 **마이크** 권한을 허용합니다.
 
 > [!TIP]
-> 상단 메뉴 막대의 **Language / 语言**에서 캡처를 중단하지 않고도 앱 UI 언어를 **English**와 **简体中文** 간에 언제든지 전환할 수 있습니다.
+> 도구 막대의 지구본 아이콘 또는 상단 메뉴 막대의 **Language / 语言**에서 캡처를 중단하지 않고도 앱 UI 언어를 **English**와 **简体中文** 간에 언제든지 전환할 수 있습니다.
 
 ---
 
@@ -106,13 +106,14 @@
 
 | 영역 | 옵션 |
 | :--- | :--- |
-| **콘텐츠 케이던스** | **Detect Repeated Frames**(30-over-60 / 29.97-over-59.94 자동 중복 제거, 네이티브 60 fps 자동 패스스루) 또는 **Keep All Input Frames** |
-| **프레임 보간** | **Off (Original Cadence)** 또는 **2× (30 → 60)** — **High Detail (1080p Engine)** 및 **Low Latency (720p Engine)** 등급 제공 |
-| **표시 모드** | **Low Latency**(디스플레이 최대 주사율 구동, 1프레임 버퍼) 또는 **Steady Playback**(출력 케이던스에 맞춰 1프레임 추가 버퍼링) |
-| **색상 및 HDR10** | **SDR · Rec.709**, **HDR10 · BT.2020 PQ**, 또는 **Auto (SDR / HDR10)**; **Enhanced Contrast** / **Reference (BT.2100 PQ)** 톤 스타일; 디스플레이 HDR 자동화(**Fullscreen** / **During Capture** / **Manual**) |
+| **신호 소스** | **Capture Card**(USB HDMI UVC, 비압축 120 Hz 지원) 또는 **Window**(네이티브 `ScreenCaptureKit` 창 선택 및 실행 중 창 전환) |
+| **콘텐츠 케이던스** | **Detect Repeated Frames**(30-over-60 / 29.97-over-59.94 자동 중복 제거, 네이티브 60/120 fps 자동 패스스루) 또는 **Keep All Input Frames** |
+| **프레임 보간** | **Off (Passthrough)**, **2× (30 → 60 / 60 → 120)**(**High Detail 1080p** / **Low Latency 720p**), 및 120 Hz 입력에서의 **3× (40 → 120)** |
+| **표시 및 절전** | **Low Latency** / **Steady Playback** 스케줄링 및 **Low Latency (Performance Hold)** / **Power Saving** 응답 설정 |
+| **색상 및 HDR10** | **Auto (SDR / HDR10)**(기본값), **SDR · Rec.709**, **HDR10 · BT.2020 PQ**; **Enhanced Contrast** / **Reference (BT.2100 PQ)** 톤 스타일; 디스플레이 HDR 자동화(**Fullscreen** / **During Capture** / **Manual**) |
 | **업스케일링** | **Off (Source Resolution)** 또는 **MetalFX Spatial**(`2×`, `2560 × 1440`, 또는 `3840 × 2160`, 최대 4K) |
-| **캡처 오디오** | 동반 HDMI 오디오 자동 매칭, CoreAudio 출력 기기 선택, 볼륨 및 음소거, 실시간 **Audio Sync Offset**(`-40 ms` ~ `+150 ms`) |
-| **실시간 텔레메트리** | Capture FPS, Content FPS 및 감지된 중복 프레임, Presented / Generated FPS(5초 평균), Processing p95, Display Hz / GPU ms, 앱 내 지연 시간 p50 / p95 |
+| **캡처 오디오** | 동반 HDMI 오디오 자동 매칭, 이벤트 기반 CoreAudio 출력 라우팅 및 기본 기기 자동 추적, 볼륨/음소거, 실시간 **Sync Offset**(`-40 ms` ~ `+150 ms`) |
+| **실시간 상태 및 업데이트** | 메인 하단 상태 바(해상도, 입력→출력 FPS, p50 지연 시간, HDR10/EDR 상태, 오디오 싱크 편차), 선택적 전체 화면 HUD(`⌥ ⌘ S`), 비침습적 GitHub Release 업데이트 확인 |
 
 ---
 
@@ -120,9 +121,11 @@
 
 | 단축키 | 동작 |
 | :--- | :--- |
-| `⌘ Return` | 캡처 시작 / 중지 |
+| `⌘ Return` | 세션 시작 / 중지 |
 | `⌃ ⌘ F` | 전체 화면 진입 / 종료 |
-| `⇧ ⌘ M` 또는 더블 클릭 | 창 내 미리보기 확장 / 작업 공간 복원(`Esc`로도 복원) |
+| `⇧ ⌘ M` 또는 더블 클릭 | 창 내 미리보기 확장 / 작업 공간 복원(`Esc` 복원; 전체 화면 더블 클릭으로 종료) |
+| `⌥ ⌘ I` | 인스펙터 사이드바 표시 / 숨기기 |
+| `⌥ ⌘ C` | 좌우 분할 **원본 / 처리됨** 비교 전환 |
 | `⌥ ⌘ M` | 캡처 오디오 음소거 / 음소거 해제 |
 | `⌘ 0` | 실시간 전환: **Passthrough · Interpolation Off** |
 | `⌘ 1` | 실시간 전환: **2× High Detail (1080p Engine)** |
@@ -151,14 +154,14 @@ PlayGlide/
 ├── PlayGlide.xcodeproj/                # 바로 열 수 있는 Xcode 프로젝트
 ├── config/
 │   ├── Info.plist                      # 앱 번들 메타데이터 및 카메라/마이크 권한 안내
-│   └── PlayGlide.entitlements          # App Sandbox, 카메라 및 오디오 입력 권한 설정
+│   └── PlayGlide.entitlements          # App Sandbox, 카메라, 오디오 입력 및 업데이트 확인 권한
 ├── scripts/
 │   └── build-preview.sh                # 독립 실행형 Swift + Metal CLI 프리뷰 빌드 스크립트
 └── src/PlayGlide/
     ├── App/                            # 런처(단일 인스턴스 잠금), 메뉴 명령, WorkspaceModel
     ├── Capture/                        # AVFoundation UVC + CoreAudio 캡처, 개발 테스트 및 창 입력 소스
-    ├── Domain/                         # SessionDraft, ContentCadence, PresentationLatency, 다국어 문자열
-    ├── Features/Workspace/             # SwiftUI 작업 공간, 실시간 성능 그리드, SessionInspector
+    ├── Domain/                         # SessionDraft, ContentCadence, PresentationLatency, 업데이트 확인, 다국어
+    ├── Features/Workspace/             # SwiftUI 작업 공간, 하단 실시간 상태 바, SessionInspector
     ├── Pipeline/                       # PipelineSession 오케스트레이션 및 PerformanceHold 상태 유지
     ├── Presentation/                   # FrameMailbox, MetalPreviewSurface 및 CAMetalDisplayLink 루프
     ├── Processing/                     # VideoProcessingStage, HybridInterpolator, FlowInterpolator, SpatialUpscaler
@@ -199,11 +202,10 @@ Xcode IDE를 열지 않고도 Swift 툴체인으로 로컬 `.app` 번들을 직�
 ./scripts/build-preview.sh --development
 ```
 
-`--development` 옵션을 전달하면 `PLAYGLIDE_DEVELOPMENT` 플래그가 정의되어 UI에서 개발자용 도구가 활성화됩니다:
+`--development` 옵션을 전달하면 `PLAYGLIDE_DEVELOPMENT` 플래그가 정의되며, 실행 시 `PLAYGLIDE_DEV_UI=1`을 함께 지정하면 개발자용 도구가 표시됩니다:
 - **내장 합성 테스트 패턴**(30-over-60, 29.97-over-59.94, 프레임 드롭, 동적 30↔60 전환, 장면 전환 — 캡처 카드 없이 테스트 가능)
-- **실험적 창 캡처**(`ScreenCaptureKit` 기반)
 - **4× 보간(30 → 120)** 및 처리 백엔드 직접 선택(**VideoToolbox Low Latency**, **VideoToolbox Native FRC**, **Vision Optical Flow**)
-- **성능 및 지연 시간 세부 정보** 진단 시트
+- **개발자 성능 진단** 시트
 
 ---
 

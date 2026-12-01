@@ -66,11 +66,15 @@ if /usr/bin/xcrun --sdk macosx metal --version >/dev/null 2>&1; then
             -o "$preview_app/Contents/Resources/default.metallib" "${metal_sources[@]}"
     fi
 fi
+preview_version="$(git -C "$repo_root" describe --tags --abbrev=0 2>/dev/null | sed 's/^v//' || true)"
+if [[ -z "$preview_version" ]]; then
+    preview_version="1.5.1"
+fi
 /usr/bin/plutil -replace CFBundleExecutable -string PlayGlide "$preview_info"
 /usr/bin/plutil -replace CFBundleIdentifier -string "$bundle_identifier" "$preview_info"
 /usr/bin/plutil -replace CFBundleName -string PlayGlide "$preview_info"
 /usr/bin/plutil -replace CFBundleDevelopmentRegion -string en "$preview_info"
-/usr/bin/plutil -replace CFBundleShortVersionString -string 0.1.0 "$preview_info"
+/usr/bin/plutil -replace CFBundleShortVersionString -string "$preview_version" "$preview_info"
 /usr/bin/plutil -replace CFBundleVersion -string 1 "$preview_info"
 /usr/bin/plutil -replace LSMinimumSystemVersion -string 26.0 "$preview_info"
 

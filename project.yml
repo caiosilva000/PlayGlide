@@ -10,7 +10,7 @@ settings:
     SWIFT_STRICT_CONCURRENCY: complete
     MACOSX_DEPLOYMENT_TARGET: "26.0"
     ARCHS: arm64
-    MARKETING_VERSION: 0.1.0
+    MARKETING_VERSION: 1.5.1
     CURRENT_PROJECT_VERSION: 1
     ENABLE_USER_SCRIPT_SANDBOXING: YES
 targets:
@@ -64,6 +64,7 @@ targets:
         com.apple.security.app-sandbox: true
         com.apple.security.device.camera: true
         com.apple.security.device.audio-input: true
+        com.apple.security.network.client: true
     dependencies:
       - sdk: AVFoundation.framework
       - sdk: CoreMedia.framework

@@ -186,7 +186,9 @@ struct SessionInspector: View {
                         Text(
                             model.choosingWindow
                                 ? language.text("选择中…", "Picking…")
-                                : language.text("选择窗口", "Choose")
+                                : (model.active
+                                    ? language.text("更换窗口", "Change")
+                                    : language.text("选择窗口", "Choose"))
                         )
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.primary.opacity(0.9))
@@ -202,7 +204,7 @@ struct SessionInspector: View {
                         )
                     }
                     .buttonStyle(.plain)
-                    .disabled(model.active || model.choosingWindow)
+                    .disabled(model.choosingWindow || (model.active && model.draft.source != .window))
                 }
 
                 InspectorField(language.text("画质策略", "Resolution")) {
@@ -404,10 +406,29 @@ struct SessionInspector: View {
             title: language.text("音频", "Audio"),
             icon: model.audioControls.muted ? "speaker.slash.fill" : "speaker.wave.2.fill"
         ) {
-            StudioSwitch(isOn: $model.draft.audioEnabled)
-                .onChange(of: model.draft.audioEnabled) { _, _ in model.audioEnabledChanged() }
+            StudioSwitch(
+                isOn: $model.draft.audioEnabled,
+                label: language.text("采集卡音频", "Capture Audio")
+            )
+            .onChange(of: model.draft.audioEnabled) { _, _ in model.audioEnabledChanged() }
         } content: {
+            if model.active && model.draft.audioEnabled != (model.applied?.audioEnabled ?? false) {
+                Text(
+                    language.text(
+                        "音频开关需点击底部「应用更改并重启」后生效",
+                        "Click \"Apply Changes & Restart\" below for audio changes to take effect."
+                    )
+                )
+                .font(.caption)
+                .foregroundStyle(.orange)
+            }
             if model.draft.audioEnabled {
+                if model.active && model.applied?.audioEnabled == true {
+                    Text(model.statistics.audioStatus.localized(in: language))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
                 HStack(spacing: 10) {
                     Button {
                         model.toggleAudioMute()
@@ -630,7 +651,69 @@ struct SessionInspector: View {
             }
             .buttonStyle(.plain)
             .disabled(model.state == .stopping || (!model.active && !model.canStart))
+
+            versionFooterRow
         }
+    }
+
+    private var versionFooterRow: some View {
+        HStack(spacing: 6) {
+            Text("PlayGlide \(model.appVersion.displayLabel)")
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.secondary)
+            Spacer()
+            switch model.updateStatus {
+            case .checking:
+                HStack(spacing: 4) {
+                    ProgressView().controlSize(.mini)
+                    Text(language.text("检查更新中…", "Checking…"))
+                }
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            case .available(let update):
+                Button {
+                    model.openUpdateDownloadPage()
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "arrow.up.circle.fill")
+                        Text(language.text("可升级 \(update.tagName)", "Update \(update.tagName)"))
+                    }
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(colorScheme.workspaceAccent)
+                }
+                .buttonStyle(.plain)
+                .help(language.text("打开 GitHub Release 下载页", "Open GitHub Release download page"))
+            case .upToDate:
+                Button {
+                    Task { await model.checkForUpdatesManually() }
+                } label: {
+                    Text(language.text("已是最新", "Up to date"))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            case .failed(let message):
+                Button {
+                    Task { await model.checkForUpdatesManually() }
+                } label: {
+                    Text(language.text("重试检查", "Retry"))
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                }
+                .buttonStyle(.plain)
+                .help(message.localized(in: language))
+            case .idle:
+                Button {
+                    Task { await model.checkForUpdatesManually() }
+                } label: {
+                    Text(language.text("检查更新", "Check Updates"))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.top, 2)
     }
 }
 
@@ -740,7 +823,7 @@ private struct StudioMenuHitTarget: NSViewRepresentable {
         let button = NSButton(title: "", target: context.coordinator, action: #selector(Coordinator.showMenu(_:)))
         button.isBordered = false
         button.isTransparent = true
-        button.focusRingType = .none
+        button.focusRingType = .default
         button.sendAction(on: [.leftMouseDown])
         button.setAccessibilityRole(.popUpButton)
         return button
@@ -758,6 +841,7 @@ private struct StudioMenuHitTarget: NSViewRepresentable {
             let menu = NSMenu()
             menu.autoenablesItems = false
             menu.minimumWidth = sender.bounds.width
+            var selectedItem: NSMenuItem?
             for (index, option) in options.enumerated() {
                 let item = NSMenuItem(
                     title: option.title, action: #selector(selectOption(_:)), keyEquivalent: "")
@@ -765,10 +849,11 @@ private struct StudioMenuHitTarget: NSViewRepresentable {
                 item.tag = index
                 item.state = option.isSelected ? .on : .off
                 item.isEnabled = option.isEnabled
+                if option.isSelected { selectedItem = item }
                 menu.addItem(item)
             }
             let origin = NSPoint(x: 0, y: sender.isFlipped ? sender.bounds.height + 4 : -4)
-            menu.popUp(positioning: nil, at: origin, in: sender)
+            menu.popUp(positioning: selectedItem, at: origin, in: sender)
         }
 
         @MainActor @objc private func selectOption(_ sender: NSMenuItem) {
@@ -781,6 +866,7 @@ private struct StudioMenuHitTarget: NSViewRepresentable {
 private struct StudioSwitch: View {
     @Environment(\.colorScheme) private var colorScheme
     @Binding var isOn: Bool
+    var label: String = ""
 
     var body: some View {
         Button {
@@ -802,6 +888,8 @@ private struct StudioSwitch: View {
             }
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(label)
+        .accessibilityValue(isOn ? "On" : "Off")
         .accessibilityAddTraits(.isToggle)
     }
 }

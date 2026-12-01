@@ -1287,8 +1287,9 @@ struct MetalPreviewSurface: NSViewRepresentable {
     var roundedCorners = false
     var hdr10Active = false
     var hdrDisplayStyle: HDRDisplayStyle = .defaultStyle
-    var onPointerMove: (@MainActor () -> Void)?
+    var onPointerMove: (@MainActor (Bool) -> Void)?
     var onDisplayIDChange: (@MainActor (Int?) -> Void)?
+    var onDisplayEDRHeadroomChange: (@MainActor (Double) -> Void)?
     func makeCoordinator() -> PreviewCoordinator { PreviewCoordinator(mailbox: mailbox) }
     func makeNSView(context: Context) -> MetalPreviewView {
         let view = MetalPreviewView(frame: .zero)
@@ -1300,8 +1301,9 @@ struct MetalPreviewSurface: NSViewRepresentable {
             coordinator?.setScreenCapabilities(
                 maximumFPS: maximumFPS, supportsVariableRefreshRate: view?.supportsVariableRefreshRate ?? false)
         }
-        view.onDisplayEDRChange = { [weak coordinator = context.coordinator] headroom in
+        view.onDisplayEDRChange = { [weak coordinator = context.coordinator, onDisplayEDRHeadroomChange] headroom in
             coordinator?.setDisplayEDRHeadroom(headroom)
+            onDisplayEDRHeadroomChange?(Double(headroom))
         }
         view.onDisplayIDChange = onDisplayIDChange
         updateNSView(view, context: context)
@@ -1313,7 +1315,15 @@ struct MetalPreviewSurface: NSViewRepresentable {
         }
         view.onPointerMove = onPointerMove
         view.onDisplayIDChange = onDisplayIDChange
+        view.onDisplayEDRChange = { [weak coordinator = context.coordinator, onDisplayEDRHeadroomChange] headroom in
+            coordinator?.setDisplayEDRHeadroom(headroom)
+            onDisplayEDRHeadroomChange?(Double(headroom))
+        }
         view.onDisplayIDChange?(view.displayID)
+        let headroom = Double(view.displayEDRHeadroom)
+        if let onDisplayEDRHeadroomChange {
+            Task { @MainActor in onDisplayEDRHeadroomChange(headroom) }
+        }
         view.setRoundedCorners(roundedCorners)
         view.setHDRDisplayStyle(hdrDisplayStyle)
         view.setHDR10Active(hdr10Active)
@@ -1604,7 +1614,7 @@ final class MetalPreviewView: NSView {
     var onScreenChange: (@MainActor (Float) -> Void)?
     var onDisplayEDRChange: (@MainActor (CGFloat) -> Void)?
     var onDisplayIDChange: (@MainActor (Int?) -> Void)?
-    var onPointerMove: (@MainActor () -> Void)?
+    var onPointerMove: (@MainActor (Bool) -> Void)?
     var displayID: Int? {
         (window?.screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.intValue
     }
@@ -1695,7 +1705,16 @@ final class MetalPreviewView: NSView {
             return
         }
         lastPointerLocation = location
-        onPointerMove?()
+        let localPoint = convert(location, from: nil)
+        let nearTopChrome = localPoint.y >= bounds.height - 88
+        onPointerMove?(nearTopChrome)
+    }
+    override func mouseDown(with event: NSEvent) {
+        super.mouseDown(with: event)
+        guard immersive else { return }
+        let localPoint = convert(event.locationInWindow, from: nil)
+        let nearTopChrome = localPoint.y >= bounds.height - 88
+        onPointerMove?(nearTopChrome)
     }
     override func layout() {
         super.layout()

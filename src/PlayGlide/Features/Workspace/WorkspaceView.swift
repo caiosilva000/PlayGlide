@@ -8,6 +8,7 @@ struct WorkspaceView: View {
     let language: AppLanguage
     @Binding var languageSelection: AppLanguage
     @Binding var usesLightAppearance: Bool
+    @State private var hostWindow: NSWindow?
 
     private var studioBackground: Color {
         colorScheme == .light
@@ -40,6 +41,11 @@ struct WorkspaceView: View {
         }
         .tint(colorScheme.workspaceAccent)
         .background(studioBackground.ignoresSafeArea())
+        .background(
+            WindowHostAccessor { window in
+                if hostWindow !== window { hostWindow = window }
+            }
+        )
         .overlayPreferenceValue(PreviewBoundsKey.self) { anchor in
             GeometryReader { geometry in
                 let bounds =
@@ -68,13 +74,16 @@ struct WorkspaceView: View {
         .onReceive(NotificationCenter.default.publisher(for: AVCaptureDevice.wasDisconnectedNotification)) { _ in
             Task { await model.refreshDevices() }
         }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification)) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification)) { note in
+            guard hostWindow == nil || (note.object as? NSWindow) === hostWindow else { return }
             model.immersive = true
         }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willExitFullScreenNotification)) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willExitFullScreenNotification)) { note in
+            guard hostWindow == nil || (note.object as? NSWindow) === hostWindow else { return }
             model.hideFullscreenControls()
         }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didExitFullScreenNotification)) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didExitFullScreenNotification)) { note in
+            guard hostWindow == nil || (note.object as? NSWindow) === hostWindow else { return }
             model.immersive = false
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
@@ -233,39 +242,12 @@ struct WorkspaceView: View {
             if model.waitingForInput {
                 return language.text("等待信号", "Waiting for Signal")
             }
-            let fpsText = model.presentedFPS > 0.5 ? String(format: "%.1f fps", model.presentedFPS) : "…"
-            return "\(fpsText) · \(activeModeTag)"
+            return activeModeTag
         }
     }
 
     private var activeModeTag: String {
-        let settings = model.applied ?? model.draft
-        if settings.interpolation == .off {
-            return language.text("原画直通", "Passthrough")
-        }
-        if model.statistics.fgHeld {
-            return language.text("负载直通", "Auto Passthrough")
-        }
-        if settings.interpolation == .double,
-            model.statistics.passthroughFrames > 0,
-            model.statistics.contentInterval > 0, model.statistics.contentInterval < 1.0 / 45.0
-        {
-            return model.statistics.contentInterval < 1.0 / 90.0
-                ? language.text("原生 120 fps", "Native 120 fps")
-                : language.text("原生 60 fps", "Native 60 fps")
-        }
-        switch settings.interpolation {
-        case .off:
-            return language.text("原画直通", "Passthrough")
-        case .double:
-            return settings.hybridQuality == .fast720
-                ? language.text("2× 极速", "2× Fast")
-                : language.text("2× 高清", "2× High")
-        case .triple:
-            return language.text("3× 高刷", "3× 120 Hz")
-        case .quadruple:
-            return "4×"
-        }
+        model.activeModeTag(in: language)
     }
 
     private var videoStage: some View {
@@ -285,7 +267,12 @@ struct WorkspaceView: View {
                     floatingBanner(
                         text: warning.localized(in: language),
                         icon: "antenna.radiowaves.left.and.right.slash",
+                        actionTitle: model.isColorModeMismatchWarning
+                            ? language.text("切换为自动", "Switch to Auto") : nil,
+                        action: model.isColorModeMismatchWarning ? { model.switchColorModeToAutomatic() } : nil,
                         dismiss: nil)
+                } else if let update = model.visibleAvailableUpdate {
+                    updateBanner(for: update)
                 }
             }
 
@@ -298,7 +285,10 @@ struct WorkspaceView: View {
         .padding(.bottom, 12)
     }
 
-    private func floatingBanner(text: String, icon: String, dismiss: (() -> Void)?) -> some View {
+    private func floatingBanner(
+        text: String, icon: String, actionTitle: String? = nil, action: (() -> Void)? = nil,
+        dismiss: (() -> Void)?
+    ) -> some View {
         HStack(spacing: 10) {
             Image(systemName: icon)
                 .foregroundStyle(.orange)
@@ -307,6 +297,12 @@ struct WorkspaceView: View {
                 .foregroundStyle(.primary)
                 .lineLimit(2)
                 .textSelection(.enabled)
+            if let actionTitle, let action {
+                Button(actionTitle, action: action)
+                    .buttonStyle(.borderedProminent)
+                    .tint(colorScheme.workspaceAccent)
+                    .controlSize(.small)
+            }
             if let dismiss {
                 Button {
                     dismiss()
@@ -327,16 +323,65 @@ struct WorkspaceView: View {
         .padding(.horizontal, 20)
     }
 
+    private func updateBanner(for update: AvailableReleaseUpdate) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "arrow.down.circle.fill")
+                .foregroundStyle(colorScheme.workspaceAccent)
+            Text(
+                language.text(
+                    "发现新版本 \(update.tagName)（当前 \(model.appVersion.displayLabel)）",
+                    "Update available: \(update.tagName) (current \(model.appVersion.displayLabel))"
+                )
+            )
+            .font(.callout.weight(.medium))
+            .foregroundStyle(.primary)
+            .lineLimit(1)
+            Button(language.text("前往下载", "Download")) {
+                model.openUpdateDownloadPage()
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(colorScheme.workspaceAccent)
+            .controlSize(.small)
+            Button {
+                model.dismissAvailableUpdate()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .help(language.text("忽略此版本提示", "Dismiss this update"))
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().strokeBorder(colorScheme.workspaceAccent.opacity(0.4), lineWidth: 1))
+        .shadow(color: .black.opacity(0.3), radius: 10, y: 4)
+        .padding(.top, 14)
+        .padding(.horizontal, 20)
+    }
+
     private var liveBottomStrip: some View {
         HStack(spacing: 8) {
             if let size = model.statistics.outputSize {
                 stripChip(size.description)
             }
             if model.effectiveHDR10Active {
-                stripChip("HDR10", tint: colorScheme.workspaceAccent)
+                if model.displaySupportsActiveEDR {
+                    stripChip("HDR10", tint: colorScheme.workspaceAccent)
+                } else {
+                    stripChip(language.text("HDR10 → SDR", "HDR10 → SDR"), tint: .orange)
+                        .help(
+                            language.text(
+                                "显示器当前未开启系统 HDR，已自动映射为 SDR 显示",
+                                "Display HDR is off; HDR10 input is tone-mapped to SDR."))
+                }
             }
             if model.applied?.upscaling == .metalFXSpatial {
                 stripChip("MetalFX", tint: colorScheme.workspaceAccent)
+            }
+            if model.presentedFPS > 0.5 || model.statistics.presentationLatency.p50 != nil {
+                liveTelemetryCapsule
             }
             if model.overloaded {
                 Label(
@@ -389,6 +434,86 @@ struct WorkspaceView: View {
         .padding(.horizontal, 2)
     }
 
+    private var liveTelemetryCapsule: some View {
+        let showInterpolatedFlow = model.statistics.activeEffectiveMultiplier > 1 && model.contentFPS > 0.5
+        let latencyP50 = model.statistics.presentationLatency.p50
+        let audioSyncMs: Double? =
+            model.applied?.source == .captureCard && model.applied?.audioEnabled == true
+            ? model.statistics.audioSyncErrorMilliseconds : nil
+        return HStack(spacing: 8) {
+            if model.presentedFPS > 0.5 {
+                HStack(spacing: 4) {
+                    Image(systemName: showInterpolatedFlow ? "sparkles" : "play.circle")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(colorScheme.workspaceAccent)
+                    if showInterpolatedFlow {
+                        Text(String(format: "%.1f", model.contentFPS))
+                            .foregroundStyle(.secondary)
+                        Image(systemName: "arrow.right")
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                    Text(String(format: "%.1f", model.presentedFPS))
+                        .foregroundStyle(.primary)
+                    Text("fps")
+                        .foregroundStyle(.secondary)
+                }
+                .help(
+                    language.text(
+                        "实时帧率（输入内容 → 实际显示）",
+                        "Live frame rate (source content → presented output)"))
+            }
+            if let p50 = latencyP50 {
+                if model.presentedFPS > 0.5 { telemetryDivider }
+                let p95Suffix =
+                    model.statistics.presentationLatency.p95.map { String(format: " · p95 %.1f ms", $0) } ?? ""
+                HStack(spacing: 4) {
+                    Text(language.text("延迟", "Latency"))
+                        .foregroundStyle(.secondary)
+                    Text(String(format: "%.0f", p50))
+                        .foregroundStyle(p50 > 90 ? Color.orange : Color.primary)
+                    Text("ms")
+                        .foregroundStyle(.secondary)
+                }
+                .help(
+                    language.text(
+                        String(format: "画面端到端延迟：中位 %.1f ms%@", p50, p95Suffix),
+                        String(format: "Capture-to-display latency: median %.1f ms%@", p50, p95Suffix)))
+            }
+            if let syncMs = audioSyncMs {
+                if model.presentedFPS > 0.5 || latencyP50 != nil { telemetryDivider }
+                let tightSync = abs(syncMs) <= 25
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(tightSync ? colorScheme.workspaceAccent : Color.orange)
+                        .frame(width: 5, height: 5)
+                    Text(language.text("音画", "Sync"))
+                        .foregroundStyle(.secondary)
+                    Text(String(format: "%+.0f", syncMs))
+                        .foregroundStyle(tightSync ? Color.primary : Color.orange)
+                    Text("ms")
+                        .foregroundStyle(.secondary)
+                }
+                .help(
+                    language.text(
+                        String(format: "音画同步偏差：%+.1f ms（接近 0 ms 表示声画对齐）", syncMs),
+                        String(format: "Audio-video sync offset: %+.1f ms (closer to 0 ms is tighter)", syncMs)))
+            }
+        }
+        .font(.caption.weight(.medium))
+        .monospacedDigit()
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(Color.primary.opacity(0.055), in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
+    }
+
+    private var telemetryDivider: some View {
+        Rectangle()
+            .fill(Color.primary.opacity(0.14))
+            .frame(width: 1, height: 10)
+    }
+
     private func stripChip(_ title: String, tint: Color = .secondary) -> some View {
         Text(title)
             .font(.caption.weight(.medium))
@@ -434,7 +559,7 @@ private struct PreviewPanel: View {
 
     private var unobstructedFullscreen: Bool {
         model.immersive && model.active && model.statistics.lastOutputTime != 0
-            && model.errorMessage == nil && !model.waitingForInput && model.signalWarning == nil
+            && model.errorMessage == nil && !model.waitingForInput && !model.hasBlockingSignalWarning
     }
 
     private var showsFullscreenOverlays: Bool {
@@ -511,8 +636,11 @@ private struct PreviewPanel: View {
                 roundedCorners: !model.previewOnly,
                 hdr10Active: model.effectiveHDR10Active,
                 hdrDisplayStyle: model.draft.hdrDisplayStyle,
-                onPointerMove: { model.revealFullscreenControls() },
-                onDisplayIDChange: { model.setPreviewDisplayID($0) }
+                onPointerMove: { nearTopChrome in
+                    model.revealFullscreenControls(pointerNearTopChrome: nearTopChrome)
+                },
+                onDisplayIDChange: { model.setPreviewDisplayID($0) },
+                onDisplayEDRHeadroomChange: { model.setDisplayEDRHeadroom($0) }
             )
             .allowsHitTesting(false).accessibilityHidden(true)
 
@@ -556,12 +684,20 @@ private struct PreviewPanel: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .onTapGesture(count: 2) { model.togglePreviewExpansion() }
+        .onTapGesture(count: 2) {
+            if model.immersive { model.toggleFullScreen() } else { model.togglePreviewExpansion() }
+        }
+        .overlay(alignment: .top) {
+            if model.previewOnly, let error = model.errorMessage {
+                fullscreenErrorBanner(error.localized(in: language))
+            }
+        }
         .overlay(alignment: .topLeading) {
             if model.immersive && model.active && model.fullscreenHUDVisible && !showsFullscreenOverlays {
                 fullscreenHUDBadge
             } else if showsFullscreenOverlays || showsExpandedOverlays {
                 fullscreenStatusPill
+                    .allowsHitTesting(false)
             }
         }
         .overlay(alignment: .topTrailing) {
@@ -672,16 +808,49 @@ private struct PreviewPanel: View {
             .accessibilityHidden(true)
     }
 
+    private func fullscreenErrorBanner(_ text: String) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+            Text(text)
+                .font(.callout)
+                .foregroundStyle(.white)
+                .lineLimit(2)
+            Button {
+                model.errorMessage = nil
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.75))
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .background(.black.opacity(0.72), in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.orange.opacity(0.55), lineWidth: 1))
+        .environment(\.colorScheme, .dark)
+        .padding(.top, 54)
+        .padding(.horizontal, 20)
+    }
+
     private var fullscreenStatusPill: some View {
         HStack(spacing: 8) {
             Circle()
-                .fill(model.signalWarning != nil ? .orange : (model.state == .running ? .mint : .gray))
+                .fill(
+                    model.signalWarning != nil || model.waitingForInput
+                        ? .orange : (model.state == .running ? .mint : .gray)
+                )
                 .frame(width: 6, height: 6)
             Text(
                 model.signalWarning?.localized(in: language)
-                    ?? (model.effectiveHDR10Active
-                        ? language.text("HDR10 实时预览", "Live HDR10")
-                        : language.text("实时预览", "Live Preview"))
+                    ?? (model.waitingForInput
+                        ? language.text("等待 HDMI 信号", "Waiting for HDMI Signal")
+                        : (model.effectiveHDR10Active
+                            ? (model.displaySupportsActiveEDR
+                                ? language.text("HDR10 实时预览", "Live HDR10")
+                                : language.text("HDR10 → SDR 映射中", "HDR10 → SDR Tone-Mapping"))
+                            : language.text("实时预览", "Live Preview")))
             )
             if model.originalComparison {
                 Text(language.text("· 左原画 / 右处理", "· Original / Processed")).foregroundStyle(.mint)
@@ -732,6 +901,12 @@ private struct PreviewPanel: View {
             .buttonStyle(.plain)
         }
         .environment(\.colorScheme, .dark)
+        .onHover { hovering in
+            model.setFullscreenChromeHovering(hovering)
+        }
+        .onDisappear {
+            model.setFullscreenChromeHovering(false)
+        }
         .padding(14)
     }
 
@@ -757,5 +932,19 @@ private struct PreviewBoundsKey: PreferenceKey {
     static var defaultValue: Anchor<CGRect>? { nil }
     static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
         value = nextValue() ?? value
+    }
+}
+
+private struct WindowHostAccessor: NSViewRepresentable {
+    let onResolve: @MainActor (NSWindow?) -> Void
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView(frame: .zero)
+        Task { @MainActor in onResolve(view.window) }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        Task { @MainActor in onResolve(nsView.window) }
     }
 }

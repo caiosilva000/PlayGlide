@@ -544,6 +544,7 @@ actor FrameProcessor: VideoProcessingStage {
             return
         }
         if plan.multiplier == 1 {
+            mailbox.mutate(generation) { $0.activeEffectiveMultiplier = 1 }
             let contentHint =
                 (contentDuration?.isNumeric == true && (contentDuration?.seconds ?? 0) > 0)
                 ? contentDuration?.seconds : nil
@@ -949,7 +950,12 @@ actor FrameProcessor: VideoProcessingStage {
         if settings.source == .captureCard, settings.audioEnabled {
             timing = timing.allowingAudioPlayback(pts: video.presentationTime.seconds, mode: settings.presentationMode)
         }
-        if countAsPassthrough { mailbox.mutate(generation) { $0.passthroughFrames += 1 } }
+        if countAsPassthrough {
+            mailbox.mutate(generation) {
+                $0.passthroughFrames += 1
+                $0.activeEffectiveMultiplier = 1
+            }
+        }
         emit(
             PresentationFrame(
                 generation: generation, video: video, original: frame, generated: false,
@@ -968,6 +974,12 @@ actor FrameProcessor: VideoProcessingStage {
             interval: interval, multiplier: plan.multiplier,
             bufferedFrames: settings.presentationMode.bufferedFrames, now: mediaHostTime(),
             learnsCaptureBursts: learnsCaptureBursts)
+        let effectiveMultiplier = (activePair?.evaluate == false || activePair?.probe == true) ? 1 : plan.multiplier
+        mailbox.mutate(generation) {
+            if $0.activeEffectiveMultiplier != effectiveMultiplier {
+                $0.activeEffectiveMultiplier = effectiveMultiplier
+            }
+        }
     }
 
     private func packet(

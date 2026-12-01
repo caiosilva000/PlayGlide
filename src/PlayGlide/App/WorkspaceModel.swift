@@ -10,7 +10,15 @@ final class WorkspaceModel: ObservableObject {
             scheduleHotApplyIfPossible()
         }
     }
-    @Published var inspectorVisible = true
+    private static let inspectorVisibleKey = "com.eliosxie.PlayGlide.inspectorVisible"
+    private static let fullscreenHUDVisibleKey = "com.eliosxie.PlayGlide.fullscreenHUDVisible"
+
+    @Published var inspectorVisible = true {
+        didSet {
+            guard !loadingPreferences, let defaults else { return }
+            defaults.set(inspectorVisible, forKey: Self.inspectorVisibleKey)
+        }
+    }
     @Published var audioControls = AudioPlaybackControls() {
         didSet {
             mailbox.setAudioControls(audioControls)
@@ -35,7 +43,11 @@ final class WorkspaceModel: ObservableObject {
     @Published var immersive = false {
         didSet {
             if immersive {
-                if !oldValue { scheduleFullscreenIdleHide() }
+                if !oldValue {
+                    fullscreenChromeHovering = false
+                    if fullscreenControlsVisible { fullscreenControlsVisible = false }
+                    scheduleFullscreenIdleHide()
+                }
             } else {
                 hideFullscreenControls()
                 refreshStatistics()
@@ -44,7 +56,12 @@ final class WorkspaceModel: ObservableObject {
         }
     }
     @Published private(set) var fullscreenControlsVisible = false
+    @Published private(set) var fullscreenChromeHovering = false
     @Published private(set) var waitingForInput = false
+    @Published private(set) var displayEDRHeadroom: Double = 1.0
+    @Published private(set) var updateStatus: UpdateCheckStatus = .idle
+    @Published private(set) var dismissedUpdateTag: String?
+    let appVersion: AppVersionInfo
     @Published var previewExpanded = false {
         didSet { if !previewExpanded { refreshStatistics() } }
     }
@@ -63,7 +80,12 @@ final class WorkspaceModel: ObservableObject {
     /// Opt-in minimal fullscreen performance badge (`⌥⌘S`), disabled by default to preserve
     /// zero-compositing 1-refresh Direct-to-Display scanout.
     @Published var fullscreenHUDVisible = false {
-        didSet { if fullscreenHUDVisible { refreshStatistics() } }
+        didSet {
+            if !loadingPreferences, let defaults {
+                defaults.set(fullscreenHUDVisible, forKey: Self.fullscreenHUDVisibleKey)
+            }
+            if fullscreenHUDVisible { refreshStatistics() }
+        }
     }
     /// Auto-hide the macOS cursor after fullscreen inactivity (`PLAYGLIDE_AUTO_HIDE_CURSOR=0` disables).
     nonisolated static var autoHideCursorByEnvironment: Bool {
@@ -75,6 +97,7 @@ final class WorkspaceModel: ObservableObject {
     private let defaults: UserDefaults?
     private let autoHideCursor: Bool
     private let fullscreenControlIdleTimeout: Duration
+    private let fullscreenChromeHoverIdleTimeout: Duration
     private let isApplicationActive: @MainActor () -> Bool
     private let applyCursorHidden: @MainActor (Bool) -> Void
     private var loadingPreferences = false
@@ -100,8 +123,10 @@ final class WorkspaceModel: ObservableObject {
 
     init(
         defaults: UserDefaults? = nil,
+        appVersion: AppVersionInfo = .current,
         autoHideCursor: Bool = WorkspaceModel.autoHideCursorByEnvironment,
         fullscreenControlIdleTimeout: Duration = .milliseconds(2500),
+        fullscreenChromeHoverIdleTimeout: Duration? = nil,
         isApplicationActive: @escaping @MainActor () -> Bool = {
             let application: NSApplication? = NSApp
             return application?.isActive == true
@@ -111,19 +136,33 @@ final class WorkspaceModel: ObservableObject {
         }
     ) {
         self.defaults = defaults
+        self.appVersion = appVersion
         self.autoHideCursor = autoHideCursor
         self.fullscreenControlIdleTimeout = fullscreenControlIdleTimeout
+        self.fullscreenChromeHoverIdleTimeout =
+            fullscreenChromeHoverIdleTimeout
+            ?? (fullscreenControlIdleTimeout == .milliseconds(2500)
+                ? .milliseconds(5000) : fullscreenControlIdleTimeout * 5)
         self.isApplicationActive = isApplicationActive
         self.applyCursorHidden = applyCursorHidden
-        if let defaults, let saved = SessionPreferences.load(from: defaults) {
+        if let defaults {
             loadingPreferences = true
-            saved.apply(to: &draft)
-            audioControls = saved.audioControls
-            preferredCaptureDeviceID = saved.deviceID
-            preferredFormatByDeviceID = saved.preferredFormatByDeviceID
-            if !saved.deviceID.isEmpty, !saved.formatID.isEmpty {
-                preferredFormatByDeviceID[saved.deviceID] = saved.formatID
+            if let saved = SessionPreferences.load(from: defaults) {
+                saved.apply(to: &draft)
+                audioControls = saved.audioControls
+                preferredCaptureDeviceID = saved.deviceID
+                preferredFormatByDeviceID = saved.preferredFormatByDeviceID
+                if !saved.deviceID.isEmpty, !saved.formatID.isEmpty {
+                    preferredFormatByDeviceID[saved.deviceID] = saved.formatID
+                }
             }
+            if defaults.object(forKey: Self.inspectorVisibleKey) != nil {
+                inspectorVisible = defaults.bool(forKey: Self.inspectorVisibleKey)
+            }
+            if defaults.object(forKey: Self.fullscreenHUDVisibleKey) != nil {
+                fullscreenHUDVisible = defaults.bool(forKey: Self.fullscreenHUDVisibleKey)
+            }
+            dismissedUpdateTag = defaults.string(forKey: ReleaseUpdateChecker.dismissedTagKey)
             loadingPreferences = false
         }
         mailbox.setAudioControls(audioControls)
@@ -177,6 +216,10 @@ final class WorkspaceModel: ObservableObject {
         return OutputPreset.allCases.filter { $0.canUpscale(from: size) }
     }
     var signalWarning: AppText? { active ? statistics.signalWarning : nil }
+    var hasBlockingSignalWarning: Bool {
+        guard let warning = signalWarning else { return false }
+        return warning != CaptureSampleGate.sdrInHDRWarning
+    }
     var matchedAudioDeviceName: String? {
         guard !draft.audioDeviceID.isEmpty else { return nil }
         return audioDevices.first(where: { $0.id == draft.audioDeviceID })?.name
@@ -199,23 +242,85 @@ final class WorkspaceModel: ObservableObject {
     }
 
     func chooseWindow() {
-        guard !active, !choosingWindow else { return }
+        guard !choosingWindow else { return }
+        if active, draft.source != .window { return }
         errorMessage = nil
         choosingWindow = true
         windowPicker.onSelection = { [weak self] source in
             guard let self else { return }
+            let wasActive = self.active
             self.windowSource = source
             self.draft.windowSelectionID = source.id
             self.windowTitle =
                 source.title.isEmpty ? AppText("已选择窗口", "Window selected") : AppText(verbatim: source.title)
             self.choosingWindow = false
-            if self.draft.source == .window, !self.active { self.start() }
+            if self.draft.source == .window {
+                if wasActive {
+                    Task { await self.restart() }
+                } else {
+                    self.start()
+                }
+            }
         }
         windowPicker.onDismiss = { [weak self] message in
             self?.choosingWindow = false
             if let message { self?.errorMessage = message }
         }
         windowPicker.present()
+    }
+
+    func invalidateWindowSelection() {
+        windowSource = nil
+        draft.windowSelectionID = nil
+        windowTitle = AppText("尚未选择窗口", "No window selected")
+    }
+
+    var isColorModeMismatchWarning: Bool {
+        signalWarning == CaptureSampleGate.hdrWarning || signalWarning == CaptureSampleGate.sdrInHDRWarning
+    }
+
+    func switchColorModeToAutomatic() {
+        guard draft.colorMode != .automatic else { return }
+        draft.colorMode = .automatic
+        if active {
+            Task { await applyConfiguration() }
+        }
+    }
+
+    var visibleAvailableUpdate: AvailableReleaseUpdate? {
+        guard let update = updateStatus.availableUpdate else { return nil }
+        return dismissedUpdateTag == update.tagName ? nil : update
+    }
+
+    func checkForUpdatesIfDue() async {
+        guard defaults === UserDefaults.standard else { return }
+        let lastChecked = defaults?.object(forKey: ReleaseUpdateChecker.lastCheckKey) as? Date
+        guard ReleaseUpdateChecker.shouldRunAutomaticCheck(lastCheckedAt: lastChecked) else { return }
+        defaults?.set(Date(), forKey: ReleaseUpdateChecker.lastCheckKey)
+        let result = await ReleaseUpdateChecker.fetchLatestRelease(current: appVersion)
+        if case .available = result {
+            updateStatus = result
+        }
+    }
+
+    func checkForUpdatesManually() async {
+        guard updateStatus != .checking else { return }
+        updateStatus = .checking
+        dismissedUpdateTag = nil
+        defaults?.removeObject(forKey: ReleaseUpdateChecker.dismissedTagKey)
+        defaults?.set(Date(), forKey: ReleaseUpdateChecker.lastCheckKey)
+        updateStatus = await ReleaseUpdateChecker.fetchLatestRelease(current: appVersion)
+    }
+
+    func dismissAvailableUpdate() {
+        guard let tag = updateStatus.availableUpdate?.tagName else { return }
+        dismissedUpdateTag = tag
+        defaults?.set(tag, forKey: ReleaseUpdateChecker.dismissedTagKey)
+    }
+
+    func openUpdateDownloadPage() {
+        let url = updateStatus.availableUpdate?.releaseURL ?? ReleaseUpdateChecker.releasesPageURL
+        NSWorkspace.shared.open(url)
     }
     var overloaded: Bool { pressure.isWarning }
     var performanceMessage: AppText {
@@ -231,6 +336,39 @@ final class WorkspaceModel: ObservableObject {
     var canHotApplyConfiguration: Bool {
         active && !stopRequested && draft.isAvailableInBuild && applied.map { $0.canHotReconfigure(to: draft) } == true
     }
+    func activeModeTag(in language: AppLanguage) -> String {
+        Self.formatActiveModeTag(settings: applied ?? draft, statistics: statistics, language: language)
+    }
+
+    static func formatActiveModeTag(
+        settings: SessionDraft, statistics: PipelineStatistics, language: AppLanguage
+    ) -> String {
+        if settings.interpolation == .off {
+            return language.text("原画直通", "Passthrough")
+        }
+        if statistics.fgHeld {
+            return language.text("负载直通", "Auto Passthrough")
+        }
+        if statistics.activeEffectiveMultiplier == 1, statistics.passthroughFrames > 0 {
+            if statistics.contentInterval > 0, statistics.contentInterval < 1.0 / 90.0 {
+                return language.text("原生 120 fps", "Native 120 fps")
+            }
+            return language.text("原生 60 fps", "Native 60 fps")
+        }
+        switch settings.interpolation {
+        case .off:
+            return language.text("原画直通", "Passthrough")
+        case .double:
+            return settings.hybridQuality == .fast720
+                ? language.text("2× 极速", "2× Fast")
+                : language.text("2× 高清", "2× High")
+        case .triple:
+            return language.text("3× 高刷", "3× 120 Hz")
+        case .quadruple:
+            return "4×"
+        }
+    }
+
     func fullscreenHUDSummary(in language: AppLanguage) -> String {
         Self.formatFullscreenHUDSummary(
             presentedFPS: presentedFPS, settings: applied ?? draft, statistics: statistics, language: language)
@@ -244,16 +382,12 @@ final class WorkspaceModel: ObservableObject {
             mode = language.text("直通", "Passthrough")
         } else if statistics.fgHeld {
             mode = language.text("过载直出", "Passthrough Under Load")
-        } else if settings.interpolation != .off,
-            statistics.passthroughFrames > 0,
-            statistics.contentInterval > 0, statistics.contentInterval < 1.0 / 90.0
-        {
-            mode = language.text("1× 原生 120fps", "1× Native 120 fps")
-        } else if settings.interpolation == .double,
-            statistics.passthroughFrames > 0,
-            statistics.contentInterval > 0, statistics.contentInterval < 1.0 / 45.0
-        {
-            mode = language.text("1× 原生直通", "1× Native Passthrough")
+        } else if statistics.activeEffectiveMultiplier == 1, statistics.passthroughFrames > 0 {
+            if statistics.contentInterval > 0, statistics.contentInterval < 1.0 / 90.0 {
+                mode = language.text("1× 原生 120fps", "1× Native 120 fps")
+            } else {
+                mode = language.text("1× 原生直通", "1× Native Passthrough")
+            }
         } else if settings.interpolation == .double {
             if settings.backend == .automatic && settings.source != .window {
                 mode =
@@ -546,7 +680,12 @@ final class WorkspaceModel: ObservableObject {
                 } catch is CancellationError {
                     // Stop is completed only after producers and processor resources are drained.
                 } catch {
-                    if let self, !self.stopRequested { self.errorMessage = AppText(error: error) }
+                    if let self, !self.stopRequested {
+                        self.errorMessage = AppText(error: error)
+                        if self.applied?.source == .window {
+                            self.invalidateWindowSelection()
+                        }
+                    }
                 }
                 guard let self, self.generation == token else { return }
                 self.mailbox.finish(token)
@@ -621,6 +760,15 @@ final class WorkspaceModel: ObservableObject {
         if changed || effectiveHDR10Active {
             syncSystemHDRMode()
         }
+    }
+    func setDisplayEDRHeadroom(_ headroom: Double) {
+        let clamped = headroom.isFinite && headroom >= 1.0 ? headroom : 1.0
+        if abs(displayEDRHeadroom - clamped) > 0.01 {
+            displayEDRHeadroom = clamped
+        }
+    }
+    var displaySupportsActiveEDR: Bool {
+        displayEDRHeadroom > 1.01
     }
     func syncSystemHDRMode() {
         guard defaults === UserDefaults.standard else { return }
@@ -734,17 +882,33 @@ final class WorkspaceModel: ObservableObject {
             stop()
         }
     }
-    func revealFullscreenControls() {
+    func revealFullscreenControls(pointerNearTopChrome: Bool = true) {
         guard immersive, isApplicationActive() else { return }
+        if !pointerNearTopChrome, fullscreenChromeHovering {
+            fullscreenChromeHovering = false
+        }
         setCursorHidden(false)
         if !fullscreenControlsVisible { fullscreenControlsVisible = true }
         scheduleFullscreenIdleHide()
     }
+    func setFullscreenChromeHovering(_ hovering: Bool) {
+        let effective = hovering && immersive && fullscreenControlsVisible
+        guard fullscreenChromeHovering != effective else { return }
+        fullscreenChromeHovering = effective
+        if effective {
+            setCursorHidden(false)
+            scheduleFullscreenIdleHide()
+        } else if immersive {
+            scheduleFullscreenIdleHide()
+        }
+    }
     func hideFullscreenControls() {
+        fullscreenChromeHovering = false
         cancelFullscreenIdleHide(restoreCursor: true)
         if fullscreenControlsVisible { fullscreenControlsVisible = false }
     }
     func handleApplicationResignedActive() {
+        fullscreenChromeHovering = false
         cancelFullscreenIdleHide(restoreCursor: true)
         if fullscreenControlsVisible { fullscreenControlsVisible = false }
     }
@@ -758,7 +922,7 @@ final class WorkspaceModel: ObservableObject {
             hideControlsTask = nil
             return
         }
-        let timeout = fullscreenControlIdleTimeout
+        let timeout = fullscreenChromeHovering ? fullscreenChromeHoverIdleTimeout : fullscreenControlIdleTimeout
         hideControlsTask = Task { [weak self] in
             try? await Task.sleep(for: timeout)
             guard !Task.isCancelled else { return }
@@ -772,12 +936,15 @@ final class WorkspaceModel: ObservableObject {
     }
     private func hideFullscreenControlsForIdle() {
         hideControlsTask = nil
+        fullscreenChromeHovering = false
         if fullscreenControlsVisible { fullscreenControlsVisible = false }
         setCursorHidden(true)
     }
     private func setCursorHidden(_ hidden: Bool) {
         if hidden {
-            guard autoHideCursor, immersive, !diagnosticsPresented, isApplicationActive() else { return }
+            guard autoHideCursor, immersive, !diagnosticsPresented, !fullscreenChromeHovering,
+                isApplicationActive()
+            else { return }
             cursorHidden = true
             applyCursorHidden(true)
         } else if cursorHidden {

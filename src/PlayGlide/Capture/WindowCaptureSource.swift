@@ -371,7 +371,7 @@ actor WindowCaptureSource: VideoCaptureSource {
             throw PipelineError(AppText("窗口采集仍在停止，请稍后重试", "Window capture is still stopping. Try again in a moment."))
         }
         guard filter.style == .window else {
-            throw PipelineError(AppText("请选择一个浏览器窗口，不支持整屏输入", "Choose a single window in the system picker."))
+            throw PipelineError(AppText("请选择单个应用窗口，不支持整屏输入", "Choose a single window in the system picker."))
         }
         self.size = size
         self.sampling = sampling

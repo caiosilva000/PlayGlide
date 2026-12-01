@@ -93,12 +93,12 @@
 
 ### 3. 开始游玩
 
-1. 打开 **PlayGlide**，选择采集卡与 **实际格式**，点击 **开始采集**（`⌘ Return`）。
+1. 打开 **PlayGlide**，选择采集卡与 **实际格式**（或切换至 **窗口** 采集任意应用窗口），点击 **开始游玩**（`⌘ Return`）。
 2. 按系统提示授予 **相机** 权限，以便读取 UVC 采集卡视频流。
-3. 若需通过 Mac 播放游戏声音，请开启 **播放采集卡音频并同步视频** 并授予 **麦克风** 权限，以读取采集卡伴生 HDMI 音频。
+3. 若需通过 Mac 播放游戏声音，请打开右侧 **音频** 开关并授予 **麦克风** 权限，以读取采集卡伴生 HDMI 音频。
 
 > [!TIP]
-> 可随时通过顶部菜单栏 **Language / 语言** 在 **简体中文** 与 **English** 之间实时切换，无需重启采集会话。
+> 可随时通过工具栏地球图标或顶部菜单栏 **Language / 语言** 在 **简体中文** 与 **English** 之间实时切换，无需重启会话。
 
 ---
 
@@ -106,13 +106,14 @@
 
 | 模块 | 支持能力 |
 | :--- | :--- |
-| **内容节奏** | **识别重复内容**（自动去重 30-over-60 / 29.97-over-59.94，原生 60 帧自动直通）或 **保留全部传输帧** |
-| **补帧模式** | **关闭（原始节奏）** 或 **2×（30 → 60）**，提供 **高清细节（1080p 引擎）** 与 **极速低延迟（720p 引擎）** 档位 |
-| **呈现策略** | **低延迟**（以显示器最高刷新率驱动，1 帧缓冲）或 **平稳优先**（按输出节奏刷新，多缓冲 1 帧吸收抖动） |
-| **色彩与 HDR10** | **SDR · Rec.709**、**HDR10 · BT.2020 PQ** 与 **自动识别**；支持 **增强对比** / **精准参考（BT.2100 PQ）** 风格，以及 **全屏开启 / 采集时开启 / 手动** 显示器 HDR 策略 |
+| **信号源** | **采集卡**（USB HDMI UVC，支持无压缩 120 Hz 格式）或 **窗口**（原生 `ScreenCaptureKit` 选窗，支持运行中热切换目标窗口） |
+| **内容节奏** | **识别重复内容**（自动去重 30-over-60 / 29.97-over-59.94，原生 60/120 帧自动直通）或 **保留全部传输帧** |
+| **补帧模式** | **关闭直通**、**2×（30 → 60 / 60 → 120）**（提供 **高清细节 1080p** 与 **极速低延迟 720p** 两档）以及 120 Hz 输入下的 **3×（40 → 120）** |
+| **呈现与能耗** | **低延迟** / **平稳优先** 调度策略，以及 **低延迟优先（保持性能状态）** / **省电优先** 响应偏好 |
+| **色彩与 HDR10** | **自动识别（默认）**、**SDR · Rec.709** 与 **HDR10 · BT.2020 PQ**；支持 **增强对比** / **精准参考（BT.2100 PQ）** 风格，以及 **全屏开启 / 采集时开启 / 手动** 显示器 HDR 策略 |
 | **画面放大** | **关闭（保留原尺寸）** 或 **MetalFX Spatial**（`宽高各 2×`、`2560 × 1440` 或 `3840 × 2160`，上限 4K） |
-| **采集音频** | 自动匹配采集卡 HDMI 音频输入、可选任意 CoreAudio 输出设备、音量/静音及 `-40 ms` ～ `+150 ms` 实时 **音画手动偏移** |
-| **实时监控** | 采集传输帧率、内容输入帧率与重复帧计数、实际呈现 / 生成速率（5 秒均值）、处理 p95、显示刷新率 / GPU 耗时、应用内延迟 p50 / p95 |
+| **采集音频** | 自动匹配采集卡 HDMI 音频输入、事件驱动 CoreAudio 输出路由与默认设备热切换、音量/静音及 `-40 ms` ～ `+150 ms` 实时 **音画偏移** |
+| **实时状态与更新** | 主界面底栏关键数据（分辨率、输入 → 输出帧率、端到端 p50 延迟、HDR10/EDR 映射状态、音画同步偏差）、可选全屏 HUD（`⌥ ⌘ S`）及非侵入式 GitHub Release 更新检测 |
 
 ---
 
@@ -120,9 +121,11 @@
 
 | 快捷键 | 功能 |
 | :--- | :--- |
-| `⌘ Return` | 开始 / 停止采集 |
+| `⌘ Return` | 开始 / 停止会话 |
 | `⌃ ⌘ F` | 进入 / 退出全屏 |
-| `⇧ ⌘ M` 或双击画面 | 画面窗口内最大化 / 恢复工作区（`Esc` 可恢复） |
+| `⇧ ⌘ M` 或双击画面 | 画面窗口内最大化 / 恢复工作区（`Esc` 恢复；全屏下双击退出全屏） |
+| `⌥ ⌘ I` | 显示 / 隐藏右侧设置栏 |
+| `⌥ ⌘ C` | 开关左右分屏 **原画 / 处理后** 对照 |
 | `⌥ ⌘ M` | 静音 / 取消静音采集卡音频 |
 | `⌘ 0` | 实时切换：**直通 · 关闭补帧** |
 | `⌘ 1` | 实时切换：**2× 高清补帧（1080p 引擎）** |
@@ -151,14 +154,14 @@ PlayGlide/
 ├── PlayGlide.xcodeproj/                # 可直接打开的 Xcode 工程
 ├── config/
 │   ├── Info.plist                      # 应用元信息与相机/麦克风权限说明
-│   └── PlayGlide.entitlements          # App Sandbox、相机与音频输入权限配置
+│   └── PlayGlide.entitlements          # App Sandbox、相机、音频输入与联网更新检测权限
 ├── scripts/
 │   └── build-preview.sh                # 命令行 Swift + Metal 本地预览构建脚本
 └── src/PlayGlide/
     ├── App/                            # 单实例启动锁、菜单快捷键与 WorkspaceModel
     ├── Capture/                        # AVFoundation UVC 与 CoreAudio 采集、开发测试源与窗口采集
-    ├── Domain/                         # SessionDraft、ContentCadence、PresentationLatency 与双语文案
-    ├── Features/Workspace/             # SwiftUI 主工作区、实时性能网格与 SessionInspector
+    ├── Domain/                         # SessionDraft、ContentCadence、PresentationLatency、版本更新与双语文案
+    ├── Features/Workspace/             # SwiftUI 主工作区、底部实时状态条与 SessionInspector
     ├── Pipeline/                       # PipelineSession 编排与 PerformanceHold 性能保持线程
     ├── Presentation/                   # FrameMailbox、MetalPreviewSurface 与 CAMetalDisplayLink 渲染循环
     ├── Processing/                     # VideoProcessingStage、HybridInterpolator、FlowInterpolator、SpatialUpscaler
@@ -199,11 +202,10 @@ PlayGlide/
 ./scripts/build-preview.sh --development
 ```
 
-添加 `--development` 会开启 `PLAYGLIDE_DEVELOPMENT` 编译标记，在界面中解锁开发与评测工具：
+添加 `--development` 会开启 `PLAYGLIDE_DEVELOPMENT` 编译标记；运行时附带 `PLAYGLIDE_DEV_UI=1` 即可在界面中显示开发与评测工具：
 - **内置动态测试源**（支持 30-over-60、29.97-over-59.94、掉帧、30↔60 动态切换、定期切场等模式，无需采集卡即可体验）
-- **网页 / 窗口采集（实验）**（基于 `ScreenCaptureKit`）
 - **4× 补帧（30 → 120）** 及手动切换底层处理后端（**VT 低延迟** / **VT 原尺寸 FRC** / **Vision 光流重建**）
-- **性能与延迟详情** 诊断面板
+- **开发者性能诊断** 面板（完整各阶段耗时、丢弃归因与帧节拍统计）
 
 ---
 

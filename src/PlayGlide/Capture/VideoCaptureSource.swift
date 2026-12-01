@@ -203,18 +203,22 @@ struct CaptureSampleGate: Sendable {
     static let maxWidth = 3840
     static let maxHeight = 2160
     static let hdrWarning = AppText(
-        "当前色彩模式为 SDR。请将输入切换为 SDR，或为 HDR10 信号选择 HDR10 PQ。",
-        "The color mode is SDR. Switch the source to SDR, or select HDR10 PQ for HDR10 input.")
+        "当前色彩模式为 SDR。请将输入切换为 SDR，或为 HDR10 信号选择自动 / HDR10 PQ。",
+        "The color mode is SDR. Switch the source to SDR, or select Automatic / HDR10 PQ for HDR10 input.")
+    static let sdrInHDRWarning = AppText(
+        "当前色彩模式固定为 HDR10 PQ，但输入信号为 SDR（Rec.709），画面可能偏暗。建议切换为自动识别。",
+        "Color mode is fixed to HDR10 PQ, but the input is SDR (Rec.709) and may look dim. Switch to Automatic.")
 
     enum Decision: Sendable, Equatable {
-        case accept(rehandshaked: Bool)
+        case accept(rehandshaked: Bool, warning: AppText? = nil)
         case dropTransient(hdr: Bool, warning: AppText?)
     }
 
     private(set) var lastObservedSize: VideoSize?
 
     mutating func evaluate(
-        hasImage: Bool, size: VideoSize?, transferFunction: String?, timestampValid: Bool, allowsHDR: Bool = false
+        hasImage: Bool, size: VideoSize?, transferFunction: String?, timestampValid: Bool,
+        allowsHDR: Bool = false, requiresHDR: Bool = false
     ) -> Decision {
         guard hasImage, let size else {
             return .dropTransient(hdr: false, warning: nil)
@@ -226,9 +230,8 @@ struct CaptureSampleGate: Sendable {
                     "输入尺寸超出 4K 上限（\(size)），等待信号恢复",
                     "Input size exceeds the 4K limit (\(size)). Waiting for a supported signal."))
         }
-        if !allowsHDR, let transferFunction,
-            transferFunction == "SMPTE_ST_2084_PQ" || transferFunction == "ITU_R_2100_HLG"
-        {
+        let isPQOrHLG = transferFunction == "SMPTE_ST_2084_PQ" || transferFunction == "ITU_R_2100_HLG"
+        if !allowsHDR, isPQOrHLG {
             return .dropTransient(hdr: true, warning: Self.hdrWarning)
         }
         guard timestampValid else {
@@ -236,7 +239,16 @@ struct CaptureSampleGate: Sendable {
         }
         let rehandshaked = lastObservedSize != nil && lastObservedSize != size
         lastObservedSize = size
-        return .accept(rehandshaked: rehandshaked)
+        let mismatchWarning: AppText? =
+            if requiresHDR, let transferFunction, !isPQOrHLG,
+                transferFunction == "ITU_R_709_2" || transferFunction == "IEC_sRGB"
+                    || transferFunction == "SMPTE_240M_1995"
+            {
+                Self.sdrInHDRWarning
+            } else {
+                nil
+            }
+        return .accept(rehandshaked: rehandshaked, warning: mismatchWarning)
     }
 }
 

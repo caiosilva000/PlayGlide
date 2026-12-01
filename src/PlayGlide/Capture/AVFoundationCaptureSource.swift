@@ -494,7 +494,7 @@ actor AVFoundationCaptureSource: VideoCaptureSource {
         } else {
             session.commitConfiguration()
             throw PipelineError(
-                AppText("设备无法输出第一版支持的 SDR YUV/BGRA 格式", "The device could not output a supported YUV or BGRA format."))
+                AppText("设备无法输出支持的 YUV/BGRA 像素格式", "The device could not output a supported YUV or BGRA format."))
         }
         output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: pixelFormat]
         output.setSampleBufferDelegate(sink, queue: queue)
@@ -789,7 +789,7 @@ private final class CaptureDelegate: NSObject, AVCaptureVideoDataOutputSampleBuf
                 let time = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
                 let decision = gate.evaluate(
                     hasImage: buffer != nil, size: size, transferFunction: transfer, timestampValid: time.isNumeric,
-                    allowsHDR: colorMode != .sdrRec709)
+                    allowsHDR: colorMode != .sdrRec709, requiresHDR: colorMode == .hdr10PQ)
                 switch decision {
                 case .dropTransient(let hdr, let warning):
                     sequence += 1
@@ -801,7 +801,7 @@ private final class CaptureDelegate: NSObject, AVCaptureVideoDataOutputSampleBuf
                         if warningChanged { $0.signalWarning = warning }
                     }
                     return
-                case .accept(let rehandshaked):
+                case .accept(let rehandshaked, let warning):
                     guard let buffer else { return }
                     let rawDuration = CMSampleBufferGetDuration(sampleBuffer)
                     let duration = rawDuration.isNumeric && rawDuration.seconds > 0 ? rawDuration : format.duration
@@ -812,13 +812,15 @@ private final class CaptureDelegate: NSObject, AVCaptureVideoDataOutputSampleBuf
                         pixelBuffer: owned.pixelBuffer, presentationTime: time, duration: duration,
                         sequence: sequence, arrivalTime: arrival, pictureSignature: owned.signature)
                     sequence += 1
-                    activeWarning = nil
+                    let warningChanged = activeWarning != warning
+                    activeWarning = warning
                     let sampleAge = Self.sampleAgeSeconds(
                         sampleTime: time, arrival: arrival, clock: synchronizationClock.withLock { $0 })
                     mailbox.recordCaptureIngest(
                         copied: owned.copied, seconds: mediaHostTime() - arrival,
                         surface: owned.changedDescription?.summary, rehandshaked: rehandshaked,
-                        detectedHDR10: owned.isHDR10PQ, sampleAgeSeconds: sampleAge, generation: generation)
+                        detectedHDR10: owned.isHDR10PQ, sampleAgeSeconds: sampleAge,
+                        signalWarning: warning, updateWarning: warningChanged, generation: generation)
                     mailbox.capture(frame, generation: generation)
                     if let onHealthyFrame, arrival - lastHealthyNotificationAt >= 0.5 {
                         lastHealthyNotificationAt = arrival

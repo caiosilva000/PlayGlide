@@ -93,12 +93,12 @@ Play in a window, expanded viewport, or unobstructed fullscreen with **2× real-
 
 ### 3. Start Playing
 
-1. Launch **PlayGlide**, pick your capture card and desired **Capture Format**, and click **Start Capture** (`⌘ Return`).
+1. Launch **PlayGlide**, pick your capture card and desired **Capture Format** (or switch to **Window** to interpolate any macOS window), and click **Start Session** (`⌘ Return`).
 2. Grant **Camera** permission when prompted so macOS allows video capture from the UVC device.
-3. For game audio, enable **Play and Sync Capture Audio** and grant **Microphone** permission so PlayGlide can read the capture card's companion HDMI audio stream.
+3. For game audio, enable the **Audio** switch in the inspector and grant **Microphone** permission so PlayGlide can read the capture card's companion HDMI audio stream.
 
 > [!TIP]
-> You can switch the UI language between **English** and **简体中文** at any time from the menu bar (**Language / 语言**) without restarting capture.
+> You can switch the UI language between **English** and **简体中文** at any time from the toolbar globe menu or menu bar (**Language / 语言**) without restarting capture.
 
 ---
 
@@ -106,13 +106,14 @@ Play in a window, expanded viewport, or unobstructed fullscreen with **2× real-
 
 | Area | Options |
 | :--- | :--- |
-| **Content Cadence** | **Detect Repeated Frames** (auto-deduplicates 30-over-60 / 29.97-over-59.94 and passes native 60 fps through) or **Keep All Input Frames** |
-| **Interpolation** | **Off (Original Cadence)** or **2× (30 → 60)** with **High Detail (1080p Engine)** and **Low Latency (720p Engine)** tiers |
-| **Presentation Mode** | **Low Latency** (runs at maximum display refresh rate with 1-frame buffer) or **Steady Playback** (matches output cadence with an extra buffer frame) |
-| **Color & HDR10** | **SDR · Rec.709**, **HDR10 · BT.2020 PQ**, or **Auto (SDR / HDR10)**; **Enhanced Contrast** or **Reference (BT.2100 PQ)** tone style; display HDR automation (**Fullscreen**, **During Capture**, or **Manual**) |
+| **Signal Source** | **Capture Card** (USB HDMI UVC, including 120 Hz uncompressed modes) or **Window** (native `ScreenCaptureKit` window picker with live window switching) |
+| **Content Cadence** | **Detect Repeated Frames** (auto-deduplicates 30-over-60 / 29.97-over-59.94 and passes native 60/120 fps through) or **Keep All Input Frames** |
+| **Interpolation** | **Off (Passthrough)**, **2× (30 → 60 / 60 → 120)** with **High Detail (1080p Engine)** and **Low Latency (720p Engine)** tiers, or **3× (40 → 120)** on 120 Hz inputs |
+| **Presentation & Power** | **Low Latency** / **Steady Playback** scheduling and **Low Latency (Performance Hold)** / **Power Saving** response preference |
+| **Color & HDR10** | **Auto (SDR / HDR10)** (default), **SDR · Rec.709**, or **HDR10 · BT.2020 PQ**; **Enhanced Contrast** or **Reference (BT.2100 PQ)** tone style; display HDR automation (**Fullscreen**, **During Capture**, or **Manual**) |
 | **Upscaling** | **Off (Source Resolution)** or **MetalFX Spatial** (`2×`, `2560 × 1440`, or `3840 × 2160` up to 4K) |
-| **Capture Audio** | Companion HDMI input auto-match, selectable CoreAudio output device, volume & mute, and live **Audio Sync Offset** (`-40 ms` to `+150 ms`) |
-| **Live Telemetry** | Capture FPS, Content FPS & detected repeats, Presented / Generated FPS (5 s avg), Processing p95, Display Hz / GPU ms, and In-App Latency p50 / p95 |
+| **Capture Audio** | Companion HDMI input auto-match, event-driven CoreAudio output routing & live default-device tracking, volume & mute, and live **Sync Offset** (`-40 ms` to `+150 ms`) |
+| **Live Status & Updates** | In-window live bottom strip (resolution, input → output FPS, p50 latency, HDR10/EDR status, audio sync offset), optional fullscreen HUD (`⌥ ⌘ S`), and non-intrusive GitHub Release update checks |
 
 ---
 
@@ -120,9 +121,11 @@ Play in a window, expanded viewport, or unobstructed fullscreen with **2× real-
 
 | Shortcut | Action |
 | :--- | :--- |
-| `⌘ Return` | Start / Stop capture |
+| `⌘ Return` | Start / Stop session |
 | `⌃ ⌘ F` | Enter / Exit fullscreen |
-| `⇧ ⌘ M` or Double-click | Expand preview inside window / Restore workspace (`Esc` to restore) |
+| `⇧ ⌘ M` or Double-click | Expand preview inside window / Restore workspace (`Esc` to restore; double-click in fullscreen exits fullscreen) |
+| `⌥ ⌘ I` | Show / Hide inspector sidebar |
+| `⌥ ⌘ C` | Toggle side-by-side **Original / Processed** split comparison |
 | `⌥ ⌘ M` | Mute / Unmute capture audio |
 | `⌘ 0` | Switch live to **Passthrough · Interpolation Off** |
 | `⌘ 1` | Switch live to **2× High Detail (1080p Engine)** |
@@ -151,14 +154,14 @@ PlayGlide/
 ├── PlayGlide.xcodeproj/                # Ready-to-open Xcode project
 ├── config/
 │   ├── Info.plist                      # App bundle metadata & camera/mic usage descriptions
-│   └── PlayGlide.entitlements          # App Sandbox, camera & audio-input entitlements
+│   └── PlayGlide.entitlements          # App Sandbox, camera, audio-input & update-check entitlements
 ├── scripts/
 │   └── build-preview.sh                # Standalone Swift + Metal CLI preview builder
 └── src/PlayGlide/
     ├── App/                            # Launcher (single-instance lock), menu commands, WorkspaceModel
     ├── Capture/                        # AVFoundation UVC + CoreAudio capture, dev test & window sources
-    ├── Domain/                         # SessionDraft, ContentCadence, PresentationLatency, localization
-    ├── Features/Workspace/             # SwiftUI workspace, live telemetry grid & SessionInspector
+    ├── Domain/                         # SessionDraft, ContentCadence, PresentationLatency, update checker, l10n
+    ├── Features/Workspace/             # SwiftUI workspace, live bottom telemetry strip & SessionInspector
     ├── Pipeline/                       # PipelineSession orchestration & PerformanceHold state keeper
     ├── Presentation/                   # FrameMailbox, MetalPreviewSurface & CAMetalDisplayLink loop
     ├── Processing/                     # VideoProcessingStage, HybridInterpolator, FlowInterpolator, SpatialUpscaler
@@ -199,11 +202,10 @@ You can also compile a local `.app` bundle directly with the Swift toolchain (no
 ./scripts/build-preview.sh --development
 ```
 
-Passing `--development` defines `PLAYGLIDE_DEVELOPMENT`, which unlocks developer-oriented tools in the UI:
+Passing `--development` defines `PLAYGLIDE_DEVELOPMENT`. Launch with `PLAYGLIDE_DEV_UI=1` to surface developer-only controls in the UI:
 - **Built-In Synthetic Test Patterns** (30-over-60, 29.97-over-59.94, hitches, dynamic 30↔60 cadence, scene cuts — testable without a capture card)
-- **Experimental Window Capture** (via `ScreenCaptureKit`)
 - **4× Interpolation (30 → 120)** and explicit backend selectors (**VideoToolbox Low Latency**, **VideoToolbox Native FRC**, **Vision Optical Flow**)
-- **Performance and Latency Details** diagnostics sheet
+- **Developer Diagnostics** sheet (full stage-by-stage timing, discard attribution, and frame pacing breakdown)
 
 ---
 

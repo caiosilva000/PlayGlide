@@ -93,12 +93,12 @@
 
 ### 3. プレイを開始
 
-1. **PlayGlide** を起動し、キャプチャカードと希望の **Capture Format** を選択して **Start Capture**（`⌘ Return`）をクリックします。
+1. **PlayGlide** を起動し、キャプチャカードと希望の **Capture Format** を選択（または **Window** に切り替えて任意の macOS ウィンドウを補間）して **Start Session**（`⌘ Return`）をクリックします。
 2. UVC デバイスからの映像キャプチャを許可するため、プロンプトが表示されたら **カメラ** 権限を許可します。
-3. ゲーム音声を再生するには **Play and Sync Capture Audio** を有効にし、キャプチャカードの付属 HDMI 音声ストリームを読み取れるよう **マイク** 権限を許可します。
+3. ゲーム音声を再生するにはインスペクタの **Audio** スイッチをオンにし、キャプチャカードの付属 HDMI 音声ストリームを読み取れるよう **マイク** 権限を許可します。
 
 > [!TIP]
-> アプリ内の UI 言語は、メニューバーの **Language / 语言** から **English** と **简体中文** をキャプチャを中断せずにいつでも切り替えられます。
+> アプリ内の UI 言語は、ツールバーの地球アイコンまたはメニューバーの **Language / 语言** から **English** と **简体中文** をキャプチャを中断せずにいつでも切り替えられます。
 
 ---
 
@@ -106,13 +106,14 @@
 
 | カテゴリ | オプション |
 | :--- | :--- |
-| **コンテンツケイデンス** | **Detect Repeated Frames**（30-over-60 / 29.97-over-59.94 を自動重複除去し、ネイティブ 60 fps はパススルー）または **Keep All Input Frames** |
-| **フレーム補間** | **Off (Original Cadence)** または **2× (30 → 60)**（**High Detail (1080p Engine)** / **Low Latency (720p Engine)** の 2 段階） |
-| **表示モード** | **Low Latency**（ディスプレイ最大リフレッシュレートで駆動、1 フレームバッファ）または **Steady Playback**（出力ケイデンスに合わせて 1 フレーム多くバッファリング） |
-| **カラー &amp; HDR10** | **SDR · Rec.709**、**HDR10 · BT.2020 PQ**、または **Auto (SDR / HDR10)**；トーンスタイルは **Enhanced Contrast** / **Reference (BT.2100 PQ)**；ディスプレイ HDR 自動制御（**Fullscreen** / **During Capture** / **Manual**） |
+| **信号ソース** | **Capture Card**（USB HDMI UVC、非圧縮 120 Hz 対応）または **Window**（ネイティブ `ScreenCaptureKit` ウィンドウ選択・ライブ切替対応） |
+| **コンテンツケイデンス** | **Detect Repeated Frames**（30-over-60 / 29.97-over-59.94 を自動重複除去し、ネイティブ 60/120 fps はパススルー）または **Keep All Input Frames** |
+| **フレーム補間** | **Off (Passthrough)**、**2× (30 → 60 / 60 → 120)**（**High Detail 1080p** / **Low Latency 720p** の 2 段階）、および 120 Hz 入力での **3× (40 → 120)** |
+| **表示・省電力モード** | **Low Latency** / **Steady Playback** スケジューリング、および **Low Latency (Performance Hold)** / **Power Saving** 応答設定 |
+| **カラー &amp; HDR10** | **Auto (SDR / HDR10)**（デフォルト）、**SDR · Rec.709**、**HDR10 · BT.2020 PQ**；トーンスタイルは **Enhanced Contrast** / **Reference (BT.2100 PQ)**；ディスプレイ HDR 自動制御（**Fullscreen** / **During Capture** / **Manual**） |
 | **アップスケーリング** | **Off (Source Resolution)** または **MetalFX Spatial**（`2×`、`2560 × 1440`、`3840 × 2160`、最大 4K） |
-| **キャプチャ音声** | 付属 HDMI 音声の自動マッチ、CoreAudio 出力デバイス選択、音量・ミュート、リアルタイム **Audio Sync Offset**（`-40 ms` ～ `+150 ms`） |
-| **リアルタイム監視** | Capture FPS、Content FPS と検出重複フレーム、Presented / Generated FPS（5 秒平均）、Processing p95、Display Hz / GPU ms、アプリ内レイテンシ p50 / p95 |
+| **キャプチャ音声** | 付属 HDMI 音声の自動マッチ、イベント駆動 CoreAudio 出力ルーティングとデフォルト出力追従、音量・ミュート、リアルタイム **Sync Offset**（`-40 ms` ～ `+150 ms`） |
+| **リアルタイム状態・更新** | ウィンドウ下部バーに主要メトリクス（解像度、入力→出力 FPS、p50 遅延、HDR10/EDR 状態、音画同期偏差）を表示；フルスクリーン簡易 HUD（`⌥ ⌘ S`）および非侵入型の GitHub Release 更新チェック対応 |
 
 ---
 
@@ -120,9 +121,11 @@
 
 | ショートカット | 動作 |
 | :--- | :--- |
-| `⌘ Return` | キャプチャの開始 / 停止 |
+| `⌘ Return` | セッションの開始 / 停止 |
 | `⌃ ⌘ F` | フルスクリーンの開始 / 終了 |
-| `⇧ ⌘ M` またはダブルクリック | ウィンドウ内プレビュー最大化 / ワークスペース復帰（`Esc` でも復帰） |
+| `⇧ ⌘ M` またはダブルクリック | ウィンドウ内プレビュー最大化 / ワークスペース復帰（`Esc` 復帰；フルスクリーン時のダブルクリックで終了） |
+| `⌥ ⌘ I` | インスペクタの表示 / 非表示 |
+| `⌥ ⌘ C` | 左右分割 **原画 / 処理後** 比較の切替 |
 | `⌥ ⌘ M` | キャプチャ音声のミュート / ミュート解除 |
 | `⌘ 0` | ライブ切替：**Passthrough · Interpolation Off** |
 | `⌘ 1` | ライブ切替：**2× High Detail (1080p Engine)** |
@@ -151,14 +154,14 @@ PlayGlide/
 ├── PlayGlide.xcodeproj/                # そのまま開ける Xcode プロジェクト
 ├── config/
 │   ├── Info.plist                      # アプリメタデータおよびカメラ／マイク使用説明
-│   └── PlayGlide.entitlements          # App Sandbox、カメラ・音声入力エンタイトルメント
+│   └── PlayGlide.entitlements          # App Sandbox、カメラ・音声入力・更新確認エンタイトルメント
 ├── scripts/
 │   └── build-preview.sh                # Swift + Metal CLI プレビュービルドスクリプト
 └── src/PlayGlide/
     ├── App/                            # ランチャー（多重起動防止ロック）、メニューコマンド、WorkspaceModel
     ├── Capture/                        # AVFoundation UVC + CoreAudio キャプチャ、開発テスト・ウィンドウ入力ソース
-    ├── Domain/                         # SessionDraft、ContentCadence、PresentationLatency、ローカライズ
-    ├── Features/Workspace/             # SwiftUI ワークスペース、リアルタイムメトリクス表示、SessionInspector
+    ├── Domain/                         # SessionDraft、ContentCadence、PresentationLatency、更新確認、ローカライズ
+    ├── Features/Workspace/             # SwiftUI ワークスペース、下部リアルタイムステータスバー、SessionInspector
     ├── Pipeline/                       # PipelineSession オーケストレーション、PerformanceHold 状態維持
     ├── Presentation/                   # FrameMailbox、MetalPreviewSurface、CAMetalDisplayLink ループ
     ├── Processing/                     # VideoProcessingStage、HybridInterpolator、FlowInterpolator、SpatialUpscaler
@@ -199,11 +202,10 @@ Xcode IDE を開かずに Swift ツールチェーンから直接ローカル `.
 ./scripts/build-preview.sh --development
 ```
 
-`--development` を指定すると `PLAYGLIDE_DEVELOPMENT` が定義され、UI 内に開発者向けツールが解放されます：
+`--development` を指定すると `PLAYGLIDE_DEVELOPMENT` が定義されます。実行時に `PLAYGLIDE_DEV_UI=1` を付与すると開発者向けツールが表示されます：
 - **内蔵合成テストパターン**（30-over-60、29.97-over-59.94、コマ落ち、30↔60 動的切替、シーンカットなど — キャプチャカードなしで検証可能）
-- **実験的ウィンドウキャプチャ**（`ScreenCaptureKit` 経由）
 - **4× 補間（30 → 120）** およびバックエンドの明示的選択（**VideoToolbox Low Latency**、**VideoToolbox Native FRC**、**Vision Optical Flow**）
-- **パフォーマンスとレイテンシ詳細** 診断シート
+- **開発者パフォーマンス診断** シート
 
 ---
 

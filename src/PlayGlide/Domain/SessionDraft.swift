@@ -19,7 +19,7 @@ struct SessionDraft: Sendable, Equatable {
     var source: InputSource = .captureCard
     var deviceID = ""
     var formatID = ""
-    var colorMode: InputColorMode = .sdrRec709
+    var colorMode: InputColorMode = .automatic
     var hdrDisplayStyle: HDRDisplayStyle = .defaultStyle
     var systemHDRPolicy: SystemHDRPolicy = .fullscreen
     var audioEnabled = false
@@ -157,7 +157,7 @@ struct SessionPreferences: Sendable, Equatable, Codable {
     var deviceID = ""
     var formatID = ""
     var preferredFormatByDeviceID: [String: String] = [:]
-    var colorMode: InputColorMode = .sdrRec709
+    var colorMode: InputColorMode = .automatic
     var hdrDisplayStyle: HDRDisplayStyle = .defaultStyle
     var systemHDRPolicy: SystemHDRPolicy = .fullscreen
     var audioEnabled = false

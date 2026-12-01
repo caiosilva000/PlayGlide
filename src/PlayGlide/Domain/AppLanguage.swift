@@ -13,7 +13,12 @@ enum AppLanguage: String, CaseIterable, Sendable {
 
     var resolved: Self {
         guard self == .system else { return self }
-        return Locale.preferredLanguages.first?.hasPrefix("zh") == true ? .simplifiedChinese : .english
+        return Self.resolved(for: Locale.preferredLanguages)
+    }
+
+    static func resolved(for preferredLanguages: [String]) -> Self {
+        Bundle.preferredLocalizations(from: ["en", "zh-Hans"], forPreferences: preferredLanguages).first == "zh-Hans"
+            ? .simplifiedChinese : .english
     }
 
     var locale: Locale {

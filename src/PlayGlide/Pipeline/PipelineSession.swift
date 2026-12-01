@@ -126,7 +126,7 @@ actor PipelineSession {
             case .window:
                 guard let windowSource, settings.windowSelectionID == windowSource.id else {
                     throw PipelineError(
-                        AppText("请先选择播放视频的浏览器窗口", "Choose a window playing video to start capture."))
+                        AppText("请先选择要采集的目标窗口", "Choose a window to start capture."))
                 }
                 source = windowSource
             case .captureCard:
