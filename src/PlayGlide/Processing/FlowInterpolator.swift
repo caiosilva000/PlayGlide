@@ -112,6 +112,7 @@ final class FlowInterpolator {
     var hdr10ReferencePQOverride: Bool?
     var antialiasDownscaleOverride: Bool?
     private let cache: CVMetalTextureCache
+    private var textureCacheFlushCounter = 0
     private let forwardTexture: any MTLTexture
     private let backwardTexture: any MTLTexture
     private let lowPool: PixelBufferPool
@@ -311,6 +312,7 @@ final class FlowInterpolator {
                 command.commit()
                 command.waitUntilCompleted()
             }
+            flushTextureCacheIfDue()
             if let error = command.error { throw error }
             guard command.status == .completed else {
                 throw PipelineError(AppText("光流GPU重建没有完成", "GPU optical flow reconstruction did not complete."))
@@ -321,6 +323,15 @@ final class FlowInterpolator {
             conversion: conversion, downscale: downscaled - started, forward: forwardSeconds,
             backward: backwardSeconds, reconstruction: mediaHostTime() - estimated)
         return pixel
+    }
+
+    private func flushTextureCacheIfDue() {
+        guard PreviewImageRenderer.periodicTextureCacheFlushEnabled else { return }
+        textureCacheFlushCounter &+= 1
+        if textureCacheFlushCounter >= 60 {
+            textureCacheFlushCounter = 0
+            CVMetalTextureCacheFlush(cache, 0)
+        }
     }
 
     private func flowField(_ pixel: CVPixelBuffer, fallback: any MTLTexture) throws -> FlowField {
@@ -372,8 +383,19 @@ final class FlowInterpolator {
         let secondOutput = try lowPool.makeMutable()
         try firstOutput.withUnsafeBuffer { firstRaw in
             try secondOutput.withUnsafeBuffer { secondRaw in
-                let firstView = try encodeDownscale(first, into: firstRaw, command: command)
-                let secondView = try encodeDownscale(second, into: secondRaw, command: command)
+                let firstView: CVMetalTexture
+                let secondView: CVMetalTexture
+                if HybridInterpolator.concurrentShrinkEncoderEnabled {
+                    guard let encoder = command.makeComputeCommandEncoder(dispatchType: .concurrent) else {
+                        throw PipelineError(AppText("无法编码光流缩图", "Could not encode optical flow downscaling."))
+                    }
+                    firstView = try encodeDownscale(first, into: firstRaw, encoder: encoder)
+                    secondView = try encodeDownscale(second, into: secondRaw, encoder: encoder)
+                    encoder.endEncoding()
+                } else {
+                    firstView = try encodeDownscale(first, into: firstRaw, command: command)
+                    secondView = try encodeDownscale(second, into: secondRaw, command: command)
+                }
                 withExtendedLifetime((first, second, firstView, secondView)) {
                     command.commit()
                     command.waitUntilCompleted()
@@ -390,11 +412,21 @@ final class FlowInterpolator {
     private func encodeDownscale(
         _ reference: Reference, into raw: CVPixelBuffer, command: any MTLCommandBuffer
     ) throws -> CVMetalTexture {
+        guard let encoder = command.makeComputeCommandEncoder() else {
+            throw PipelineError(AppText("无法编码光流缩图", "Could not encode optical flow downscaling."))
+        }
+        let view = try encodeDownscale(reference, into: raw, encoder: encoder)
+        encoder.endEncoding()
+        return view
+    }
+
+    private func encodeDownscale(
+        _ reference: Reference, into raw: CVPixelBuffer, encoder: any MTLComputeCommandEncoder
+    ) throws -> CVMetalTexture {
         PixelConverter.attach709(to: raw)
         let destinationView = try texture(raw, format: .bgra8Unorm, size: work, usage: .shaderWrite)
         guard let source = CVMetalTextureGetTexture(reference.image),
-            let destination = CVMetalTextureGetTexture(destinationView),
-            let encoder = command.makeComputeCommandEncoder()
+            let destination = CVMetalTextureGetTexture(destinationView)
         else { throw PipelineError(AppText("无法编码光流缩图", "Could not encode optical flow downscaling.")) }
         if let chroma = reference.chroma, let downscaleNV12Pipeline {
             encoder.setComputePipelineState(downscaleNV12Pipeline)
@@ -420,7 +452,6 @@ final class FlowInterpolator {
         encoder.dispatchThreads(
             MTLSize(width: work.width, height: work.height, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
-        encoder.endEncoding()
         return destinationView
     }
     private func estimate(from: CVReadOnlyPixelBuffer, to: CVReadOnlyPixelBuffer) throws -> CVPixelBuffer {

@@ -330,6 +330,8 @@ final class WindowSharingPicker: NSObject, SCContentSharingPickerObserver {
 actor WindowCaptureSource: VideoCaptureSource {
     nonisolated let id = UUID()
     nonisolated let title: String
+    private let executorQueue = DispatchSerialQueue(label: "com.eliosxie.PlayGlide.window.actor", qos: .userInitiated)
+    nonisolated var unownedExecutor: UnownedSerialExecutor { executorQueue.asUnownedSerialExecutor() }
     private let filter: SCContentFilter
     private let backgroundColor = CGColor(gray: 0, alpha: 1)
     private let queue = DispatchQueue(label: "com.eliosxie.PlayGlide.window.samples", qos: .userInteractive)

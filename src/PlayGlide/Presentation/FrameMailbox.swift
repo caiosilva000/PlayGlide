@@ -30,6 +30,27 @@ struct FrameTraceEvent: Sendable {
     let selectionTimedOut: Bool
 
     init(
+        _ kind: Kind, at time: Double, metadata: PresentedFrameMetadata,
+        target: Double? = nil, schedulerTime: Double? = nil, historyResetReason: HistoryResetReason? = nil,
+        selectionTimedOut: Bool = false
+    ) {
+        self.kind = kind
+        self.time = time
+        sequence = metadata.sequence
+        pts = metadata.presentationTime
+        windowStamp = metadata.windowStamp
+        arrival = metadata.arrivalTime
+        frameID = metadata.id
+        generated = metadata.generated
+        deadline = metadata.deadline
+        self.target = target
+        self.schedulerTime = schedulerTime
+        opticalFlowTiming = nil
+        self.historyResetReason = historyResetReason
+        self.selectionTimedOut = selectionTimedOut
+    }
+
+    init(
         _ kind: Kind, at time: Double, video: VideoFrame? = nil, frame: PresentationFrame? = nil,
         target: Double? = nil, schedulerTime: Double? = nil, historyResetReason: HistoryResetReason? = nil,
         selectionTimedOut: Bool = false
@@ -203,14 +224,18 @@ struct PresentationRun: Sendable {
     }
 
     mutating func append(_ frame: PresentationFrame, at time: Double, drawable: VideoSize?) {
+        append(frame.metadata, at: time, drawable: drawable)
+    }
+
+    mutating func append(_ metadata: PresentedFrameMetadata, at time: Double, drawable: VideoSize?) {
         guard samples.count < limit else {
             dropped += 1
             return
         }
         samples.append(
             Sample(
-                id: frame.id, presented: time, pts: frame.video.presentationTime, arrival: frame.video.arrivalTime,
-                generated: frame.generated, timelineRevision: frame.timelineRevision, drawable: drawable))
+                id: metadata.id, presented: time, pts: metadata.presentationTime, arrival: metadata.arrivalTime,
+                generated: metadata.generated, timelineRevision: metadata.timelineRevision, drawable: drawable))
     }
 
     mutating func finish(at time: Double) {
@@ -459,6 +484,44 @@ struct LiveTelemetrySummary: Sendable, Equatable {
     let error: AppText?
     let audioStatus: AppText
     let audioSyncErrorMilliseconds: Double?
+}
+
+/// Lightweight scalar metadata passed into `CAMetalDrawable.addPresentedHandler` so presentation confirmation
+/// closures never retain `CVPixelBuffer`, `HybridPreviewRecipe`, or `PrecomputedMotionDetail` across scanout.
+struct PresentedFrameMetadata: Sendable {
+    let id: UUID
+    let generation: UUID
+    let sequence: Int64
+    let presentationTime: CMTime
+    let durationSeconds: Double
+    let windowStamp: WindowFrameStamp?
+    let arrivalTime: Double
+    let readyTime: Double
+    let generated: Bool
+    let timelineRevision: UInt64
+    let displayIntervalHint: Double?
+    let deadline: Double?
+    let presentation: FramePresentationStatus
+
+    init(frame: PresentationFrame) {
+        id = frame.id
+        generation = frame.generation
+        sequence = frame.video.sequence
+        presentationTime = frame.video.presentationTime
+        durationSeconds = frame.video.duration.seconds
+        windowStamp = frame.video.windowStamp
+        arrivalTime = frame.video.arrivalTime
+        readyTime = frame.readyTime
+        generated = frame.generated
+        timelineRevision = frame.timelineRevision
+        displayIntervalHint = frame.displayIntervalHint
+        deadline = frame.timing?.deadline
+        presentation = frame.presentation
+    }
+}
+
+extension PresentationFrame {
+    var metadata: PresentedFrameMetadata { PresentedFrameMetadata(frame: self) }
 }
 
 final class FrameMailbox: Sendable {
@@ -982,7 +1045,8 @@ final class FrameMailbox: Sendable {
                     wakeHalfSlot
                     ? !$0.timeline.shouldWaitForReadyFrame(
                         at: previewWait.time, refreshInterval: previewWait.refreshInterval, wakeHalfSlot: true)
-                    : $0.timeline.hasStableDueFrame(at: previewWait.time)
+                    : $0.timeline.hasStableDueFrame(
+                        at: previewWait.time, refreshInterval: previewWait.refreshInterval)
                 if shouldWake {
                     $0.wakePreview()
                 }
@@ -1212,16 +1276,25 @@ final class FrameMailbox: Sendable {
         attempt: FramePresentationStatus.Attempt = .first, drawable: VideoSize? = nil,
         target: Double? = nil
     ) {
+        recordPresentation(
+            frame.metadata, at: time, submittedAt: submittedAt, attempt: attempt, drawable: drawable, target: target)
+    }
+
+    func recordPresentation(
+        _ metadata: PresentedFrameMetadata, at time: Double, submittedAt: Double? = nil,
+        attempt: FramePresentationStatus.Attempt = .first, drawable: VideoSize? = nil,
+        target: Double? = nil
+    ) {
         state.withLock {
-            guard $0.accepting, $0.generation == frame.generation else { return }
-            let observation = frame.presentation.observe(at: time, attempt: attempt)
+            guard $0.accepting, $0.generation == metadata.generation else { return }
+            let observation = metadata.presentation.observe(at: time, attempt: attempt)
             if observation.firstFailed {
                 $0.statistics.unpresented += 1
-                $0.trace?.append(FrameTraceEvent(.unpresented, at: mediaHostTime(), frame: frame))
+                $0.trace?.append(FrameTraceEvent(.unpresented, at: mediaHostTime(), metadata: metadata))
             }
             if let recoveredAt = observation.recoveredAt {
                 $0.statistics.redrawRecovered += 1
-                $0.trace?.append(FrameTraceEvent(.redrawRecovered, at: recoveredAt, frame: frame))
+                $0.trace?.append(FrameTraceEvent(.redrawRecovered, at: recoveredAt, metadata: metadata))
             }
             guard observation.firstValid else { return }
             if let target, target.isFinite, target > 0 {
@@ -1234,44 +1307,44 @@ final class FrameMailbox: Sendable {
                 }
             }
             $0.surface.observe(at: time, drawable: drawable)
-            $0.trace?.append(FrameTraceEvent(.presented, at: time, frame: frame))
-            $0.presentationRun?.append(frame, at: time, drawable: drawable)
+            $0.trace?.append(FrameTraceEvent(.presented, at: time, metadata: metadata))
+            $0.presentationRun?.append(metadata, at: time, drawable: drawable)
             $0.statistics.presented += 1
-            if frame.timelineRevision == $0.timelineRevision {
+            if metadata.timelineRevision == $0.timelineRevision {
                 if let previous = $0.lastPresentationTime, time > previous {
                     let interval = time - previous
                     $0.statistics.presentedIntervals.record(seconds: interval)
                     $0.statistics.longestPresentedInterval = max($0.statistics.longestPresentedInterval, interval)
                     $0.trace?.observePresentation(
                         at: time, interval: interval,
-                        expected: frame.displayIntervalHint ?? frame.video.duration.seconds)
+                        expected: metadata.displayIntervalHint ?? metadata.durationSeconds)
                 }
                 $0.lastPresentationTime = max(time, $0.lastPresentationTime ?? time)
             }
-            if frame.generated {
+            if metadata.generated {
                 $0.statistics.presentedGenerated += 1
             } else {
-                if frame.timelineRevision == $0.timelineRevision,
-                    frame.video.sequence >= $0.minimumSourceSequence, frame.video.presentationTime.isNumeric,
+                if metadata.timelineRevision == $0.timelineRevision,
+                    metadata.sequence >= $0.minimumSourceSequence, metadata.presentationTime.isNumeric,
                     $0.audioAnchor.map({
-                        time > $0.value.hostTime && CMTimeCompare(frame.video.presentationTime, $0.value.time) > 0
+                        time > $0.value.hostTime && CMTimeCompare(metadata.presentationTime, $0.value.time) > 0
                     }) ?? true
                 {
                     $0.audioAnchor = (
                         AudioVideoAnchor(
-                            time: frame.video.presentationTime, hostTime: time, revision: $0.audioTimelineRevision),
-                        frame.video.sequence
+                            time: metadata.presentationTime, hostTime: time, revision: $0.audioTimelineRevision),
+                        metadata.sequence
                     )
                 }
                 // Original content frames have an unambiguous callback entry time.
                 // A generated midpoint depends on two inputs and is deliberately excluded.
-                $0.statistics.presentationLatency.record(capturedAt: frame.video.arrivalTime, presentedAt: time)
-                if let submittedAt, frame.readyTime >= frame.video.arrivalTime,
-                    submittedAt >= frame.readyTime, time >= submittedAt
+                $0.statistics.presentationLatency.record(capturedAt: metadata.arrivalTime, presentedAt: time)
+                if let submittedAt, metadata.readyTime >= metadata.arrivalTime,
+                    submittedAt >= metadata.readyTime, time >= submittedAt
                 {
                     $0.statistics.inputReadyLatency.record(
-                        capturedAt: frame.video.arrivalTime, presentedAt: frame.readyTime)
-                    $0.statistics.queueSubmitLatency.record(capturedAt: frame.readyTime, presentedAt: submittedAt)
+                        capturedAt: metadata.arrivalTime, presentedAt: metadata.readyTime)
+                    $0.statistics.queueSubmitLatency.record(capturedAt: metadata.readyTime, presentedAt: submittedAt)
                     $0.statistics.submittedPresentationLatency.record(capturedAt: submittedAt, presentedAt: time)
                 }
             }

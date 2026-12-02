@@ -42,7 +42,7 @@ static inline half3 decodeLowYCbCr(half y, half2 cbcr, uint hdrMode) {
             fma(half(1.4746), cBoost.y, yAnchored),
             fma(half(-0.57135), cBoost.y, fma(half(-0.16455), cBoost.x, yAnchored)),
             fma(half(1.8814), cBoost.x, yAnchored)));
-        return saturate(pow(rgb, half3(1.10)));
+        return saturate(powr(rgb, half3(1.10)));
     }
     return saturate(half3(
         fma(half(1.5748), cbcr.y, y),
@@ -76,7 +76,7 @@ static inline half casLuma(half rawY, uint hdrMode) {
     } else {
         yAnchored = max(half(0.0), (y - half(0.042)) * half(1.0 / 0.958));
     }
-    return saturate(pow(yAnchored, half(1.10)));
+    return saturate(powr(yAnchored, half(1.10)));
 }
 // Low-frequency color over about three downscaled pixels; ignores moire that VT adds to fine detail.
 static inline half3 lowBlur(texture2d<half, access::sample> luma, texture2d<half, access::sample> chroma,
@@ -232,7 +232,7 @@ kernel void shrinkChroma(texture2d<half, access::sample> source [[texture(0)]],
     output.write(half4(value, half(0.0), half(0.0)), gid);
 }
 // Catmull-Rom from nine bilinear taps with 2x2 neighborhood anti-ringing clamp.
-static inline float4 catmullRom(texture2d<half, access::sample> image, float2 uv) {
+static inline float catmullRom(texture2d<half, access::sample> image, float2 uv, bool gatherOpt = true) {
     float2 size = float2(image.get_width(), image.get_height());
     float2 position = uv * size;
     float2 center = floor(position - 0.5f) + 0.5f;
@@ -243,25 +243,31 @@ static inline float4 catmullRom(texture2d<half, access::sample> image, float2 uv
     float2 w3 = f * f * (-0.5f + 0.5f * f);
     float2 w12 = w1 + w2;
     float2 p0 = (center - 1.0f) / size, p12 = (center + w2 / w12) / size, p3 = (center + 2.0f) / size;
-    float4 result = float4(image.sample(linearSampler, float2(p0.x, p0.y))) * w0.x * w0.y;
-    result += float4(image.sample(linearSampler, float2(p12.x, p0.y))) * w12.x * w0.y;
-    result += float4(image.sample(linearSampler, float2(p3.x, p0.y))) * w3.x * w0.y;
-    result += float4(image.sample(linearSampler, float2(p0.x, p12.y))) * w0.x * w12.y;
-    result += float4(image.sample(linearSampler, float2(p12.x, p12.y))) * w12.x * w12.y;
-    result += float4(image.sample(linearSampler, float2(p3.x, p12.y))) * w3.x * w12.y;
-    result += float4(image.sample(linearSampler, float2(p0.x, p3.y))) * w0.x * w3.y;
-    result += float4(image.sample(linearSampler, float2(p12.x, p3.y))) * w12.x * w3.y;
-    result += float4(image.sample(linearSampler, float2(p3.x, p3.y))) * w3.x * w3.y;
-    float2 c00 = center / size;
-    float2 c11 = (center + 1.0f) / size;
-    float s00 = float(image.sample(nearestSampler, float2(c00.x, c00.y)).r);
-    float s10 = float(image.sample(nearestSampler, float2(c11.x, c00.y)).r);
-    float s01 = float(image.sample(nearestSampler, float2(c00.x, c11.y)).r);
-    float s11 = float(image.sample(nearestSampler, float2(c11.x, c11.y)).r);
-    float lo = min(min(s00, s10), min(s01, s11));
-    float hi = max(max(s00, s10), max(s01, s11));
-    result.r = clamp(result.r, lo, hi);
-    return result;
+    float result = float(image.sample(linearSampler, float2(p0.x, p0.y)).r) * w0.x * w0.y;
+    result += float(image.sample(linearSampler, float2(p12.x, p0.y)).r) * w12.x * w0.y;
+    result += float(image.sample(linearSampler, float2(p3.x, p0.y)).r) * w3.x * w0.y;
+    result += float(image.sample(linearSampler, float2(p0.x, p12.y)).r) * w0.x * w12.y;
+    result += float(image.sample(linearSampler, float2(p12.x, p12.y)).r) * w12.x * w12.y;
+    result += float(image.sample(linearSampler, float2(p3.x, p12.y)).r) * w3.x * w12.y;
+    result += float(image.sample(linearSampler, float2(p0.x, p3.y)).r) * w0.x * w3.y;
+    result += float(image.sample(linearSampler, float2(p12.x, p3.y)).r) * w12.x * w3.y;
+    result += float(image.sample(linearSampler, float2(p3.x, p3.y)).r) * w3.x * w3.y;
+    float lo, hi;
+    if (gatherOpt) {
+        half4 g = image.gather(linearSampler, (center + 0.5f) / size, int2(0), component::x);
+        lo = float(min(min(g.x, g.y), min(g.z, g.w)));
+        hi = float(max(max(g.x, g.y), max(g.z, g.w)));
+    } else {
+        float2 c00 = center / size;
+        float2 c11 = (center + 1.0f) / size;
+        float s00 = float(image.sample(nearestSampler, float2(c00.x, c00.y)).r);
+        float s10 = float(image.sample(nearestSampler, float2(c11.x, c00.y)).r);
+        float s01 = float(image.sample(nearestSampler, float2(c00.x, c11.y)).r);
+        float s11 = float(image.sample(nearestSampler, float2(c11.x, c11.y)).r);
+        lo = min(min(s00, s10), min(s01, s11));
+        hi = max(max(s00, s10), max(s01, s11));
+    }
+    return clamp(result, lo, hi);
 }
 // Edge-aware weighted 5-tap patch mismatch so cross taps across a sharp object silhouette
 // do not corrupt motion-vector selection at the 1-pixel boundary.
@@ -576,6 +582,7 @@ kernel void merge(texture2d<half, access::sample> a [[texture(0)]],
     bool identityLow = (qualityFlags & 64u) != 0u;
     bool hudStrokePriority = (qualityFlags & 128u) != 0u;
     bool motionOOBGuard = (qualityFlags & 256u) != 0u;
+    bool shaderGatherOpt = (qualityFlags & 512u) != 0u;
     float2 lowChromaOffset = identityLow ? 0.5f * (offsets.xy + offsets.zw) : float2(0.0f);
     half4 md = half4(0.0);
     bool lowStatic = false;
@@ -603,7 +610,7 @@ kernel void merge(texture2d<half, access::sample> a [[texture(0)]],
             }
         }
     }
-    half midRawY = half(catmullRom(lowMid, uv).r);
+    half midRawY = half(catmullRom(lowMid, uv, shaderGatherOpt));
     half2 midUV = lowMidChroma.sample(linearSampler, uv + lowChromaOffset).rg;
     half3 midpoint = nv12Color(midRawY, midUV, hdrMode);
     half3 color = midpoint;
@@ -622,36 +629,38 @@ kernel void merge(texture2d<half, access::sample> a [[texture(0)]],
         }
         if (wA + wB > half(0.02)) {
             appliedMotion = true;
-            half3 srcA = midpoint, srcB = midpoint;
-            half3 hiA = half3(0.0), hiB = half3(0.0);
-            if (wA > half(0.01)) {
-                srcA = sourceColor(a, aChroma, uvA, offsets.xy, hdrMode);
-                if (!identityLow || !nv12) {
-                    half3 baseA = nv12Color(
-                        lowA.sample(linearSampler, uvA).r,
-                        lowAChroma.sample(linearSampler, uvA + (identityLow ? offsets.xy : float2(0.0f))).rg,
-                        hdrMode);
-                    hiA = srcA - baseA;
-                }
-            }
-            if (wB > half(0.01)) {
-                srcB = sourceColor(b, bChroma, uvB, offsets.zw, hdrMode);
-                if (!identityLow || !nv12) {
-                    half3 baseB = nv12Color(
-                        lowB.sample(linearSampler, uvB).r,
-                        lowBChroma.sample(linearSampler, uvB + (identityLow ? offsets.zw : float2(0.0f))).rg,
-                        hdrMode);
-                    hiB = srcB - baseB;
-                }
-            }
-            half wa = half(1.0 - t) * wA;
-            half wb = half(t) * wB;
-            half3 detail = (hiA * wa + hiB * wb) / max(wa + wb, half(1e-4));
             half conf = max(wA, wB);
             motionConf = conf;
-            half3 envMin = min(midpoint, min(wA > half(0.1) ? srcA : midpoint, wB > half(0.1) ? srcB : midpoint));
-            half3 envMax = max(midpoint, max(wA > half(0.1) ? srcA : midpoint, wB > half(0.1) ? srcB : midpoint));
-            color = clamp(midpoint + conf * detail, envMin, envMax);
+            if (!(shaderGatherOpt && identityLow && nv12)) {
+                half3 srcA = midpoint, srcB = midpoint;
+                half3 hiA = half3(0.0), hiB = half3(0.0);
+                if (wA > half(0.01)) {
+                    srcA = sourceColor(a, aChroma, uvA, offsets.xy, hdrMode);
+                    if (!identityLow || !nv12) {
+                        half3 baseA = nv12Color(
+                            lowA.sample(linearSampler, uvA).r,
+                            lowAChroma.sample(linearSampler, uvA + (identityLow ? offsets.xy : float2(0.0f))).rg,
+                            hdrMode);
+                        hiA = srcA - baseA;
+                    }
+                }
+                if (wB > half(0.01)) {
+                    srcB = sourceColor(b, bChroma, uvB, offsets.zw, hdrMode);
+                    if (!identityLow || !nv12) {
+                        half3 baseB = nv12Color(
+                            lowB.sample(linearSampler, uvB).r,
+                            lowBChroma.sample(linearSampler, uvB + (identityLow ? offsets.zw : float2(0.0f))).rg,
+                            hdrMode);
+                        hiB = srcB - baseB;
+                    }
+                }
+                half wa = half(1.0 - t) * wA;
+                half wb = half(t) * wB;
+                half3 detail = (hiA * wa + hiB * wb) / max(wa + wb, half(1e-4));
+                half3 envMin = min(midpoint, min(wA > half(0.1) ? srcA : midpoint, wB > half(0.1) ? srcB : midpoint));
+                half3 envMax = max(midpoint, max(wA > half(0.1) ? srcA : midpoint, wB > half(0.1) ? srcB : midpoint));
+                color = clamp(midpoint + conf * detail, envMin, envMax);
+            }
         }
     }
     if (hudDehalo && hudStrokePriority && !lowStatic && weights.y > 0.5f) {
@@ -768,6 +777,7 @@ kernel void mergeNV12Out(texture2d<half, access::sample> a [[texture(0)]],
     bool identityLow = (qualityFlags & 64u) != 0u;
     bool hudStrokePriority = (qualityFlags & 128u) != 0u;
     bool motionOOBGuard = (qualityFlags & 256u) != 0u;
+    bool shaderGatherOpt = (qualityFlags & 512u) != 0u;
     half4 md = half4(0.0);
     bool lowStatic = false;
     if (hasMotion) {
@@ -829,7 +839,7 @@ kernel void mergeNV12Out(texture2d<half, access::sample> a [[texture(0)]],
     half wB = md.w;
     bool applyMotion = hasMotion && (wA + wB > half(0.02));
     half2 outChroma = midUV;
-    if (applyMotion) {
+    if (applyMotion && !(shaderGatherOpt && identityLow)) {
         float2 uvAC = uvCenter + t * bestDUV;
         float2 uvBC = uvCenter - (1.0f - t) * bestDUV;
         half wAC = (!motionOOBGuard || uvInBounds(uvAC)) ? wA : half(0.0);
@@ -916,7 +926,7 @@ kernel void mergeNV12Out(texture2d<half, access::sample> a [[texture(0)]],
                 continue;
             }
             float2 uv = (float2(px) + 0.5f) * invFull;
-            half midY = exactTwoX ? catY[k] : saturate(nv12Luma(half(catmullRom(lowMid, uv).r)));
+            half midY = exactTwoX ? catY[k] : saturate(nv12Luma(half(catmullRom(lowMid, uv, shaderGatherOpt))));
             half y = midY;
             half alignedY = midY;
             half alignedWeight = half(0.0);
@@ -934,10 +944,18 @@ kernel void mergeNV12Out(texture2d<half, access::sample> a [[texture(0)]],
                     half pInvWAB = half(1.0) / max(pwa + pwb, half(1e-4));
                     half pConf = max(pwA, pwB);
                     pixelMotionConf = pConf;
+                    half pixelPairedConf = (qualityFlags & 8u) != 0u
+                        ? smoothstep(half(0.25), half(0.80), min(pwA, pwB)) : half(0.0);
+                    bool needsA = !(shaderGatherOpt && identityLow)
+                        || (hudDehalo && pwA > half(0.70) && pwB < half(0.05))
+                        || pixelPairedConf > half(0.0);
+                    bool needsB = !(shaderGatherOpt && identityLow)
+                        || (hudDehalo && pwB > half(0.70) && pwA < half(0.05))
+                        || pixelPairedConf > half(0.0);
                     half srcAY = midY, srcBY = midY;
                     half baseAY = midY, baseBY = midY;
                     half hiAY = half(0.0), hiBY = half(0.0);
-                    if (pwA > half(0.01)) {
+                    if (pwA > half(0.01) && needsA) {
                         srcAY = saturate(nv12Luma(a.sample(linearSampler, uvA).r));
                         if (identityLow) {
                             baseAY = srcAY;
@@ -946,7 +964,7 @@ kernel void mergeNV12Out(texture2d<half, access::sample> a [[texture(0)]],
                             hiAY = srcAY - baseAY;
                         }
                     }
-                    if (pwB > half(0.01)) {
+                    if (pwB > half(0.01) && needsB) {
                         srcBY = saturate(nv12Luma(b.sample(linearSampler, uvB).r));
                         if (identityLow) {
                             baseBY = srcBY;
@@ -965,12 +983,12 @@ kernel void mergeNV12Out(texture2d<half, access::sample> a [[texture(0)]],
                             baseY = mix(midY, baseAY, pwA * haloGate * half(0.45));
                         }
                     }
-                    half detailY = (hiAY * pwa + hiBY * pwb) * pInvWAB;
-                    half envMinY = min(midY, min(pwA > half(0.1) ? srcAY : midY, pwB > half(0.1) ? srcBY : midY));
-                    half envMaxY = max(midY, max(pwA > half(0.1) ? srcAY : midY, pwB > half(0.1) ? srcBY : midY));
-                    y = clamp(baseY + pConf * detailY, envMinY, envMaxY);
-                    half pixelPairedConf = (qualityFlags & 8u) != 0u
-                        ? smoothstep(half(0.25), half(0.80), min(pwA, pwB)) : half(0.0);
+                    if (needsA || needsB) {
+                        half detailY = (hiAY * pwa + hiBY * pwb) * pInvWAB;
+                        half envMinY = min(midY, min(pwA > half(0.1) ? srcAY : midY, pwB > half(0.1) ? srcBY : midY));
+                        half envMaxY = max(midY, max(pwA > half(0.1) ? srcAY : midY, pwB > half(0.1) ? srcBY : midY));
+                        y = clamp(baseY + pConf * detailY, envMinY, envMaxY);
+                    }
                     if (pixelPairedConf > half(0.0)) {
                         half agrees = half(1.0) - smoothstep(half(0.012), half(0.04), abs(srcAY - srcBY));
                         alignedWeight = pixelPairedConf * agrees;

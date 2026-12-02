@@ -118,6 +118,17 @@ actor FrameProcessor: VideoProcessingStage {
     static let hybrid1080pEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_HYBRID_1080P"] != "0"
 
+    /// Hot-toggle MetalFX Spatial upscaling / output preset without tearing down VideoToolbox sessions,
+    /// hybrid/flow interpolators, or pixel buffer pools (`PLAYGLIDE_SPATIAL_HOT_TOGGLE=0` restores full rebuild).
+    static let spatialHotToggleEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_SPATIAL_HOT_TOGGLE"] != "0"
+
+    /// Reuse IOSurface-backed inputs zero-copy for bare VideoToolbox LowLatency / FRC when format, size,
+    /// row alignment, and color attachments match, and copy SDR FRC outputs via `copyReadOnly` without GPU wait
+    /// (`PLAYGLIDE_ZERO_COPY_VT_INPUT=0` restores legacy copies for A/B rollback).
+    static let zeroCopyVTInputEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_ZERO_COPY_VT_INPUT"] != "0"
+
     /// Opt-in 60→120 (2×) interpolation on 60 Hz capture formats (`PLAYGLIDE_60_TO_120_ON_60HZ=1`);
     /// default keeps 30↔60 dynamic 1× menu passthrough on 60 Hz formats while 120 Hz capture formats
     /// (1440p120 / 1080p120) run 60→120 and 40→120 automatically.
@@ -157,6 +168,8 @@ actor FrameProcessor: VideoProcessingStage {
     private let hybrid1080pAllowed: Bool
     private let boundedMotionWaitEnabled: Bool
     private let preserveContinuousClockEnabled: Bool
+    private let spatialHotToggleEnabled: Bool
+    private let zeroCopyVTInputEnabled: Bool
     private var usesStableWindowCadence: Bool
     private var plan: ProcessingPlan?
     private var processor: VTFrameProcessor?
@@ -169,6 +182,7 @@ actor FrameProcessor: VideoProcessingStage {
     private let dynamicCadenceCapEnabled = ContentCadence.dynamicCadenceCapEnabled
     private let interactiveSixtyGuardEnabled = ContentCadence.interactiveSixtyGuardEnabled
     private var sourcePool: PixelBufferPool?
+    private var sourceRowAlignment = 1
     private var destinationPool: PixelBufferPool?
     private var readOnlyOutputPool: PixelBufferPool?
     private let converter = PixelConverter()
@@ -185,6 +199,13 @@ actor FrameProcessor: VideoProcessingStage {
     }
 
     func activeQoSClass() -> qos_class_t { qos_class_self() }
+    var activePlan: ProcessingPlan? { plan }
+    var activeBackendObjectID: ObjectIdentifier? {
+        if let hybrid { return ObjectIdentifier(hybrid) }
+        if let flowInterpolator { return ObjectIdentifier(flowInterpolator) }
+        if let processor { return ObjectIdentifier(processor) }
+        return nil
+    }
 
     init(
         settings: SessionDraft, generation: UUID, mailbox: FrameMailbox, preferFlowTextureViews: Bool = true,
@@ -194,7 +215,9 @@ actor FrameProcessor: VideoProcessingStage {
         windowHybridAllowed: Bool = FrameProcessor.windowHybridEnabled,
         hybrid1080pAllowed: Bool = FrameProcessor.hybrid1080pEnabled,
         boundedMotionWaitEnabled: Bool = HybridInterpolator.boundedMotionWaitEnabled,
-        preserveContinuousClockEnabled: Bool = LivePresentationController.preserveContinuousClockEnabled
+        preserveContinuousClockEnabled: Bool = LivePresentationController.preserveContinuousClockEnabled,
+        spatialHotToggleEnabled: Bool = FrameProcessor.spatialHotToggleEnabled,
+        zeroCopyVTInputEnabled: Bool = FrameProcessor.zeroCopyVTInputEnabled
     ) {
         self.settings = settings
         self.generation = generation
@@ -210,6 +233,8 @@ actor FrameProcessor: VideoProcessingStage {
         self.hybrid1080pAllowed = hybrid1080pAllowed
         self.boundedMotionWaitEnabled = boundedMotionWaitEnabled
         self.preserveContinuousClockEnabled = preserveContinuousClockEnabled
+        self.spatialHotToggleEnabled = spatialHotToggleEnabled
+        self.zeroCopyVTInputEnabled = zeroCopyVTInputEnabled
         usesStableWindowCadence = settings.usesStableWindowCadence
     }
 
@@ -250,7 +275,10 @@ actor FrameProcessor: VideoProcessingStage {
                 allowIdentity: hybrid1080pAllowed && plan.multiplier == 2)
         {
             do {
-                let hybrid = try HybridInterpolator(size: size, low: low, multiplier: plan.multiplier)
+                let enablesME =
+                    settings.source == .window ? false : HybridInterpolator.DetailMode.configured.usesMotion
+                let hybrid = try HybridInterpolator(
+                    size: size, low: low, multiplier: plan.multiplier, enablesMotionEstimation: enablesME)
                 hybrid.hdr10ReferencePQOverride = settings.hdrDisplayStyle == .reference ? true : nil
                 self.hybrid = hybrid
                 mailbox.mutate(generation) {
@@ -311,6 +339,8 @@ actor FrameProcessor: VideoProcessingStage {
             format = pixelFormat
         }
         sourcePool = try PixelBufferPool(size: size, format: format, requirements: sourceAttributes)
+        sourceRowAlignment = max(
+            1, (sourceAttributes[kCVPixelBufferBytesPerRowAlignmentKey as String] as? NSNumber)?.intValue ?? 1)
         destinationPool = try PixelBufferPool(size: size, format: format, requirements: destinationAttributes)
         readOnlyOutputPool =
             plan.backend == .frameRateConversion
@@ -568,12 +598,11 @@ actor FrameProcessor: VideoProcessingStage {
                 return
             }
         }
-        let converted = try converter.convert(frame, pool: sourcePool, preserveHDR10: preservesFlowHDR10)
+        let converted = try prepareVTSource(frame, pool: sourcePool)
         defer { previous = (converted, frame) }
         guard let previous else { return }  // Warm up: start pacing with the first genuine generated frame.
         let previousConverted =
-            try previous.converted
-            ?? converter.convert(previous.original, pool: sourcePool, preserveHDR10: preservesFlowHDR10)
+            try previous.converted ?? prepareVTSource(previous.original, pool: sourcePool)
         let delta = CMTimeSubtract(frame.presentationTime, previousConverted.presentationTime)
         guard delta.isNumeric, delta.seconds > 0, delta.seconds <= ContentCadence.maximumInterpolationGap else {
             return
@@ -648,9 +677,9 @@ actor FrameProcessor: VideoProcessingStage {
                 // Consume into a separately owned read-only buffer after native completion;
                 // caller-owned FRC destination buffers must never be published while writable.
                 let pixel: CVReadOnlyPixelBuffer
-                if pairIsHDR10 {
+                if pairIsHDR10 || zeroCopyVTInputEnabled {
                     pixel = try converter.copyReadOnly(
-                        from: destination.buffer, pool: readOnlyOutputPool, hdr10PQ: true)
+                        from: destination.buffer, pool: readOnlyOutputPool, hdr10PQ: pairIsHDR10)
                 } else {
                     pixel = try converter.render(CIImage(cvPixelBuffer: destination.buffer), pool: readOnlyOutputPool)
                 }
@@ -1020,6 +1049,54 @@ actor FrameProcessor: VideoProcessingStage {
             presentationDelay: timing.map { $0.immediate ? 0 : $0.pair.delay } ?? 0,
             displayIntervalHint: displayInterval, readyTime: ready, timing: timing)
     }
+    private func prepareVTSource(_ frame: VideoFrame, pool: PixelBufferPool) throws -> VideoFrame {
+        if zeroCopyVTInputEnabled, canReuseVTSource(frame, pool: pool) {
+            return frame
+        }
+        return try converter.convert(frame, pool: pool, preserveHDR10: preservesFlowHDR10)
+    }
+
+    private func canReuseVTSource(_ frame: VideoFrame, pool: PixelBufferPool) -> Bool {
+        guard frame.size == pool.size else { return false }
+        let alignment = max(1, sourceRowAlignment)
+        return frame.pixelBuffer.withUnsafeBuffer { pixel in
+            guard CVPixelBufferGetIOSurface(pixel) != nil,
+                CVPixelBufferGetPixelFormatType(pixel) == pool.format,
+                CVPixelBufferGetWidth(pixel) == pool.size.width,
+                CVPixelBufferGetHeight(pixel) == pool.size.height
+            else { return false }
+            let isHDR10 = PixelConverter.isHDR10PQ(pixel)
+            if isHDR10 && !preservesFlowHDR10 { return false }
+            if pool.format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange {
+                guard CVPixelBufferGetPlaneCount(pixel) == 2,
+                    CVPixelBufferGetWidthOfPlane(pixel, 0) == pool.size.width,
+                    CVPixelBufferGetHeightOfPlane(pixel, 0) == pool.size.height,
+                    CVPixelBufferGetWidthOfPlane(pixel, 1) == pool.size.width / 2,
+                    CVPixelBufferGetHeightOfPlane(pixel, 1) == pool.size.height / 2,
+                    CVPixelBufferGetBytesPerRowOfPlane(pixel, 0).isMultiple(of: alignment),
+                    CVPixelBufferGetBytesPerRowOfPlane(pixel, 1).isMultiple(of: alignment)
+                else { return false }
+                if isHDR10 { return true }
+                guard let colorSpace = CVBufferCopyAttachment(pixel, kCVImageBufferCGColorSpaceKey, nil),
+                    CFEqual(colorSpace, PixelConverter.rec709),
+                    (CVBufferCopyAttachment(pixel, kCVImageBufferYCbCrMatrixKey, nil) as? String)
+                        == kCVImageBufferYCbCrMatrix_ITU_R_709_2 as String
+                else { return false }
+                return true
+            }
+            guard pool.format == kCVPixelFormatType_32BGRA,
+                CVPixelBufferGetBytesPerRow(pixel).isMultiple(of: alignment)
+            else { return false }
+            if isHDR10 { return true }
+            if let colorSpace = CVBufferCopyAttachment(pixel, kCVImageBufferCGColorSpaceKey, nil),
+                CFEqual(colorSpace, PixelConverter.rec709)
+            {
+                return true
+            }
+            return false
+        }
+    }
+
     private func vtFrame(_ frame: VideoFrame) throws -> VTFrameProcessorFrame {
         var output: VTFrameProcessorFrame?
         frame.pixelBuffer.withUnsafeBuffer {
@@ -1040,6 +1117,12 @@ actor FrameProcessor: VideoProcessingStage {
             settings.contentMode == next.contentMode && settings.interpolation == next.interpolation
             && settings.backend == next.backend && settings.hybridQuality == next.hybridQuality
             && settings.upscaling == next.upscaling && settings.outputPreset == next.outputPreset
+        let spatialOrOutputChanged =
+            settings.upscaling != next.upscaling || settings.outputPreset != next.outputPreset
+        let onlySpatialOrPresentationPolicy =
+            spatialHotToggleEnabled
+            && settings.contentMode == next.contentMode && settings.interpolation == next.interpolation
+            && settings.backend == next.backend && settings.hybridQuality == next.hybridQuality
         let presentationModeChanged = settings.presentationMode != next.presentationMode
         settings = next
         usesStableWindowCadence = next.usesStableWindowCadence
@@ -1054,6 +1137,22 @@ actor FrameProcessor: VideoProcessingStage {
             resetting = false
             return
         }
+        if onlySpatialOrPresentationPolicy, spatialOrOutputChanged, let currentPlan = plan,
+            let updatedPlan = try? ProcessingPlan.make(size: currentPlan.input, settings: next),
+            updatedPlan.backend == currentPlan.backend,
+            updatedPlan.multiplier == currentPlan.multiplier
+        {
+            plan = updatedPlan
+            if presentationModeChanged {
+                presentation.resetTiming(retainingReadinessAt: nil)
+                mailbox.mutate(generation) { $0.phaseSamples = presentation.sampleCount }
+            }
+            if hybrid == nil && flowInterpolator == nil {
+                mailbox.mutate(generation) { $0.backend = updatedPlan.title }
+            }
+            resetting = false
+            return
+        }
         processor?.endSession()
         processor = nil
         flowInterpolator = nil
@@ -1064,6 +1163,7 @@ actor FrameProcessor: VideoProcessingStage {
         presentation = LivePresentationController()
         activePair = nil
         sourcePool = nil
+        sourceRowAlignment = 1
         destinationPool = nil
         readOnlyOutputPool = nil
         resetting = false
@@ -1082,6 +1182,7 @@ actor FrameProcessor: VideoProcessingStage {
         presentation = LivePresentationController()
         activePair = nil
         sourcePool = nil
+        sourceRowAlignment = 1
         destinationPool = nil
         readOnlyOutputPool = nil
         resetting = false

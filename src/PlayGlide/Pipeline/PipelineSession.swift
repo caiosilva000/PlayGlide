@@ -198,8 +198,9 @@ actor PipelineSession {
                             || previousSettings.interpolation != next.interpolation
                             || previousSettings.backend != next.backend
                             || previousSettings.hybridQuality != next.hybridQuality
-                            || previousSettings.upscaling != next.upscaling
-                            || previousSettings.outputPreset != next.outputPreset
+                            || (!FrameProcessor.spatialHotToggleEnabled
+                                && (previousSettings.upscaling != next.upscaling
+                                    || previousSettings.outputPreset != next.outputPreset))
                             || previousSettings.presentationMode != next.presentationMode
                         if processingChanged {
                             detector.reset()

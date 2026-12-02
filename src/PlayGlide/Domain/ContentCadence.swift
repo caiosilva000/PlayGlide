@@ -16,9 +16,12 @@ struct PictureSignature: Sendable, Equatable {
         // Count only unique bytes. A small surface can repeat a pixel across the sampling grid.
         guard size.width >= Self.columns, size.height >= Self.rows else { return true }
         var changed = 0
-        for (a, b) in zip(samples, other.samples) where abs(Int(a.x) - Int(b.x)) > Self.duplicateByteTolerance {
-            changed += 1
-            if changed > Self.duplicateChangedByteLimit { return false }
+        for (a, b) in zip(samples, other.samples) {
+            let delta = max(abs(Int(a.x) - Int(b.x)), abs(Int(a.y) - Int(b.y)), abs(Int(a.z) - Int(b.z)))
+            if delta > Self.duplicateByteTolerance {
+                changed += 1
+                if changed > Self.duplicateChangedByteLimit { return false }
+            }
         }
         return true
     }
@@ -737,14 +740,25 @@ struct FrameTimeline: Sendable {
     private(set) var capacityDropped = 0
     let capacity: Int
     private let fullEarlySlotDefer: Bool
+    private let wakeSkipExpiredHead: Bool
 
     /// Opt-in half-slot ping-pong breaker (`PLAYGLIDE_FULL_EARLY_SLOT_DEFER=1`) pending hardware ABBA gate.
     static let fullEarlySlotDeferEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_FULL_EARLY_SLOT_DEFER"] == "1"
 
-    init(capacity: Int = 8, fullEarlySlotDefer: Bool = FrameTimeline.fullEarlySlotDeferEnabled) {
+    /// Mirror `take()`'s expired-head / superseded-original skipping inside `shouldWaitForReadyFrame` and
+    /// `hasStableDueFrame` so a dead head never stalls preview wakeups (`PLAYGLIDE_WAKE_SKIP_EXPIRED_HEAD=0` opts out).
+    static let wakeSkipExpiredHeadEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_WAKE_SKIP_EXPIRED_HEAD"] != "0"
+
+    init(
+        capacity: Int = 8,
+        fullEarlySlotDefer: Bool = FrameTimeline.fullEarlySlotDeferEnabled,
+        wakeSkipExpiredHead: Bool = FrameTimeline.wakeSkipExpiredHeadEnabled
+    ) {
         self.capacity = max(1, capacity)
         self.fullEarlySlotDefer = fullEarlySlotDefer
+        self.wakeSkipExpiredHead = wakeSkipExpiredHead
     }
 
     mutating func clearDropCounters() {
@@ -846,10 +860,57 @@ struct FrameTimeline: Sendable {
         return removed
     }
 
+    /// Non-mutating mirror of `take()`'s expired/superseded head-skipping loop so wake/wait predicates
+    /// inspect the same effective head that `take(now:refreshInterval:)` will evaluate.
+    private func effectiveHeadIndex(at now: Double, refresh: Double? = nil) -> Int? {
+        guard !items.isEmpty else { return nil }
+        guard wakeSkipExpiredHead else { return 0 }
+        var index = 0
+        var skippedCount = 0
+        var expiredMidpoint = false
+        while index < items.count, items[index].live {
+            let first = items[index]
+            if first.generated {
+                let expired = now > first.expires
+                let overtaken = items[(index + 1)...].contains {
+                    !$0.generated && $0.time + first.latenessAllowance / 2 <= now
+                }
+                guard expired || overtaken else { break }
+                index += 1
+                skippedCount += 1
+                if expired { expiredMidpoint = true }
+            } else if now - first.time > first.latenessAllowance,
+                let newer = items[(index + 1)...].first(where: { !$0.generated && $0.time <= now })
+            {
+                let remainingCount = items.count - index
+                if expiredMidpoint, skippedCount == 1, remainingCount == 2,
+                    let refresh, refresh <= first.latenessAllowance / 2,
+                    now - first.time <= first.latenessAllowance * 2,
+                    now - first.ready < refresh, now - newer.time < refresh
+                {
+                    break
+                }
+                index += 1
+                skippedCount += 1
+            } else {
+                break
+            }
+        }
+        while index + 1 < items.count, !items[index].live, items[index + 1].time <= now,
+            now - items[index].time > items[index].latenessAllowance
+        {
+            index += 1
+        }
+        return index < items.count ? index : nil
+    }
+
     /// Waiting can end when the live head is due and deadline ordering cannot expire or supersede it.
     /// Frames selected ahead of their deadline retain the opportunity to recover a failed redraw.
-    func hasStableDueFrame(at time: Double) -> Bool {
-        guard let first = items.first, first.live, first.time <= time else { return false }
+    func hasStableDueFrame(at time: Double, refreshInterval: Double? = nil) -> Bool {
+        let refresh = refreshInterval.flatMap { $0.isFinite && $0 > 0 && $0 <= 0.1 ? $0 : nil }
+        guard let headIndex = effectiveHeadIndex(at: time, refresh: refresh) else { return false }
+        let first = items[headIndex]
+        guard first.live, first.time <= time else { return false }
         let lateness = time - first.time
         if first.generated {
             return time <= first.expires && lateness < first.latenessAllowance / 2
@@ -860,7 +921,9 @@ struct FrameTimeline: Sendable {
     /// Prevents high-refresh displays (e.g. 120 Hz showing 60 fps) from pulling a near-boundary frame one
     /// refresh early (8.33 ms interval) right after a 25 ms late-ready slip or beat crossing when no backlog
     /// is waiting behind it, breaking 25.0/8.33 ms half-slot ping-pong limit cycles without delaying overload recovery.
-    private func defersEarlyHalfSlot(_ first: Item, at now: Double, refresh: Double?, tolerance: Double) -> Bool {
+    private func defersEarlyHalfSlot(
+        _ first: Item, headIndex: Int = 0, at now: Double, refresh: Double?, tolerance: Double
+    ) -> Bool {
         guard first.live, let refresh, let lastLiveTakeTime else { return false }
         guard refresh <= first.latenessAllowance / 2 + 0.0001 else { return false }
         guard now - lastLiveTakeTime < first.latenessAllowance * 0.75 else { return false }
@@ -871,7 +934,7 @@ struct FrameTimeline: Sendable {
             ? min(0.0020, tolerance * 0.48)
             : min(0.00075, tolerance * 0.2)
         guard first.time > now + tolerance - hysteresis else { return false }
-        if items.count > 1, items[1].time <= now + refresh + 0.001 { return false }
+        if headIndex + 1 < items.count, items[headIndex + 1].time <= now + refresh + 0.001 { return false }
         return true
     }
 
@@ -894,12 +957,15 @@ struct FrameTimeline: Sendable {
     func shouldWaitForReadyFrame(
         at time: Double, refreshInterval: Double? = nil, wakeHalfSlot: Bool = false
     ) -> Bool {
-        guard let first = items.first else { return true }
-        guard first.live else { return false }
-        if hasStableDueFrame(at: time) { return false }
         let refresh = refreshInterval.flatMap { $0.isFinite && $0 > 0 && $0 <= 0.1 ? $0 : nil }
+        guard let headIndex = effectiveHeadIndex(at: time, refresh: refresh) else { return true }
+        let first = items[headIndex]
+        guard first.live else { return false }
+        if hasStableDueFrame(at: time, refreshInterval: refresh) { return false }
         let tolerance = selectionTolerance(for: first, at: time, refresh: refresh)
-        if defersEarlyHalfSlot(first, at: time, refresh: refresh, tolerance: tolerance) { return false }
+        if defersEarlyHalfSlot(first, headIndex: headIndex, at: time, refresh: refresh, tolerance: tolerance) {
+            return false
+        }
         if wakeHalfSlot && first.time > time && first.time <= time + tolerance { return false }
         return first.time <= time + tolerance
     }
@@ -1025,11 +1091,18 @@ struct FrameRateWindow {
 /// Align a predicted scanout clock with the producer's host-time anchor.
 /// The fixed lead preserves display-clock cadence instead of sampling CPU wakeup jitter.
 struct DisplayClock {
+    private static let minimumRefreshInterval = 1.0 / 260.0
     private var lead: Double?
     private var shorterLeads: [Double] = []
+    private var longerLeadCandidate: Double?
     private(set) var previousTarget: Double?
     private var refreshInterval: Double?
     private var longerInterval: Double?
+    private let filtersSpikes: Bool
+
+    init(filtersSpikes: Bool = DrawableSelectionBudget.budgetSpikeCapEnabled) {
+        self.filtersSpikes = filtersSpikes
+    }
 
     /// Rejects stale or duplicate display-link callbacks emitted across fullscreen/compositor transitions,
     /// which would otherwise enqueue an extra drawable into the scanout FIFO and add one refresh (+8.33 ms) permanently.
@@ -1049,6 +1122,9 @@ struct DisplayClock {
             refreshInterval = nil
             longerInterval = nil
             return nil
+        }
+        if filtersSpikes, measured < Self.minimumRefreshInterval {
+            return refreshInterval
         }
         if let refreshInterval {
             let ratio = measured / refreshInterval
@@ -1070,23 +1146,55 @@ struct DisplayClock {
     mutating func sourceTime(target: Double, now: Double) -> Double {
         let currentLead = max(0, target - now)
         // Display-link startup can grow its pipeline lead over several callbacks.
-        // Follow that growth, while ignoring a late CPU wakeup that only shortens it.
-        if lead == nil || currentLead > (lead ?? 0) || (lead ?? 0) - currentLead > 0.1 {
-            lead = currentLead
-            shorterLeads.removeAll()
-        } else if (lead ?? 0) - currentLead > 0.002 {
-            shorterLeads.append(currentLead)
-            if shorterLeads.count > 8 { shorterLeads.removeFirst() }
-            if shorterLeads.count == 8 {
-                let sorted = shorterLeads.sorted()
-                // Confirm a sustained compositor change, rather than following one late wakeup.
-                if sorted[7] - sorted[0] <= 0.004 {
-                    lead = sorted[6]
+        // Follow large compositor steps immediately, confirm small early-wake spikes (2-8 ms) across
+        // two consecutive callbacks, and gently decay sub-2 ms upward drift to avoid a one-way ratchet.
+        if let existing = lead {
+            if existing - currentLead > 0.1 {
+                lead = currentLead
+                shorterLeads.removeAll()
+                longerLeadCandidate = nil
+            } else if currentLead > existing {
+                let growth = currentLead - existing
+                if !filtersSpikes || growth > 0.008 {
+                    lead = currentLead
                     shorterLeads.removeAll()
+                    longerLeadCandidate = nil
+                } else if growth > 0.002 {
+                    shorterLeads.removeAll()
+                    if let candidate = longerLeadCandidate, abs(currentLead - candidate) <= 0.004 {
+                        lead = min(currentLead, candidate)
+                        longerLeadCandidate = nil
+                    } else {
+                        longerLeadCandidate = currentLead
+                    }
+                } else {
+                    lead = existing + growth * 0.15
+                    shorterLeads.removeAll()
+                    longerLeadCandidate = nil
+                }
+            } else if existing - currentLead > 0.002 {
+                longerLeadCandidate = nil
+                shorterLeads.append(currentLead)
+                if shorterLeads.count > 8 { shorterLeads.removeFirst() }
+                if shorterLeads.count == 8 {
+                    let sorted = shorterLeads.sorted()
+                    // Confirm a sustained compositor change, rather than following one late wakeup.
+                    if sorted[7] - sorted[0] <= 0.004 {
+                        lead = sorted[6]
+                        shorterLeads.removeAll()
+                    }
+                }
+            } else {
+                longerLeadCandidate = nil
+                shorterLeads.removeAll()
+                if filtersSpikes, currentLead < existing {
+                    lead = existing - (existing - currentLead) * 0.05
                 }
             }
         } else {
+            lead = currentLead
             shorterLeads.removeAll()
+            longerLeadCandidate = nil
         }
         // A shorter system lead may also be a real compositor change, not just a late CPU wakeup.
         // Preserve small clock-phase jitter, but never retain tens of milliseconds of stale lead indefinitely.

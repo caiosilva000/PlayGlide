@@ -384,6 +384,7 @@ struct CaptureClock: Sendable {
     private static let lockWarmupSamples = 60
     private static let transportJitterFloor = 0.011
     private let tracksLowerEnvelope: Bool
+    private let filtersOutlierJitter: Bool
     private var offset: Double?
     private var drift = 0.0
     private var outside = 0.0
@@ -391,8 +392,12 @@ struct CaptureClock: Sendable {
     private var lockedSamples = 0
     private(set) var jitter = 0.0
 
-    init(tracksLowerEnvelope: Bool = CaptureClock.lowerEnvelopeEnabled) {
+    init(
+        tracksLowerEnvelope: Bool = CaptureClock.lowerEnvelopeEnabled,
+        filtersOutlierJitter: Bool = DrawableSelectionBudget.budgetSpikeCapEnabled
+    ) {
         self.tracksLowerEnvelope = tracksLowerEnvelope
+        self.filtersOutlierJitter = filtersOutlierJitter
     }
 
     mutating func anchor(pts: Double, arrival: Double, interval: Double) -> Double {
@@ -409,7 +414,9 @@ struct CaptureClock: Sendable {
             return arrival
         }
         let error = measured - offset
-        jitter += 0.05 * (abs(error) - jitter)
+        if !filtersOutlierJitter {
+            jitter += 0.05 * (abs(error) - jitter)
+        }
         let outlierThreshold =
             Self.decoupleTransportFloor ? Self.transportJitterFloor : min(Self.transportJitterFloor, interval / 3)
         if abs(error) > outlierThreshold {
@@ -419,11 +426,17 @@ struct CaptureClock: Sendable {
                 drift = 0
                 outside = 0
                 lockedSamples = 0
+                if filtersOutlierJitter {
+                    jitter = 0
+                }
                 return arrival
             }
             outside = error
         } else {
             outside = 0
+            if filtersOutlierJitter {
+                jitter += 0.05 * (abs(error) - jitter)
+            }
             // Converge quickly on startup/reset, then tighten loop bandwidth so periodic capture-card
             // USB delivery sawtooth (~±7.5 ms every ~233 ms) does not wobble deadlines across refresh slots.
             let locked = lockedSamples >= Self.lockWarmupSamples
@@ -456,6 +469,11 @@ struct DrawableSelectionBudget {
     static let budgetGPUTimeEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_BUDGET_GPU_TIME"] == "1"
 
+    /// Cap transient encoding/GPU spikes in `DrawableSelectionBudget` at `maximumBudget` (6.5 ms) and filter
+    /// outlier spikes in `CaptureClock` / `DisplayClock` (`PLAYGLIDE_BUDGET_SPIKE_CAP=0` restores legacy behavior).
+    static let budgetSpikeCapEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_BUDGET_SPIKE_CAP"] != "0"
+
     /// Keep 1.8 ms minimum margin before `targetTimestamp` (Direct Metal encode+render takes ~0.3 ms;
     /// `recordEncoding` / `recordGPUExecution` dynamically widen the margin for slower paths) while allowing
     /// up to 6.0 ms late-selection wait on 120 Hz Direct-to-Display scanout.
@@ -467,9 +485,14 @@ struct DrawableSelectionBudget {
     private var gpuExecutionBudget = 0.0
     private var encodingBudget = minimumBudget
     private let includesGPUTime: Bool
+    private let capsSpikes: Bool
 
-    init(includesGPUTime: Bool = DrawableSelectionBudget.budgetGPUTimeEnabled) {
+    init(
+        includesGPUTime: Bool = DrawableSelectionBudget.budgetGPUTimeEnabled,
+        capsSpikes: Bool = DrawableSelectionBudget.budgetSpikeCapEnabled
+    ) {
         self.includesGPUTime = includesGPUTime
+        self.capsSpikes = capsSpikes
     }
 
     var effectiveBudget: Double { encodingBudget }
@@ -509,16 +532,19 @@ struct DrawableSelectionBudget {
     mutating func recordEncoding(seconds: Double) {
         guard seconds.isFinite, seconds >= 0 else { return }
         if includesGPUTime {
-            cpuEncodingBudget = max(cpuEncodingBudget * 0.95, seconds)
+            let tracked = capsSpikes ? min(seconds, Self.maximumBudget) : seconds
+            cpuEncodingBudget = max(cpuEncodingBudget * 0.95, tracked)
             updateEffectiveBudget()
         } else {
-            encodingBudget = max(Self.minimumBudget, encodingBudget * 0.95, seconds + Self.safetyMargin)
+            let next = max(Self.minimumBudget, encodingBudget * 0.95, seconds + Self.safetyMargin)
+            encodingBudget = capsSpikes ? min(Self.maximumBudget, next) : next
         }
     }
 
     mutating func recordGPUExecution(seconds: Double) {
         guard includesGPUTime, seconds.isFinite, seconds >= 0 else { return }
-        gpuExecutionBudget = max(gpuExecutionBudget * 0.95, seconds)
+        let tracked = capsSpikes ? min(seconds, Self.maximumBudget) : seconds
+        gpuExecutionBudget = max(gpuExecutionBudget * 0.95, tracked)
         updateEffectiveBudget()
     }
 

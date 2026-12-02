@@ -308,6 +308,8 @@ actor AVFoundationCaptureSource: VideoCaptureSource {
     private let audioEnabled: Bool
     private let audioDeviceID: String
     private let colorMode: InputColorMode
+    private let executorQueue = DispatchSerialQueue(label: "com.eliosxie.PlayGlide.capture.actor", qos: .userInitiated)
+    nonisolated var unownedExecutor: UnownedSerialExecutor { executorQueue.asUnownedSerialExecutor() }
     private let session = AVCaptureSession()
     private let queue = DispatchQueue(label: "com.eliosxie.PlayGlide.capture.samples", qos: .userInteractive)
     private var delegate: CaptureDelegate?
@@ -974,6 +976,8 @@ final class CaptureAudioMonitor: Sendable {
         var appliedOutputIdentity: AudioOutputDeviceIdentity?
         var failedOutputDevices: [String: Double] = [:]
         var lastOutputRouteCheck: Double = 0
+        var hasPumpQueue = false
+        var routeCheckInFlight = false
         var lastTelemetry: PublishedAudioTelemetry?
         var lastTelemetryError: Double?
         var lastTelemetryTime: Double = 0
@@ -981,6 +985,7 @@ final class CaptureAudioMonitor: Sendable {
     }
     private static let failedDeviceCooldownSeconds = 30.0
     private let state = Mutex(State())
+    private let routeCheckQueue = DispatchQueue(label: "com.eliosxie.PlayGlide.audio.routeCheck", qos: .userInitiated)
     private let mailbox: FrameMailbox
     private let generation: UUID
     private let failure: @Sendable (AppText) -> Void
@@ -1057,6 +1062,8 @@ final class CaptureAudioMonitor: Sendable {
             $0.lastOutputRouteCheck = startedAt
             $0.playback = output
             $0.active = true
+            $0.hasPumpQueue = queue != nil
+            $0.routeCheckInFlight = false
             if let queue {
                 let timer = DispatchSource.makeTimerSource(queue: queue)
                 timer.schedule(deadline: .now(), repeating: .milliseconds(5), leeway: .milliseconds(1))
@@ -1216,12 +1223,12 @@ final class CaptureAudioMonitor: Sendable {
         let controls = mailbox.audioControls()
         let requestedOutput = controls.normalizedOutputDeviceID
         let now = hostTime()
-        let check: (needed: Bool, flushed: Bool) = state.withLock { state in
-            guard state.active, let output = state.playback else { return (false, false) }
+        let check: (neededSync: Bool, scheduleAsyncRetry: Bool, flushed: Bool) = state.withLock { state in
+            guard state.active, let output = state.playback else { return (false, false, false) }
             let flushed = output.consumeAutomaticFlush()
             if state.appliedOutputRequested != requestedOutput {
                 state.failedOutputDevices.removeValue(forKey: requestedOutput)
-                return (true, flushed)
+                return (true, false, flushed)
             }
             let blacklisted =
                 !requestedOutput.isEmpty
@@ -1229,9 +1236,28 @@ final class CaptureAudioMonitor: Sendable {
                     == true
             let periodicRetry =
                 !requestedOutput.isEmpty && !blacklisted && now - state.lastOutputRouteCheck >= 1.0
-            return (flushed || periodicRetry, flushed)
+            if flushed {
+                return (true, false, true)
+            }
+            if periodicRetry {
+                if state.hasPumpQueue {
+                    guard !state.routeCheckInFlight else { return (false, false, false) }
+                    state.lastOutputRouteCheck = now
+                    state.routeCheckInFlight = true
+                    return (false, true, false)
+                }
+                return (true, false, false)
+            }
+            return (false, false, false)
         }
-        let resolved = check.needed ? resolveOutputRoute(requestedOutput) : nil
+        if check.scheduleAsyncRetry {
+            routeCheckQueue.async { [weak self] in
+                guard let self else { return }
+                self.notifyAudioOutputChanged(devicesChanged: false)
+                self.state.withLock { $0.routeCheckInFlight = false }
+            }
+        }
+        let resolved = check.neededSync ? resolveOutputRoute(requestedOutput) : nil
         let (observedDeviceID, needsAsyncFallbackIdentity) = state.withLock {
             state -> (AudioObjectID?, Bool) in
             guard state.active else { return (nil, false) }
@@ -1239,7 +1265,7 @@ final class CaptureAudioMonitor: Sendable {
                 &state, controls: controls, preResolvedRoute: resolved, preFlushed: check.flushed)
             return (state.appliedOutputIdentity?.deviceID, fellBack)
         }
-        if check.needed, let observer = routeObserver.withLock({ $0 }) {
+        if check.neededSync, let observer = routeObserver.withLock({ $0 }) {
             observer.observeDevice(observedDeviceID)
         }
         if needsAsyncFallbackIdentity {
@@ -1629,14 +1655,36 @@ final class CaptureAudioMonitor: Sendable {
             return existing
         }
         observer?.stop()
-        state.withLock {
-            $0.active = false
-            $0.timer?.cancel()
-            $0.timer = nil
-            resetPlayback(&$0, clearBuffers: true)
-            $0.playback = nil
+        let (timer, playback, alignmentStartedAt) = state.withLock {
+            state -> ((any DispatchSourceTimer)?, (any CaptureAudioPlayback)?, Double?) in
+            state.active = false
+            state.hasPumpQueue = false
+            state.routeCheckInFlight = false
+            let existingTimer = state.timer
+            state.timer = nil
+            let existingPlayback = state.playback
+            state.playback = nil
+            let startedAt = state.alignmentWaitStartedAt
+            state.alignmentWaitStartedAt = nil
+            state.controller = AudioSyncController()
+            state.coldAnchorWaitStartedAt = nil
+            state.lastEnqueuedEnd = .invalid
+            state.autoSafetyOffsetSeconds = 0
+            state.buffers.removeAll()
+            state.nextSequence = 0
+            return (existingTimer, existingPlayback, startedAt)
         }
+        // Teardown timer and CoreAudio/AVSampleBufferRenderSynchronizer off-lock to prevent priority inversion.
+        timer?.cancel()
+        if let playback {
+            playback.setRate(0, time: .invalid, hostTime: .invalid)
+            playback.flush()
+        }
+        let stopNow = alignmentStartedAt != nil ? hostTime() : 0
         mailbox.mutate(generation) {
+            if let alignmentStartedAt {
+                $0.audioAlignmentWaitMilliseconds = (stopNow - alignmentStartedAt) * 1000
+            }
             $0.audioStatus = AppText("已停止", "Stopped")
             $0.audioRate = 0
         }
@@ -1646,7 +1694,7 @@ final class CaptureAudioMonitor: Sendable {
 /// Event-driven CoreAudio output route and device-parameter observer. All HAL queries run on its dedicated
 /// background queue so real-time audio locks never block on `coreaudiod` IPC.
 private final class CoreAudioOutputObserver: @unchecked Sendable {
-    private let queue = DispatchQueue(label: "com.playglide.audio.route", qos: .utility)
+    private let queue = DispatchQueue(label: "com.playglide.audio.route", qos: .userInitiated)
     private let onChange: @Sendable (Bool) -> Void
     private var active = false
     private var observedDeviceID: AudioObjectID?

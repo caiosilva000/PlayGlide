@@ -78,7 +78,10 @@ final class HybridInterpolator {
             var forward: CVReadOnlyPixelBuffer?
             var forwardFinishedAt: Double?
             var finished = false
-            var waiters: [UUID: CheckedContinuation<MotionFields?, Never>] = [:]
+            typealias Waiter = (
+                continuation: CheckedContinuation<MotionFields?, Never>, timeout: Task<Void, Never>?
+            )
+            var waiters: [UUID: Waiter] = [:]
 
             var currentBest: MotionFields? {
                 guard let backward else { return nil }
@@ -130,7 +133,10 @@ final class HybridInterpolator {
         @discardableResult
         func markFinished() -> MotionFields? {
             let (result, waiters) = state.withLock {
-                state -> (MotionFields?, [CheckedContinuation<MotionFields?, Never>]) in
+                state -> (
+                    MotionFields?,
+                    [(continuation: CheckedContinuation<MotionFields?, Never>, timeout: Task<Void, Never>?)]
+                ) in
                 state.finished = true
                 let result = state.currentBest
                 let waiters = Array(state.waiters.values)
@@ -138,7 +144,10 @@ final class HybridInterpolator {
                 return (result, waiters)
             }
             taskBox.withLock { $0 = nil }
-            for waiter in waiters { waiter.resume(returning: result) }
+            for waiter in waiters {
+                waiter.timeout?.cancel()
+                waiter.continuation.resume(returning: result)
+            }
             return result
         }
 
@@ -165,23 +174,33 @@ final class HybridInterpolator {
             return await withCheckedContinuation { continuation in
                 let registered = state.withLock { state -> (finished: Bool, best: MotionFields?) in
                     if state.finished { return (true, state.currentBest) }
-                    state.waiters[waiterID] = continuation
+                    state.waiters[waiterID] = (continuation, nil)
                     return (false, nil)
                 }
                 if registered.finished {
                     continuation.resume(returning: registered.best)
                     return
                 }
-                Task { [self] in
+                let timeoutTask = Task { [self] in
                     try? await Task.sleep(nanoseconds: timeoutNanos)
+                    guard !Task.isCancelled else { return }
                     let timedOut = self.state.withLock {
                         state -> (CheckedContinuation<MotionFields?, Never>, MotionFields?)? in
                         guard let pending = state.waiters.removeValue(forKey: waiterID) else { return nil }
-                        return (pending, state.currentBest)
+                        return (pending.continuation, state.currentBest)
                     }
                     if let (pending, best) = timedOut {
                         pending.resume(returning: best)
                     }
+                }
+                let alreadyFinished = state.withLock { state -> Bool in
+                    guard var entry = state.waiters[waiterID] else { return true }
+                    entry.timeout = timeoutTask
+                    state.waiters[waiterID] = entry
+                    return false
+                }
+                if alreadyFinished {
+                    timeoutTask.cancel()
                 }
             }
         }
@@ -273,6 +292,18 @@ final class HybridInterpolator {
     /// (`PLAYGLIDE_MOTION_OOB_GUARD=0` opts out for A/B rollback).
     static let motionOOBGuardEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_MOTION_OOB_GUARD"] != "0"
+    /// Enable Metal `.gather()` anti-ringing/bilateral chroma fetches, safe `identityLow` dead-code elimination,
+    /// and 1:1 `previewCatmullRom` bypass (`PLAYGLIDE_SHADER_GATHER_OPT=0` opts out for A/B rollback).
+    static let shaderGatherOptEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_SHADER_GATHER_OPT"] != "0"
+    /// Use `MTLDispatchType.concurrent` compute encoders for disjoint luma/chroma or pair downscales
+    /// (`PLAYGLIDE_CONCURRENT_SHRINK_ENCODER=0` restores serial compute encoding for A/B rollback).
+    static let concurrentShrinkEncoderEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_CONCURRENT_SHRINK_ENCODER"] != "0"
+    /// Pass `.currentBufferWillBeNextReferenceBuffer` on every sequential frame pair per SDK semantics so VT
+    /// caches the current buffer's pyramid from pair 1 onward (`PLAYGLIDE_ME_NEXT_REF_HINT=0` restores legacy gating).
+    static let meNextRefHintEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_ME_NEXT_REF_HINT"] != "0"
 
     let input: VideoSize
     let low: VideoSize
@@ -280,6 +311,7 @@ final class HybridInterpolator {
     let detailMode: DetailMode
     let reusedCompiledPipelines: Bool
     var loadedFromPrecompiledMetallib: Bool { pipelines.loadedFromPrecompiledMetallib }
+    var hasMotionEstimation: Bool { motionSession != nil }
     let session = VTFrameProcessor()
     private let motionSession: VTMotionEstimationSession?
     private let forwardMotionSession: VTMotionEstimationSession?
@@ -308,6 +340,7 @@ final class HybridInterpolator {
     var precomputedMotionPoolExhaustions: Int { motionDetailPool?.exhaustionFallbacks ?? 0 }
     var precomputedMotionInUseCount: Int { motionDetailPool?.inUseCount ?? 0 }
     private let cache: CVMetalTextureCache
+    private var textureCacheFlushCounter = 0
     private let transfer: VTPixelTransferSession
     private let sourceFormat: OSType
     private let sourceRequirements: [String: any Sendable]
@@ -371,6 +404,8 @@ final class HybridInterpolator {
     var mvGridAlignOverride: Bool?
     var hudStrokePriorityOverride: Bool?
     var motionOOBGuardOverride: Bool?
+    var shaderGatherOptOverride: Bool?
+    var meNextRefHintOverride: Bool?
 
     /// Queries VideoToolbox low-latency interpolation dimension limits on macOS 27+, falling back to macOS 26's
     /// 1080p / 360p bounds when running on macOS 26 or compiling with the Xcode 26 SDK.
@@ -483,9 +518,11 @@ final class HybridInterpolator {
 
     init(
         size: VideoSize, low requested: VideoSize? = nil, multiplier: Int = 2, detailMode: DetailMode = .configured,
-        bidirectionalMotion: Bool = ProcessInfo.processInfo.environment["PLAYGLIDE_HYBRID_BIDIR"] != "0"
+        bidirectionalMotion: Bool = ProcessInfo.processInfo.environment["PLAYGLIDE_HYBRID_BIDIR"] != "0",
+        enablesMotionEstimation: Bool? = nil
     ) throws {
         let clampedMultiplier = (multiplier == 3 || multiplier == 4) ? multiplier : 2
+        let motionEnabled = enablesMotionEstimation ?? detailMode.usesMotion
         guard let low = requested ?? Self.lowSize(for: size),
             let configuration = VTLowLatencyFrameInterpolationConfiguration(
                 frameWidth: low.width, frameHeight: low.height,
@@ -526,7 +563,7 @@ final class HybridInterpolator {
         self.forwardMotionSize = forwardMotionSize
         self.selectSize = selectSize
         let lazyResources = Self.lazyResourcesEnabled
-        if detailMode.usesMotion {
+        if motionEnabled {
             motionSession = try? VTMotionEstimationSession(
                 width: UInt32(motionSize.width), height: UInt32(motionSize.height),
                 motionVectorSize: .blockSize16x16, useMultiPassSearch: true)
@@ -577,7 +614,7 @@ final class HybridInterpolator {
             size == low
             ? nil : try PixelBufferPool(size: low, format: format, requirements: sourceRequirements)
         motionSourcePool =
-            upgradedLowMotion && detailMode.usesMotion
+            upgradedLowMotion && motionEnabled
             ? try PixelBufferPool(
                 size: motionSize, format: format, requirements: motionSession?.sourcePixelBufferAttributes ?? [:])
             : nil
@@ -602,27 +639,7 @@ final class HybridInterpolator {
     private static func mergePixelBufferRequirements(
         _ base: [String: any Sendable], with extra: [String: any Sendable]?
     ) -> [String: any Sendable] {
-        guard let extra else { return base }
-        var merged = base
-        let alignmentKeys: Set<String> = [
-            kCVPixelBufferBytesPerRowAlignmentKey as String,
-            kCVPixelBufferPlaneAlignmentKey as String,
-            kCVPixelBufferExtendedPixelsLeftKey as String,
-            kCVPixelBufferExtendedPixelsTopKey as String,
-            kCVPixelBufferExtendedPixelsRightKey as String,
-            kCVPixelBufferExtendedPixelsBottomKey as String,
-        ]
-        for (key, value) in extra {
-            if alignmentKeys.contains(key),
-                let lhs = (merged[key] as? NSNumber)?.intValue,
-                let rhs = (value as? NSNumber)?.intValue
-            {
-                merged[key] = max(lhs, rhs)
-            } else if merged[key] == nil {
-                merged[key] = value
-            }
-        }
-        return merged
+        PixelBufferPool.mergeRequirementDictionaries(base, with: extra)
     }
 
     private static func rowAlignmentRequirement(in attributes: [String: any Sendable]) -> Int {
@@ -816,7 +833,9 @@ final class HybridInterpolator {
                 let luma = try texture(destination, format: .r8Unorm, size: low, usage: .shaderWrite)
                 let half = VideoSize(width: low.width / 2, height: low.height / 2)
                 let lowChroma = try texture(destination, format: .rg8Unorm, size: half, plane: 1, usage: .shaderWrite)
-                guard let command = queue.makeCommandBuffer(), let encoder = command.makeComputeCommandEncoder(),
+                guard let command = queue.makeCommandBuffer(),
+                    let encoder = command.makeComputeCommandEncoder(
+                        dispatchType: Self.concurrentShrinkEncoderEnabled ? .concurrent : .serial),
                     let lumaTexture = CVMetalTextureGetTexture(luma),
                     let chromaTexture = CVMetalTextureGetTexture(lowChroma)
                 else {
@@ -841,6 +860,7 @@ final class HybridInterpolator {
                     command.commit()
                     command.waitUntilCompleted()
                 }
+                flushTextureCacheIfDue()
                 if let error = command.error { throw error }
                 guard command.status == .completed else {
                     throw PipelineError(AppText("混合插帧缩图没有完成", "Hybrid interpolation downscaling did not complete."))
@@ -856,7 +876,9 @@ final class HybridInterpolator {
                 let luma = try texture(destination, format: .r8Unorm, size: low, usage: .shaderWrite)
                 let half = VideoSize(width: low.width / 2, height: low.height / 2)
                 let lowChroma = try texture(destination, format: .rg8Unorm, size: half, plane: 1, usage: .shaderWrite)
-                guard let command = queue.makeCommandBuffer(), let encoder = command.makeComputeCommandEncoder(),
+                guard let command = queue.makeCommandBuffer(),
+                    let encoder = command.makeComputeCommandEncoder(
+                        dispatchType: Self.concurrentShrinkEncoderEnabled ? .concurrent : .serial),
                     let lumaTexture = CVMetalTextureGetTexture(luma),
                     let chromaTexture = CVMetalTextureGetTexture(lowChroma)
                 else {
@@ -881,6 +903,7 @@ final class HybridInterpolator {
                     command.commit()
                     command.waitUntilCompleted()
                 }
+                flushTextureCacheIfDue()
                 if let error = command.error { throw error }
                 guard command.status == .completed else {
                     throw PipelineError(AppText("混合插帧缩图没有完成", "Hybrid interpolation downscaling did not complete."))
@@ -890,7 +913,11 @@ final class HybridInterpolator {
             var status = noErr
             frame.pixelBuffer.withUnsafeBuffer { source in
                 output.withUnsafeBuffer { destination in
-                    PixelConverter.attach709(to: destination)
+                    if PixelConverter.isHDR10PQ(source) {
+                        PixelConverter.attachHDR10PQ(to: destination)
+                    } else {
+                        PixelConverter.attach709(to: destination)
+                    }
                     status = VTPixelTransferSessionTransferImage(transfer, from: source, to: destination)
                 }
             }
@@ -980,11 +1007,13 @@ final class HybridInterpolator {
         let priorHandle = activeMotionHandle.flatMap { $0.isFinished ? nil : $0 }
         let refAID = refA.withUnsafeBuffer { ObjectIdentifier($0) }
         let refBID = refB.withUnsafeBuffer { ObjectIdentifier($0) }
+        let useNextRefHint = meNextRefHintOverride ?? Self.meNextRefHintEnabled
         let continuousReference = priorHandle == nil && lastMotionCurrentBufferID == refAID
         lastMotionCurrentBufferID = refBID
-        lastMotionUsedReferenceHint = continuousReference
+        let passNextRefHint = useNextRefHint ? true : continuousReference
+        lastMotionUsedReferenceHint = passNextRefHint
         let backwardFlags: VTMotionEstimationSession.FrameFlags =
-            continuousReference ? .currentBufferWillBeNextReferenceBuffer : []
+            passNextRefHint ? .currentBufferWillBeNextReferenceBuffer : []
         let capturedEpochBox = motionEpochBox
         let capturedEpoch = motionEpochBox.current()
         motionPairCounter &+= 1
@@ -1146,6 +1175,7 @@ final class HybridInterpolator {
         let retained = RetainedMotionInputs(retainedList)
         command.addCompletedHandler { _ in withExtendedLifetime(retained) {} }
         command.commit()
+        flushTextureCacheIfDue()
         return token
     }
 
@@ -1274,6 +1304,7 @@ final class HybridInterpolator {
                 let mvGridAlign = mvGridAlignOverride ?? Self.mvGridAlignEnabled
                 let hudStrokePriority = hudStrokePriorityOverride ?? Self.hudStrokePriorityEnabled
                 let motionOOBGuard = motionOOBGuardOverride ?? Self.motionOOBGuardEnabled
+                let shaderGatherOpt = shaderGatherOptOverride ?? Self.shaderGatherOptEnabled
                 let identityLow =
                     (identityHybridSitingFixOverride ?? Self.identityHybridSitingFixEnabled) && input == low
                 let resolvedReferencePQ =
@@ -1290,7 +1321,8 @@ final class HybridInterpolator {
                     Float(
                         hdrBits | (hudDehalo ? 4 : 0) | (stabilizesSpatialDetail ? 8 : 0)
                             | (iconEnvelope ? 16 : 0) | (adaptiveCAS ? 32 : 0) | (identityLow ? 64 : 0)
-                            | (hudStrokePriority ? 128 : 0) | (motionOOBGuard ? 256 : 0)))
+                            | (hudStrokePriority ? 128 : 0) | (motionOOBGuard ? 256 : 0)
+                            | (shaderGatherOpt ? 512 : 0)))
                 var motionParams = SIMD4<Float>(
                     1 / Float(motionSize.width), 1 / Float(motionSize.height),
                     Float(motionSize.width) / Float(forwardMotionSize.width),
@@ -1397,6 +1429,7 @@ final class HybridInterpolator {
                     command.commit()
                     command.waitUntilCompleted()
                 }
+                flushTextureCacheIfDue()
                 if let error = command.error { throw error }
                 guard command.status == .completed else {
                     throw PipelineError(AppText("混合插帧GPU没有完成", "GPU hybrid interpolation did not complete."))
@@ -1474,6 +1507,15 @@ final class HybridInterpolator {
             let result, CVMetalTextureGetTexture(result) != nil
         else { throw PipelineError(AppText("无法映射混合插帧纹理", "Could not map the hybrid interpolation textures.")) }
         return result
+    }
+
+    private func flushTextureCacheIfDue() {
+        guard PreviewImageRenderer.periodicTextureCacheFlushEnabled else { return }
+        textureCacheFlushCounter &+= 1
+        if textureCacheFlushCounter >= 60 {
+            textureCacheFlushCounter = 0
+            CVMetalTextureCacheFlush(cache, 0)
+        }
     }
 
     /// Halves a 420v Rec.709 surface on the CPU using SIMD halving adds (ARM64 urhadd/uhadd), matching

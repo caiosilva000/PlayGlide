@@ -17,6 +17,82 @@ final class PixelBufferPool {
     let format: OSType
     let allocationThreshold: Int
 
+    /// Deep-merges CoreVideo pixel buffer attribute dictionaries via `CVPixelBufferCreateResolvedAttributesDictionary`
+    /// so nested `kCVPixelBufferIOSurfacePropertiesKey` entries from VideoToolbox configurations are preserved.
+    static func resolveAttributes(
+        size: VideoSize, format: OSType, requirements: [String: any Sendable] = [:]
+    ) -> [String: any Sendable] {
+        var base = requirements
+        base.removeValue(forKey: kCVPixelBufferWidthKey as String)
+        base.removeValue(forKey: kCVPixelBufferHeightKey as String)
+        base.removeValue(forKey: kCVPixelBufferPixelFormatTypeKey as String)
+        let required: [String: Any] = [
+            kCVPixelBufferWidthKey as String: size.width,
+            kCVPixelBufferHeightKey as String: size.height,
+            kCVPixelBufferPixelFormatTypeKey as String: format,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any](),
+            kCVPixelBufferMetalCompatibilityKey as String: true,
+        ]
+        let inputs: [CFDictionary] =
+            base.isEmpty
+            ? [required as CFDictionary]
+            : [base as CFDictionary, required as CFDictionary]
+        var resolved: CFDictionary?
+        let status = CVPixelBufferCreateResolvedAttributesDictionary(
+            kCFAllocatorDefault, inputs as CFArray, &resolved)
+        if status == kCVReturnSuccess, let resolvedDict = resolved as? [String: Any],
+            let converted = sendableDictionary(resolvedDict)
+        {
+            return converted
+        }
+        var fallback = base
+        fallback[kCVPixelBufferWidthKey as String] = size.width
+        fallback[kCVPixelBufferHeightKey as String] = size.height
+        fallback[kCVPixelBufferPixelFormatTypeKey as String] = format
+        if fallback[kCVPixelBufferIOSurfacePropertiesKey as String] == nil {
+            fallback[kCVPixelBufferIOSurfacePropertiesKey as String] = [String: String]()
+        }
+        fallback[kCVPixelBufferMetalCompatibilityKey as String] = true
+        return fallback
+    }
+
+    static func mergeRequirementDictionaries(
+        _ base: [String: any Sendable], with extra: [String: any Sendable]?
+    ) -> [String: any Sendable] {
+        guard let extra, !extra.isEmpty else { return base }
+        var resolved: CFDictionary?
+        let status = CVPixelBufferCreateResolvedAttributesDictionary(
+            kCFAllocatorDefault, [base as CFDictionary, extra as CFDictionary] as CFArray, &resolved)
+        if status == kCVReturnSuccess, let resolvedDict = resolved as? [String: Any],
+            let converted = sendableDictionary(resolvedDict)
+        {
+            return converted
+        }
+        return base
+    }
+
+    private static func sendableValue(_ value: Any) -> (any Sendable)? {
+        switch value {
+        case let v as NSNumber: return v
+        case let v as String: return v
+        case let v as Data: return v
+        case let v as [String: Any]: return sendableDictionary(v)
+        case let v as [Any]:
+            let mapped = v.compactMap { sendableValue($0) }
+            return mapped.count == v.count ? mapped : nil
+        default: return nil
+        }
+    }
+
+    private static func sendableDictionary(_ dict: [String: Any]) -> [String: any Sendable]? {
+        var out: [String: any Sendable] = [:]
+        out.reserveCapacity(dict.count)
+        for (k, v) in dict {
+            if let sv = sendableValue(v) { out[k] = sv }
+        }
+        return out
+    }
+
     init(
         size: VideoSize, format: OSType, requirements: [String: any Sendable] = [:],
         allocationThreshold: Int = PixelBufferPool.defaultAllocationThreshold,
@@ -25,12 +101,7 @@ final class PixelBufferPool {
         self.size = size
         self.format = format
         self.allocationThreshold = max(1, allocationThreshold)
-        var attributes = requirements
-        attributes[kCVPixelBufferWidthKey as String] = size.width
-        attributes[kCVPixelBufferHeightKey as String] = size.height
-        attributes[kCVPixelBufferPixelFormatTypeKey as String] = format
-        attributes[kCVPixelBufferIOSurfacePropertiesKey as String] = [String: String]()
-        attributes[kCVPixelBufferMetalCompatibilityKey as String] = true
+        let attributes = Self.resolveAttributes(size: size, format: format, requirements: requirements)
         guard let creation = CVPixelBufferCreationAttributes(CVPixelBufferAttributes(rawAttributes: attributes)) else {
             throw PipelineError(AppText("像素缓冲属性无效", "Invalid pixel buffer attributes."))
         }
