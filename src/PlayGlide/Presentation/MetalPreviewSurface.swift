@@ -217,7 +217,6 @@ final class PreviewImageRenderer {
     var strictFBConsistencyOverride: Bool?
     var identityHybridSitingFixOverride: Bool?
     var mvGridAlignOverride: Bool?
-    var hudStrokePriorityOverride: Bool?
     var motionOOBGuardOverride: Bool?
     var full2LSBDitherOverride: Bool?
     var shaderGatherOptOverride: Bool?
@@ -1019,14 +1018,12 @@ final class PreviewImageRenderer {
                     let hudDehalo = hudDehaloOverride ?? HybridInterpolator.hudDehaloEnabled
                     let strictFB = strictFBConsistencyOverride ?? HybridInterpolator.strictFBConsistencyEnabled
                     let mvGridAlign = mvGridAlignOverride ?? HybridInterpolator.mvGridAlignEnabled
-                    let hudStrokePriority = hudStrokePriorityOverride ?? HybridInterpolator.hudStrokePriorityEnabled
                     let motionOOBGuard = motionOOBGuardOverride ?? HybridInterpolator.motionOOBGuardEnabled
                     let motionFlags =
                         hdrBits | (hudDehalo ? 8 : 0)
                         | (HybridInterpolator.shaderSafeFiniteEnabled ? 16 : 0)
                         | (strictFB ? 32 : 0)
                         | (mvGridAlign ? 64 : 0)
-                        | (hudStrokePriority ? 128 : 0)
                         | (motionOOBGuard ? 256 : 0)
                     var weights = SIMD4<Float>(
                         recipe.phase, recipe.restoresStaticPixels ? 1 : 0, recipe.sharpenStrength,
@@ -1102,7 +1099,6 @@ final class PreviewImageRenderer {
         let postFlags: Float = Float(
             (bilateralChroma ? 1 : 0) | (hdr10Deband ? 2 : 0) | (preDetailHDRDeband ? 4 : 0)
                 | (full2LSBDither ? 8 : 0) | (shaderGatherOpt ? 16 : 0))
-        let hudStrokePriority = hudStrokePriorityOverride ?? HybridInterpolator.hudStrokePriorityEnabled
         let motionOOBGuard = motionOOBGuardOverride ?? HybridInterpolator.motionOOBGuardEnabled
         let identityLow =
             (identityHybridSitingFixOverride ?? HybridInterpolator.identityHybridSitingFixEnabled)
@@ -1110,7 +1106,7 @@ final class PreviewImageRenderer {
         let qualityFlags =
             (Self.hybridEdgeRefineEnabled ? 1 : 0) | (hudDehalo ? 4 : 0)
             | (stabilizesSpatialDetail ? 8 : 0) | (iconEnvelope ? 16 : 0) | (adaptiveCAS ? 32 : 0)
-            | (identityLow ? 64 : 0) | (hudStrokePriority ? 128 : 0) | (motionOOBGuard ? 256 : 0)
+            | (identityLow ? 64 : 0) | (motionOOBGuard ? 256 : 0)
             | (shaderGatherOpt ? 512 : 0)
         var uniforms = HybridPreviewUniforms(
             primary: primaryUniforms,

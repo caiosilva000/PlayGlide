@@ -283,11 +283,6 @@ final class HybridInterpolator {
     /// (`PLAYGLIDE_MV_GRID_ALIGN=0` restores legacy unscaled UV lookup for A/B rollback).
     static let mvGridAlignEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_MV_GRID_ALIGN"] != "0"
-    /// Use a 0.5-texel 3×3 tent kernel in linear normalized YCbCr for low-frequency static checks and allow
-    /// high-contrast static HUD strokes to take priority over borrowed background motion vectors
-    /// (`PLAYGLIDE_HUD_STROKE_PRIORITY=0` restores legacy behavior for A/B rollback).
-    static let hudStrokePriorityEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_HUD_STROKE_PRIORITY"] != "0"
     /// Zero out-of-bounds motion-warped UV samples and clamp CAS/RCAS taps to the active source rect
     /// (`PLAYGLIDE_MOTION_OOB_GUARD=0` opts out for A/B rollback).
     static let motionOOBGuardEnabled =
@@ -402,7 +397,6 @@ final class HybridInterpolator {
     var identityHybridSitingFixOverride: Bool?
     var hdr10ReferencePQOverride: Bool?
     var mvGridAlignOverride: Bool?
-    var hudStrokePriorityOverride: Bool?
     var motionOOBGuardOverride: Bool?
     var shaderGatherOptOverride: Bool?
     var meNextRefHintOverride: Bool?
@@ -1139,11 +1133,10 @@ final class HybridInterpolator {
         let hudDehalo = hudDehaloOverride ?? Self.hudDehaloEnabled
         let strictFB = strictFBConsistencyOverride ?? Self.strictFBConsistencyEnabled
         let mvGridAlign = mvGridAlignOverride ?? Self.mvGridAlignEnabled
-        let hudStrokePriority = hudStrokePriorityOverride ?? Self.hudStrokePriorityEnabled
         let motionOOBGuard = motionOOBGuardOverride ?? Self.motionOOBGuardEnabled
         let motionFlags =
             hdrBits | (hudDehalo ? 8 : 0) | (Self.shaderSafeFiniteEnabled ? 16 : 0) | (strictFB ? 32 : 0)
-            | (mvGridAlign ? 64 : 0) | (hudStrokePriority ? 128 : 0) | (motionOOBGuard ? 256 : 0)
+            | (mvGridAlign ? 64 : 0) | (motionOOBGuard ? 256 : 0)
         var weights = SIMD4<Float>(
             phase, restoresStaticPixels ? 1 : 0, sharpenStrength ?? detailMode.sharpenStrength,
             Float(motionSize.width))
@@ -1302,7 +1295,6 @@ final class HybridInterpolator {
                 let adaptiveCAS = adaptiveCASOverride ?? Self.adaptiveCASEnabled
                 let strictFB = strictFBConsistencyOverride ?? Self.strictFBConsistencyEnabled
                 let mvGridAlign = mvGridAlignOverride ?? Self.mvGridAlignEnabled
-                let hudStrokePriority = hudStrokePriorityOverride ?? Self.hudStrokePriorityEnabled
                 let motionOOBGuard = motionOOBGuardOverride ?? Self.motionOOBGuardEnabled
                 let shaderGatherOpt = shaderGatherOptOverride ?? Self.shaderGatherOptEnabled
                 let identityLow =
@@ -1314,15 +1306,14 @@ final class HybridInterpolator {
                     ? PreviewImageRenderer.hdr10ShaderModeBits(referencePQ: resolvedReferencePQ) : 0
                 let motionFlags =
                     hdrBits | (hudDehalo ? 8 : 0) | (Self.shaderSafeFiniteEnabled ? 16 : 0) | (strictFB ? 32 : 0)
-                    | (mvGridAlign ? 64 : 0) | (hudStrokePriority ? 128 : 0) | (motionOOBGuard ? 256 : 0)
+                    | (mvGridAlign ? 64 : 0) | (motionOOBGuard ? 256 : 0)
                 var weights = SIMD4<Float>(
                     phase, restoresStaticPixels ? 1 : 0,
                     sharpenStrength ?? detailMode.sharpenStrength,
                     Float(
                         hdrBits | (hudDehalo ? 4 : 0) | (stabilizesSpatialDetail ? 8 : 0)
                             | (iconEnvelope ? 16 : 0) | (adaptiveCAS ? 32 : 0) | (identityLow ? 64 : 0)
-                            | (hudStrokePriority ? 128 : 0) | (motionOOBGuard ? 256 : 0)
-                            | (shaderGatherOpt ? 512 : 0)))
+                            | (motionOOBGuard ? 256 : 0) | (shaderGatherOpt ? 512 : 0)))
                 var motionParams = SIMD4<Float>(
                     1 / Float(motionSize.width), 1 / Float(motionSize.height),
                     Float(motionSize.width) / Float(forwardMotionSize.width),

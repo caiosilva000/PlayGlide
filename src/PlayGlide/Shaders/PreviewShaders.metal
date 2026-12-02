@@ -468,42 +468,6 @@ static inline half3 previewLowBlur(
     half2 cbcr = fma(chroma.sample(previewSampler, uv).rg, half(255.0 / 224.0), half(-128.0 / 224.0));
     return decodeYCbCr(previewNv12Luma(y), cbcr, hdrMode);
 }
-static inline bool previewIsLowFrequencyStatic(
-    texture2d<half, access::sample> lowA, texture2d<half, access::sample> lowAChroma,
-    texture2d<half, access::sample> lowB, texture2d<half, access::sample> lowBChroma,
-    float2 uv, uint hdrMode, bool hudStrokePriority
-) {
-    if (!hudStrokePriority) {
-        half3 la = previewLowBlur(lowA, lowAChroma, uv, hdrMode);
-        half3 lb = previewLowBlur(lowB, lowBChroma, uv, hdrMode);
-        return length(la - lb) < half(0.012);
-    }
-    float2 step = 0.5f / float2(lowA.get_width(), lowA.get_height());
-    half yA = (lowA.sample(previewSampler, uv + float2(-step.x, -step.y)).r
-             + lowA.sample(previewSampler, uv + float2(step.x, -step.y)).r
-             + lowA.sample(previewSampler, uv + float2(-step.x, step.y)).r
-             + lowA.sample(previewSampler, uv + float2(step.x, step.y)).r) * half(0.25);
-    half yB = (lowB.sample(previewSampler, uv + float2(-step.x, -step.y)).r
-             + lowB.sample(previewSampler, uv + float2(step.x, -step.y)).r
-             + lowB.sample(previewSampler, uv + float2(-step.x, step.y)).r
-             + lowB.sample(previewSampler, uv + float2(step.x, step.y)).r) * half(0.25);
-    half dY = (yA - yB) * half(255.0 / 219.0);
-    half2 dCbCr = (lowAChroma.sample(previewSampler, uv).rg - lowBChroma.sample(previewSampler, uv).rg)
-        * half(255.0 / 224.0);
-    half3 diffRGB;
-    if (hdrMode >= 1u) {
-        diffRGB = half3(
-            fma(half(1.4746), dCbCr.y, dY),
-            fma(half(-0.5713531), dCbCr.y, fma(half(-0.1645531), dCbCr.x, dY)),
-            fma(half(1.8814), dCbCr.x, dY));
-    } else {
-        diffRGB = half3(
-            fma(half(1.5748), dCbCr.y, dY),
-            fma(half(-0.468124), dCbCr.y, fma(half(-0.187324), dCbCr.x, dY)),
-            fma(half(1.8556), dCbCr.x, dY));
-    }
-    return length(diffRGB) < half(0.012);
-}
 // Local 3x3 envelope breakout with low-contrast background gating: keeps static fine text at staticW == 1.0
 // while preserving fast-moving midpoint icons gliding over smooth static backgrounds.
 static inline half previewIconEnvelopeRelease(
@@ -654,10 +618,13 @@ kernel void previewSelectMotion(
     bool safeFinite = (motionFlags & 16u) != 0u;
     bool strictFB = (motionFlags & 32u) != 0u;
     bool mvGridAlign = (motionFlags & 64u) != 0u;
-    bool hudStrokePriority = (motionFlags & 128u) != 0u;
     bool motionOOBGuard = (motionFlags & 256u) != 0u;
-    bool lowStatic = weights.y > 0.5f
-        && previewIsLowFrequencyStatic(lowA, lowAChroma, lowB, lowBChroma, uv, hdrMode, hudStrokePriority);
+    bool lowStatic = false;
+    if (weights.y > 0.5f) {
+        half3 la = previewLowBlur(lowA, lowAChroma, uv, hdrMode);
+        half3 lb = previewLowBlur(lowB, lowBChroma, uv, hdrMode);
+        lowStatic = length(la - lb) < half(0.012);
+    }
     float fwdScale = motionScale.z;
     float2 gridSize = float2(motion.get_width(), motion.get_height());
     float2 gridStep = 1.0f / gridSize;
@@ -947,7 +914,6 @@ fragment half4 previewHybridFragment(
     bool iconEnvelope = (qualityFlags & 16u) != 0u;
     bool adaptiveCAS = (qualityFlags & 32u) != 0u;
     bool identityLow = (qualityFlags & 64u) != 0u;
-    bool hudStrokePriority = (qualityFlags & 128u) != 0u;
     bool motionOOBGuard = (qualityFlags & 256u) != 0u;
     bool shaderGatherOpt = (qualityFlags & 512u) != 0u;
     half4 md = half4(0.0);
@@ -957,8 +923,9 @@ fragment half4 previewHybridFragment(
         lowStatic = md.z >= half(1.5);
         if (lowStatic) md.z -= half(2.0);
     } else if (u.weights.y > 0.5f) {
-        lowStatic = previewIsLowFrequencyStatic(
-            lowATex, lowAChroma, lowBTex, lowBChroma, uv, hdrMode, hudStrokePriority);
+        half3 la = previewLowBlur(lowATex, lowAChroma, uv, hdrMode);
+        half3 lb = previewLowBlur(lowBTex, lowBChroma, uv, hdrMode);
+        lowStatic = length(la - lb) < half(0.012);
     }
     float t = u.weights.x;
     half tHalf = half(t);
@@ -1215,12 +1182,11 @@ fragment half4 previewHybridFragment(
             }
         }
     }
-    if (hudDehalo && !lowStatic && u.weights.y > 0.5f && (!appliedMotion || hudStrokePriority)) {
+    if (hudDehalo && !lowStatic && !appliedMotion && u.weights.y > 0.5f) {
         half syA = aTex.sample(previewSampler, uv).r;
         half syB = bTex.sample(previewSampler, uv).r;
         half dSY = abs(syA - syB) * half(255.0 / 219.0);
-        half lumaLimit = appliedMotion ? half(0.008) : half(0.012);
-        if (dSY < lumaLimit) {
+        if (dSY < half(0.012)) {
             half lowAY = saturate(previewNv12Luma(lowATex.sample(previewSampler, uv).r));
             half lowBY = saturate(previewNv12Luma(lowBTex.sample(previewSampler, uv).r));
             half midDev = max(half(0.0), max(min(lowAY, lowBY) - midY, midY - max(lowAY, lowBY)));
@@ -1229,36 +1195,15 @@ fragment half4 previewHybridFragment(
             sampleStaticPlane(aTex, aChroma, uv, u.offsets.xy, src, windowAA, false, stYA, stCA);
             sampleStaticPlane(bTex, bChroma, uv, u.offsets.zw, src, windowAA, false, stYB, stCB);
             half dSC = length((stCA - stCB) * half(255.0 / 224.0));
-            half strokeW;
-            if (appliedMotion) {
-                half fullY = saturate(previewNv12Luma(syA));
-                float2 lowStep = 1.0f / float2(lowATex.get_width(), lowATex.get_height());
-                half la0 = saturate(previewNv12Luma(lowATex.sample(previewSampler, uv + float2(-lowStep.x, 0.0f)).r));
-                half la1 = saturate(previewNv12Luma(lowATex.sample(previewSampler, uv + float2( lowStep.x, 0.0f)).r));
-                half la2 = saturate(previewNv12Luma(lowATex.sample(previewSampler, uv + float2(0.0f, -lowStep.y)).r));
-                half la3 = saturate(previewNv12Luma(lowATex.sample(previewSampler, uv + float2(0.0f,  lowStep.y)).r));
-                half lb0 = saturate(previewNv12Luma(lowBTex.sample(previewSampler, uv + float2(-lowStep.x, 0.0f)).r));
-                half lb1 = saturate(previewNv12Luma(lowBTex.sample(previewSampler, uv + float2( lowStep.x, 0.0f)).r));
-                half lb2 = saturate(previewNv12Luma(lowBTex.sample(previewSampler, uv + float2(0.0f, -lowStep.y)).r));
-                half lb3 = saturate(previewNv12Luma(lowBTex.sample(previewSampler, uv + float2(0.0f,  lowStep.y)).r));
-                half cA = max(fullY - min(min(la0, la1), min(la2, la3)), max(max(la0, la1), max(la2, la3)) - fullY);
-                half cB = max(fullY - min(min(lb0, lb1), min(lb2, lb3)), max(max(lb0, lb1), max(lb2, lb3)) - fullY);
-                half strokeContrast = min(cA, cB);
-                strokeW = (half(1.0) - smoothstep(half(0.004), half(0.008), dSY))
-                    * (half(1.0) - smoothstep(half(0.008), half(0.015), dSC))
-                    * smoothstep(half(0.15), half(0.30), strokeContrast);
-            } else {
-                strokeW = (half(1.0) - smoothstep(half(0.005), half(0.012), dSY))
-                    * (half(1.0) - smoothstep(half(0.012), half(0.024), dSC))
-                    * (half(1.0) - smoothstep(half(0.025), half(0.065), midDev));
-            }
+            half strokeW = (half(1.0) - smoothstep(half(0.005), half(0.012), dSY))
+                * (half(1.0) - smoothstep(half(0.012), half(0.024), dSC))
+                * (half(1.0) - smoothstep(half(0.025), half(0.065), midDev));
             if (strokeW > half(0.01)) {
                 yA = stYA;
                 yB = stYB;
                 caUV = stCA;
                 cbUV = stCB;
                 staticW = max(staticW, strokeW);
-                if (appliedMotion) { alignedWeight *= half(1.0) - strokeW; }
             }
         }
     }
