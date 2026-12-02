@@ -153,6 +153,10 @@ final class PreviewImageRenderer {
     /// (`PLAYGLIDE_PRE_DETAIL_HDR_DEBAND=0` restores legacy post-RCAS `lowMidTex` debanding for A/B rollback).
     static let preDetailHDRDebandEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_PRE_DETAIL_HDR_DEBAND"] != "0"
+    /// Opt-in full 2-LSB peak-to-peak (`[-1, +1]` LSB) TPDF dither calibration for OLED shadow verification
+    /// (`PLAYGLIDE_TPDF_FULL_2LSB=1`; default OFF keeps `[-0.5, +0.5]` LSB).
+    static let full2LSBDitherEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_TPDF_FULL_2LSB"] == "1"
 
     private let device: any MTLDevice
     private let context: CIContext
@@ -205,6 +209,10 @@ final class PreviewImageRenderer {
     var preDetailHDRDebandOverride: Bool?
     var strictFBConsistencyOverride: Bool?
     var identityHybridSitingFixOverride: Bool?
+    var mvGridAlignOverride: Bool?
+    var hudStrokePriorityOverride: Bool?
+    var motionOOBGuardOverride: Bool?
+    var full2LSBDitherOverride: Bool?
     private var resolvedReferencePQ: Bool { hdr10ReferencePQOverride ?? Self.hdr10ReferencePQEnabled }
     /// The frame whose MetalFX output is still in the upscaler's output texture.
     private var spatialKey: Key?
@@ -773,8 +781,10 @@ final class PreviewImageRenderer {
         let bilateralChroma = bilateralChromaOverride ?? Self.bilateralChromaEnabled
         let hdr10Deband = !suppressDeband && (hdr10DebandOverride ?? Self.hdr10DebandEnabled)
         let preDetailHDRDeband = preDetailHDRDebandOverride ?? Self.preDetailHDRDebandEnabled
+        let full2LSBDither = full2LSBDitherOverride ?? Self.full2LSBDitherEnabled
         let postFlags: Float = Float(
-            (bilateralChroma ? 1 : 0) | (hdr10Deband ? 2 : 0) | (preDetailHDRDeband ? 4 : 0))
+            (bilateralChroma ? 1 : 0) | (hdr10Deband ? 2 : 0) | (preDetailHDRDeband ? 4 : 0)
+                | (full2LSBDither ? 8 : 0))
         var uniforms = PreviewUniforms(
             primary: primaryUniforms, original: originalUniforms,
             split: SIMD4<Float>(compare ? 1 : 0, floor(Float(destination.width) * 0.5), ditherScale, 0),
@@ -976,10 +986,16 @@ final class PreviewImageRenderer {
                     let hdrBits = recipe.isHDR10PQ ? Self.hdr10ShaderModeBits(referencePQ: resolvedReferencePQ) : 0
                     let hudDehalo = hudDehaloOverride ?? HybridInterpolator.hudDehaloEnabled
                     let strictFB = strictFBConsistencyOverride ?? HybridInterpolator.strictFBConsistencyEnabled
+                    let mvGridAlign = mvGridAlignOverride ?? HybridInterpolator.mvGridAlignEnabled
+                    let hudStrokePriority = hudStrokePriorityOverride ?? HybridInterpolator.hudStrokePriorityEnabled
+                    let motionOOBGuard = motionOOBGuardOverride ?? HybridInterpolator.motionOOBGuardEnabled
                     let motionFlags =
                         hdrBits | (hudDehalo ? 8 : 0)
                         | (HybridInterpolator.shaderSafeFiniteEnabled ? 16 : 0)
                         | (strictFB ? 32 : 0)
+                        | (mvGridAlign ? 64 : 0)
+                        | (hudStrokePriority ? 128 : 0)
+                        | (motionOOBGuard ? 256 : 0)
                     var weights = SIMD4<Float>(
                         recipe.phase, recipe.restoresStaticPixels ? 1 : 0, recipe.sharpenStrength,
                         Float(recipe.motionSize.width))
@@ -1049,15 +1065,19 @@ final class PreviewImageRenderer {
         let bilateralChroma = bilateralChromaOverride ?? Self.bilateralChromaEnabled
         let hdr10Deband = !suppressDeband && (hdr10DebandOverride ?? Self.hdr10DebandEnabled)
         let preDetailHDRDeband = preDetailHDRDebandOverride ?? Self.preDetailHDRDebandEnabled
+        let full2LSBDither = full2LSBDitherOverride ?? Self.full2LSBDitherEnabled
         let postFlags: Float = Float(
-            (bilateralChroma ? 1 : 0) | (hdr10Deband ? 2 : 0) | (preDetailHDRDeband ? 4 : 0))
+            (bilateralChroma ? 1 : 0) | (hdr10Deband ? 2 : 0) | (preDetailHDRDeband ? 4 : 0)
+                | (full2LSBDither ? 8 : 0))
+        let hudStrokePriority = hudStrokePriorityOverride ?? HybridInterpolator.hudStrokePriorityEnabled
+        let motionOOBGuard = motionOOBGuardOverride ?? HybridInterpolator.motionOOBGuardEnabled
         let identityLow =
             (identityHybridSitingFixOverride ?? HybridInterpolator.identityHybridSitingFixEnabled)
             && recipe.lowSize == recipe.inputSize
         let qualityFlags =
             (Self.hybridEdgeRefineEnabled ? 1 : 0) | (hudDehalo ? 4 : 0)
             | (stabilizesSpatialDetail ? 8 : 0) | (iconEnvelope ? 16 : 0) | (adaptiveCAS ? 32 : 0)
-            | (identityLow ? 64 : 0)
+            | (identityLow ? 64 : 0) | (hudStrokePriority ? 128 : 0) | (motionOOBGuard ? 256 : 0)
         var uniforms = HybridPreviewUniforms(
             primary: primaryUniforms,
             split: SIMD4<Float>(

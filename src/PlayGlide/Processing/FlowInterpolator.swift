@@ -102,9 +102,15 @@ final class FlowInterpolator {
     /// (`PLAYGLIDE_FLOW_HDR_PASSTHROUGH=0` opts out for A/B rollback).
     static let hdrPassthroughEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_FLOW_HDR_PASSTHROUGH"] != "0"
+    /// Use full 4×4 bilinear coverage when downscaling >4:1 (e.g. 4K→270p) and align NV12 static-lock
+    /// threshold to 0.014 (> 1-LSB NV12 luma step `sqrt(3)/219 = 0.00791`)
+    /// (`PLAYGLIDE_FLOW_ANTIALIAS_DOWNSCALE=0` restores legacy 2×2 taps and 0.006 threshold for A/B rollback).
+    static let antialiasDownscaleEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_FLOW_ANTIALIAS_DOWNSCALE"] != "0"
     private let staticFlowLimit: Float
     private let preservesHDR10: Bool
     var hdr10ReferencePQOverride: Bool?
+    var antialiasDownscaleOverride: Bool?
     private let cache: CVMetalTextureCache
     private let forwardTexture: any MTLTexture
     private let backwardTexture: any MTLTexture
@@ -254,12 +260,14 @@ final class FlowInterpolator {
         let isSourceSRGB =
             !isHDR10Output && first.chroma == nil
             && first.frame.pixelBuffer.withUnsafeBuffer { PixelConverter.isSRGB($0) }
-        var hdrMode: UInt32 =
+        let antialiasDownscale = antialiasDownscaleOverride ?? Self.antialiasDownscaleEnabled
+        let hdrBits: UInt32 =
             isHDR10Output
             ? UInt32(
                 PreviewImageRenderer.hdr10ShaderModeBits(
                     referencePQ: hdr10ReferencePQOverride ?? PreviewImageRenderer.hdr10ReferencePQEnabled))
             : 0
+        var hdrMode: UInt32 = hdrBits | (antialiasDownscale ? 8 : 0)
         let output = try outputPool.makeMutable()
         try output.withUnsafeBuffer { outputRaw in
             if isHDR10Output {
@@ -400,12 +408,14 @@ final class FlowInterpolator {
         }
         var chromaOffset = reference.chromaOffset
         encoder.setBytes(&chromaOffset, length: MemoryLayout<SIMD2<Float>>.stride, index: 0)
-        var hdrMode: UInt32 =
+        let antialiasDownscale = antialiasDownscaleOverride ?? Self.antialiasDownscaleEnabled
+        let hdrBits: UInt32 =
             preservesHDR10 && reference.isHDR10PQ
             ? UInt32(
                 PreviewImageRenderer.hdr10ShaderModeBits(
                     referencePQ: hdr10ReferencePQOverride ?? PreviewImageRenderer.hdr10ReferencePQEnabled))
             : 0
+        var hdrMode: UInt32 = hdrBits | (antialiasDownscale ? 8 : 0)
         encoder.setBytes(&hdrMode, length: MemoryLayout<UInt32>.stride, index: 1)
         encoder.dispatchThreads(
             MTLSize(width: work.width, height: work.height, depth: 1),

@@ -21,8 +21,12 @@ final class HybridInterpolator {
 
         static let configured =
             Self(rawValue: ProcessInfo.processInfo.environment["PLAYGLIDE_HYBRID_DETAIL"] ?? "") ?? .detail
-        private static let configuredSharpen =
-            Float(ProcessInfo.processInfo.environment["PLAYGLIDE_HYBRID_SHARPEN"] ?? "")
+        private static let configuredSharpen: Float? = {
+            guard let raw = Float(ProcessInfo.processInfo.environment["PLAYGLIDE_HYBRID_SHARPEN"] ?? ""),
+                raw.isFinite
+            else { return nil }
+            return min(max(raw, 0), 0.25)
+        }()
 
         var usesMotion: Bool { self == .detail || self == .detailOnly }
         var sharpenStrength: Float {
@@ -255,6 +259,20 @@ final class HybridInterpolator {
     /// (`PLAYGLIDE_IDENTITY_HYBRID_SITING_FIX=0` opts out for A/B rollback).
     static let identityHybridSitingFixEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_IDENTITY_HYBRID_SITING_FIX"] != "0"
+    /// Align VideoToolbox motion-vector UV lookups to padded macroblock dimensions (`ceil(H/blockPx) * blockPx`)
+    /// so non-16-aligned heights like 1080p (`120×68`) and 540p (`60×34`) map without vertical drift
+    /// (`PLAYGLIDE_MV_GRID_ALIGN=0` restores legacy unscaled UV lookup for A/B rollback).
+    static let mvGridAlignEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_MV_GRID_ALIGN"] != "0"
+    /// Use a 0.5-texel 3×3 tent kernel in linear normalized YCbCr for low-frequency static checks and allow
+    /// high-contrast static HUD strokes to take priority over borrowed background motion vectors
+    /// (`PLAYGLIDE_HUD_STROKE_PRIORITY=0` restores legacy behavior for A/B rollback).
+    static let hudStrokePriorityEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_HUD_STROKE_PRIORITY"] != "0"
+    /// Zero out-of-bounds motion-warped UV samples and clamp CAS/RCAS taps to the active source rect
+    /// (`PLAYGLIDE_MOTION_OOB_GUARD=0` opts out for A/B rollback).
+    static let motionOOBGuardEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_MOTION_OOB_GUARD"] != "0"
 
     let input: VideoSize
     let low: VideoSize
@@ -350,6 +368,9 @@ final class HybridInterpolator {
     var strictFBConsistencyOverride: Bool?
     var identityHybridSitingFixOverride: Bool?
     var hdr10ReferencePQOverride: Bool?
+    var mvGridAlignOverride: Bool?
+    var hudStrokePriorityOverride: Bool?
+    var motionOOBGuardOverride: Bool?
 
     /// Queries VideoToolbox low-latency interpolation dimension limits on macOS 27+, falling back to macOS 26's
     /// 1080p / 360p bounds when running on macOS 26 or compiling with the Xcode 26 SDK.
@@ -1088,8 +1109,12 @@ final class HybridInterpolator {
         lastPrecomputedHDRModeBits = hdrBits
         let hudDehalo = hudDehaloOverride ?? Self.hudDehaloEnabled
         let strictFB = strictFBConsistencyOverride ?? Self.strictFBConsistencyEnabled
+        let mvGridAlign = mvGridAlignOverride ?? Self.mvGridAlignEnabled
+        let hudStrokePriority = hudStrokePriorityOverride ?? Self.hudStrokePriorityEnabled
+        let motionOOBGuard = motionOOBGuardOverride ?? Self.motionOOBGuardEnabled
         let motionFlags =
             hdrBits | (hudDehalo ? 8 : 0) | (Self.shaderSafeFiniteEnabled ? 16 : 0) | (strictFB ? 32 : 0)
+            | (mvGridAlign ? 64 : 0) | (hudStrokePriority ? 128 : 0) | (motionOOBGuard ? 256 : 0)
         var weights = SIMD4<Float>(
             phase, restoresStaticPixels ? 1 : 0, sharpenStrength ?? detailMode.sharpenStrength,
             Float(motionSize.width))
@@ -1246,6 +1271,9 @@ final class HybridInterpolator {
                 let iconEnvelope = iconEnvelopeOverride ?? Self.iconEnvelopeEnabled
                 let adaptiveCAS = adaptiveCASOverride ?? Self.adaptiveCASEnabled
                 let strictFB = strictFBConsistencyOverride ?? Self.strictFBConsistencyEnabled
+                let mvGridAlign = mvGridAlignOverride ?? Self.mvGridAlignEnabled
+                let hudStrokePriority = hudStrokePriorityOverride ?? Self.hudStrokePriorityEnabled
+                let motionOOBGuard = motionOOBGuardOverride ?? Self.motionOOBGuardEnabled
                 let identityLow =
                     (identityHybridSitingFixOverride ?? Self.identityHybridSitingFixEnabled) && input == low
                 let resolvedReferencePQ =
@@ -1255,12 +1283,14 @@ final class HybridInterpolator {
                     ? PreviewImageRenderer.hdr10ShaderModeBits(referencePQ: resolvedReferencePQ) : 0
                 let motionFlags =
                     hdrBits | (hudDehalo ? 8 : 0) | (Self.shaderSafeFiniteEnabled ? 16 : 0) | (strictFB ? 32 : 0)
+                    | (mvGridAlign ? 64 : 0) | (hudStrokePriority ? 128 : 0) | (motionOOBGuard ? 256 : 0)
                 var weights = SIMD4<Float>(
                     phase, restoresStaticPixels ? 1 : 0,
                     sharpenStrength ?? detailMode.sharpenStrength,
                     Float(
                         hdrBits | (hudDehalo ? 4 : 0) | (stabilizesSpatialDetail ? 8 : 0)
-                            | (iconEnvelope ? 16 : 0) | (adaptiveCAS ? 32 : 0) | (identityLow ? 64 : 0)))
+                            | (iconEnvelope ? 16 : 0) | (adaptiveCAS ? 32 : 0) | (identityLow ? 64 : 0)
+                            | (hudStrokePriority ? 128 : 0) | (motionOOBGuard ? 256 : 0)))
                 var motionParams = SIMD4<Float>(
                     1 / Float(motionSize.width), 1 / Float(motionSize.height),
                     Float(motionSize.width) / Float(forwardMotionSize.width),

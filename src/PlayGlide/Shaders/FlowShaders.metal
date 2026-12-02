@@ -56,14 +56,29 @@ kernel void downscale(texture2d<half, access::sample> image [[texture(0)]],
                       texture2d<half, access::write> output [[texture(1)]],
                       texture2d<half, access::sample> chroma [[texture(2), function_constant(flowNV12)]],
                       constant float2 &chromaOffset [[buffer(0)]],
-                      constant uint &hdrMode [[buffer(1)]],
+                      constant uint &flags [[buffer(1)]],
                       uint2 gid [[thread_position_in_grid]]) {
     if (gid.x >= output.get_width() || gid.y >= output.get_height()) return;
+    uint hdrMode = flags & 7u;
+    bool antialiasDownscale = (flags & 8u) != 0u;
     float2 outSize = float2(output.get_width(), output.get_height());
     float2 base = (float2(gid) + 0.5f) / outSize;
     half3 color;
     if (image.get_width() == output.get_width() && image.get_height() == output.get_height()) {
         color = flowColorAt(image, chroma, base, chromaOffset, hdrMode);
+    } else if (antialiasDownscale && (image.get_width() > output.get_width() * 4u
+                                      || image.get_height() > output.get_height() * 4u)) {
+        // 4x4 bilinear tap grid covers up to 8x8 source pixels (full 4K -> 270p anti-aliased coverage).
+        float2 cell = 1.0f / outSize;
+        half3 accum = half3(0.0);
+        for (int dy = 0; dy < 4; ++dy) {
+            float oy = ((float(dy) + 0.5f) * 0.25f - 0.5f) * cell.y;
+            for (int dx = 0; dx < 4; ++dx) {
+                float ox = ((float(dx) + 0.5f) * 0.25f - 0.5f) * cell.x;
+                accum += flowColorAt(image, chroma, base + float2(ox, oy), chromaOffset, hdrMode);
+            }
+        }
+        color = accum * half(1.0 / 16.0);
     } else {
         float2 offset = 0.25f / outSize;
         color = (flowColorAt(image, chroma, base + float2(-offset.x, -offset.y), chromaOffset, hdrMode)
@@ -82,9 +97,12 @@ kernel void interpolate(texture2d<half, access::sample> a [[texture(0)]],
                         texture2d<half, access::sample> bChroma [[texture(6), function_constant(flowNV12)]],
                         constant float4 &parameters [[buffer(0)]],
                         constant float4 &chromaOffsets [[buffer(1)]],
-                        constant uint &hdrMode [[buffer(2)]],
+                        constant uint &flags [[buffer(2)]],
                         uint2 gid [[thread_position_in_grid]]) {
     if (gid.x >= output.get_width() || gid.y >= output.get_height()) return;
+    uint hdrMode = flags & 7u;
+    bool alignNV12Static = (flags & 8u) != 0u;
+    half staticThreshold = (flowNV12 && alignNV12Static) ? half(0.014) : half(0.006);
     float2 uv = (float2(gid) + 0.5f) / float2(output.get_width(), output.get_height());
     float2 invFlowSize = 1.0f / parameters.yz;
     float phase = parameters.x;
@@ -97,7 +115,7 @@ kernel void interpolate(texture2d<half, access::sample> a [[texture(0)]],
         // fine detail does not alternate between source and resampled images.
         half3 originalA = flowColorAt(a, aChroma, uv, aOffset, hdrMode);
         half3 originalB = flowColorAt(b, bChroma, uv, bOffset, hdrMode);
-        if (length(originalA - originalB) < half(0.006)) {
+        if (length(originalA - originalB) < staticThreshold) {
             output.write(half4(originalA, half(1.0)), gid);
             return;
         }
@@ -106,7 +124,7 @@ kernel void interpolate(texture2d<half, access::sample> a [[texture(0)]],
     if (lowMotion) {
         half3 originalA = flowColorAt(a, aChroma, uv, aOffset, hdrMode);
         half3 originalB = flowColorAt(b, bChroma, uv, bOffset, hdrMode);
-        if (length(originalA - originalB) < half(0.006)) {
+        if (length(originalA - originalB) < staticThreshold) {
             output.write(half4(originalA, half(1.0)), gid);
             return;
         }
