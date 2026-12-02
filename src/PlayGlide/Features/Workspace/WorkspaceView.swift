@@ -4,7 +4,7 @@ import SwiftUI
 
 struct WorkspaceView: View {
     @Environment(\.colorScheme) private var colorScheme
-    @ObservedObject var model: WorkspaceModel
+    @Bindable var model: WorkspaceModel
     let language: AppLanguage
     @Binding var languageSelection: AppLanguage
     @Binding var usesLightAppearance: Bool
@@ -140,7 +140,7 @@ struct WorkspaceView: View {
                         Image(systemName: "rectangle.split.2x1")
                             .foregroundStyle(model.originalComparison ? colorScheme.workspaceAccent : Color.primary)
                     }
-                    .disabled(!model.active || model.statistics.lastOutputTime == 0)
+                    .disabled(!model.active || !model.hasOutput)
                     .help(
                         language.text(
                             "左右分屏对照原画与处理后画面",
@@ -276,7 +276,7 @@ struct WorkspaceView: View {
                 }
             }
 
-            if model.active && model.statistics.lastOutputTime != 0 {
+            if model.active && model.hasOutput {
                 liveBottomStrip
             }
         }
@@ -363,7 +363,7 @@ struct WorkspaceView: View {
 
     private var liveBottomStrip: some View {
         HStack(spacing: 8) {
-            if let size = model.statistics.outputSize {
+            if let size = model.outputSize {
                 stripChip(size.description)
             }
             if model.effectiveHDR10Active {
@@ -380,18 +380,11 @@ struct WorkspaceView: View {
             if model.applied?.upscaling == .metalFXSpatial {
                 stripChip("MetalFX", tint: colorScheme.workspaceAccent)
             }
-            if model.presentedFPS > 0.5 || model.statistics.presentationLatency.p50 != nil {
-                liveTelemetryCapsule
-            }
-            if model.overloaded {
-                Label(
-                    model.performanceMessage.localized(in: language),
-                    systemImage: "exclamationmark.circle.fill"
-                )
-                .font(.caption)
-                .foregroundStyle(colorScheme == .light ? Color(red: 0.56, green: 0.27, blue: 0) : .orange)
-                .lineLimit(1)
-            }
+            LiveTelemetryStripMetrics(
+                telemetry: model.telemetry,
+                active: model.active,
+                showsAudioSync: model.applied?.source == .captureCard && model.applied?.audioEnabled == true,
+                language: language)
             Spacer()
             if model.applied?.source == .captureCard, model.applied?.audioEnabled == true {
                 Button {
@@ -434,86 +427,6 @@ struct WorkspaceView: View {
         .padding(.horizontal, 2)
     }
 
-    private var liveTelemetryCapsule: some View {
-        let showInterpolatedFlow = model.statistics.activeEffectiveMultiplier > 1 && model.contentFPS > 0.5
-        let latencyP50 = model.statistics.presentationLatency.p50
-        let audioSyncMs: Double? =
-            model.applied?.source == .captureCard && model.applied?.audioEnabled == true
-            ? model.statistics.audioSyncErrorMilliseconds : nil
-        return HStack(spacing: 8) {
-            if model.presentedFPS > 0.5 {
-                HStack(spacing: 4) {
-                    Image(systemName: showInterpolatedFlow ? "sparkles" : "play.circle")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(colorScheme.workspaceAccent)
-                    if showInterpolatedFlow {
-                        Text(String(format: "%.1f", model.contentFPS))
-                            .foregroundStyle(.secondary)
-                        Image(systemName: "arrow.right")
-                            .font(.system(size: 8.5, weight: .semibold))
-                            .foregroundStyle(.tertiary)
-                    }
-                    Text(String(format: "%.1f", model.presentedFPS))
-                        .foregroundStyle(.primary)
-                    Text("fps")
-                        .foregroundStyle(.secondary)
-                }
-                .help(
-                    language.text(
-                        "实时帧率（输入内容 → 实际显示）",
-                        "Live frame rate (source content → presented output)"))
-            }
-            if let p50 = latencyP50 {
-                if model.presentedFPS > 0.5 { telemetryDivider }
-                let p95Suffix =
-                    model.statistics.presentationLatency.p95.map { String(format: " · p95 %.1f ms", $0) } ?? ""
-                HStack(spacing: 4) {
-                    Text(language.text("延迟", "Latency"))
-                        .foregroundStyle(.secondary)
-                    Text(String(format: "%.0f", p50))
-                        .foregroundStyle(p50 > 90 ? Color.orange : Color.primary)
-                    Text("ms")
-                        .foregroundStyle(.secondary)
-                }
-                .help(
-                    language.text(
-                        String(format: "画面端到端延迟：中位 %.1f ms%@", p50, p95Suffix),
-                        String(format: "Capture-to-display latency: median %.1f ms%@", p50, p95Suffix)))
-            }
-            if let syncMs = audioSyncMs {
-                if model.presentedFPS > 0.5 || latencyP50 != nil { telemetryDivider }
-                let tightSync = abs(syncMs) <= 25
-                HStack(spacing: 4) {
-                    Circle()
-                        .fill(tightSync ? colorScheme.workspaceAccent : Color.orange)
-                        .frame(width: 5, height: 5)
-                    Text(language.text("音画", "Sync"))
-                        .foregroundStyle(.secondary)
-                    Text(String(format: "%+.0f", syncMs))
-                        .foregroundStyle(tightSync ? Color.primary : Color.orange)
-                    Text("ms")
-                        .foregroundStyle(.secondary)
-                }
-                .help(
-                    language.text(
-                        String(format: "音画同步偏差：%+.1f ms（接近 0 ms 表示声画对齐）", syncMs),
-                        String(format: "Audio-video sync offset: %+.1f ms (closer to 0 ms is tighter)", syncMs)))
-            }
-        }
-        .font(.caption.weight(.medium))
-        .monospacedDigit()
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
-        .background(Color.primary.opacity(0.055), in: Capsule())
-        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
-    }
-
-    private var telemetryDivider: some View {
-        Rectangle()
-            .fill(Color.primary.opacity(0.14))
-            .frame(width: 1, height: 10)
-    }
-
     private func stripChip(_ title: String, tint: Color = .secondary) -> some View {
         Text(title)
             .font(.caption.weight(.medium))
@@ -533,8 +446,133 @@ struct WorkspaceView: View {
     }
 }
 
+private struct LiveTelemetryStripMetrics: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let telemetry: LiveTelemetryModel
+    let active: Bool
+    let showsAudioSync: Bool
+    let language: AppLanguage
+
+    var body: some View {
+        let latencyP50 = telemetry.presentationLatencyP50
+        let audioSyncMs = showsAudioSync ? telemetry.audioSyncErrorMilliseconds : nil
+        Group {
+            if telemetry.presentedFPS > 0.5 || latencyP50 != nil {
+                let showInterpolatedFlow = telemetry.activeEffectiveMultiplier > 1 && telemetry.contentFPS > 0.5
+                HStack(spacing: 8) {
+                    if telemetry.presentedFPS > 0.5 {
+                        HStack(spacing: 4) {
+                            Image(systemName: showInterpolatedFlow ? "sparkles" : "play.circle")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(colorScheme.workspaceAccent)
+                            if showInterpolatedFlow {
+                                Text(String(format: "%.1f", telemetry.contentFPS))
+                                    .foregroundStyle(.secondary)
+                                Image(systemName: "arrow.right")
+                                    .font(.system(size: 8.5, weight: .semibold))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            Text(String(format: "%.1f", telemetry.presentedFPS))
+                                .foregroundStyle(.primary)
+                            Text("fps")
+                                .foregroundStyle(.secondary)
+                        }
+                        .help(
+                            language.text(
+                                "实时帧率（输入内容 → 实际显示）",
+                                "Live frame rate (source content → presented output)"))
+                    }
+                    if let p50 = latencyP50 {
+                        if telemetry.presentedFPS > 0.5 { telemetryDivider }
+                        let p95Suffix =
+                            telemetry.presentationLatencyP95.map { String(format: " · p95 %.1f ms", $0) } ?? ""
+                        HStack(spacing: 4) {
+                            Text(language.text("延迟", "Latency"))
+                                .foregroundStyle(.secondary)
+                            Text(String(format: "%.0f", p50))
+                                .foregroundStyle(p50 > 90 ? Color.orange : Color.primary)
+                            Text("ms")
+                                .foregroundStyle(.secondary)
+                        }
+                        .help(
+                            language.text(
+                                String(format: "画面端到端延迟：中位 %.1f ms%@", p50, p95Suffix),
+                                String(format: "Capture-to-display latency: median %.1f ms%@", p50, p95Suffix)))
+                    }
+                    if let syncMs = audioSyncMs {
+                        if telemetry.presentedFPS > 0.5 || latencyP50 != nil { telemetryDivider }
+                        let tightSync = abs(syncMs) <= 25
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(tightSync ? colorScheme.workspaceAccent : Color.orange)
+                                .frame(width: 5, height: 5)
+                            Text(language.text("音画", "Sync"))
+                                .foregroundStyle(.secondary)
+                            Text(String(format: "%+.0f", syncMs))
+                                .foregroundStyle(tightSync ? Color.primary : Color.orange)
+                            Text("ms")
+                                .foregroundStyle(.secondary)
+                        }
+                        .help(
+                            language.text(
+                                String(format: "音画同步偏差：%+.1f ms（接近 0 ms 表示声画对齐）", syncMs),
+                                String(
+                                    format: "Audio-video sync offset: %+.1f ms (closer to 0 ms is tighter)",
+                                    syncMs)))
+                    }
+                }
+                .font(.caption.weight(.medium))
+                .monospacedDigit()
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Color.primary.opacity(0.055), in: Capsule())
+                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
+            }
+            if telemetry.overloaded {
+                Label(
+                    telemetry.performanceMessage(active: active).localized(in: language),
+                    systemImage: "exclamationmark.circle.fill"
+                )
+                .font(.caption)
+                .foregroundStyle(colorScheme == .light ? Color(red: 0.56, green: 0.27, blue: 0) : .orange)
+                .lineLimit(1)
+            }
+        }
+    }
+
+    private var telemetryDivider: some View {
+        Rectangle()
+            .fill(Color.primary.opacity(0.14))
+            .frame(width: 1, height: 10)
+    }
+}
+
+private struct FullscreenHUDBadgeView: View {
+    let telemetry: LiveTelemetryModel
+    let settings: SessionDraft
+    let language: AppLanguage
+
+    var body: some View {
+        Text(
+            WorkspaceModel.formatFullscreenHUDSummary(
+                presentedFPS: telemetry.presentedFPS, settings: settings,
+                fgHeld: telemetry.fgHeld, activeEffectiveMultiplier: telemetry.activeEffectiveMultiplier,
+                passthroughFrames: telemetry.passthroughFrames, contentInterval: telemetry.contentInterval,
+                latencyP50: telemetry.presentationLatencyP50,
+                audioSyncErrorMilliseconds: telemetry.audioSyncErrorMilliseconds, language: language)
+        )
+        .font(.system(.caption, design: .monospaced).weight(.medium))
+        .foregroundStyle(.white.opacity(0.9))
+        .padding(.horizontal, 10).padding(.vertical, 6)
+        .background(.black.opacity(0.55), in: Capsule())
+        .padding(14)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
 private struct PerformanceDiagnosticsView: View {
-    @ObservedObject var model: WorkspaceModel
+    var model: WorkspaceModel
     let language: AppLanguage
 
     var body: some View {
@@ -554,11 +592,11 @@ private struct PerformanceDiagnosticsView: View {
 private struct PreviewPanel: View {
     @Environment(\.appearsActive) private var appearsActive
     @Environment(\.colorScheme) private var colorScheme
-    @ObservedObject var model: WorkspaceModel
+    var model: WorkspaceModel
     let language: AppLanguage
 
     private var unobstructedFullscreen: Bool {
-        model.immersive && model.active && model.statistics.lastOutputTime != 0
+        model.immersive && model.active && model.hasOutput
             && model.errorMessage == nil && !model.waitingForInput && !model.hasBlockingSignalWarning
     }
 
@@ -628,10 +666,10 @@ private struct PreviewPanel: View {
             // Keep the preview's corner clipping on the native Metal layer.
             MetalPreviewSurface(
                 mailbox: model.mailbox, active: model.active,
-                outputFrameDuration: model.statistics.outputFrameDuration,
+                outputFrameDuration: model.outputFrameDuration,
                 presentationMode: (model.applied ?? model.draft).presentationMode,
                 prefersLateSelection: PreviewDisplayTiming.prefersLateSelection(
-                    for: model.applied?.interpolation, inputSize: model.statistics.inputSize),
+                    for: model.applied?.interpolation, inputSize: model.inputSize),
                 immersive: model.immersive,
                 roundedCorners: !model.previewOnly,
                 hdr10Active: model.effectiveHDR10Active,
@@ -644,7 +682,7 @@ private struct PreviewPanel: View {
             )
             .allowsHitTesting(false).accessibilityHidden(true)
 
-            if model.originalComparison && model.active && model.statistics.lastOutputTime != 0 {
+            if model.originalComparison && model.active && model.hasOutput {
                 Rectangle().fill(.white.opacity(0.75)).frame(width: 1)
                     .allowsHitTesting(false).accessibilityHidden(true)
                 VStack {
@@ -656,7 +694,7 @@ private struct PreviewPanel: View {
                 }.allowsHitTesting(false)
             }
 
-            if !model.active || model.statistics.lastOutputTime == 0 {
+            if !model.active || !model.hasOutput {
                 idleBackdrop(in: panelShape)
             } else if model.waitingForInput {
                 ZStack {
@@ -798,14 +836,10 @@ private struct PreviewPanel: View {
     }
 
     private var fullscreenHUDBadge: some View {
-        Text(model.fullscreenHUDSummary(in: language))
-            .font(.system(.caption, design: .monospaced).weight(.medium))
-            .foregroundStyle(.white.opacity(0.9))
-            .padding(.horizontal, 10).padding(.vertical, 6)
-            .background(.black.opacity(0.55), in: Capsule())
-            .padding(14)
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
+        FullscreenHUDBadgeView(
+            telemetry: model.telemetry,
+            settings: model.applied ?? model.draft,
+            language: language)
     }
 
     private func fullscreenErrorBanner(_ text: String) -> some View {

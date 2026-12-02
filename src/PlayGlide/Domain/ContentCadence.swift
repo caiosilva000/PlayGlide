@@ -87,17 +87,19 @@ private struct WindowCadence: Sendable {
 
 struct ContentCadence: Sendable {
     static let maximumInterpolationGap = 0.25
-    static var dynamicCadenceCapEnabled: Bool {
+    static let dynamicCadenceCapEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_DYNAMIC_CADENCE_CAP"] != "0"
-    }
-    static var interactiveSixtyGuardEnabled: Bool {
+    static let interactiveSixtyGuardEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_INTERACTIVE_SIXTY_GUARD"] != "0"
-    }
     /// Allow symmetric UVC 3+1 / 1+3 burst slips while confirming return from 60 fps passthrough to 30 fps
     /// (`PLAYGLIDE_SLIP_AWARE_THIRTY_RETURN=0` restores strict consecutive-2-tick confirmation for A/B).
-    static var slipAwareThirtyReturnEnabled: Bool {
+    static let slipAwareThirtyReturnEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_SLIP_AWARE_THIRTY_RETURN"] != "0"
-    }
+    /// Require 2-frame confirmation before lowering `nominalPeriod` on 120 Hz harmonic rate drops (e.g., 60→40 fps)
+    /// so an isolated 1-tick hitch does not trigger two `clearReadiness()` cold restarts
+    /// (`PLAYGLIDE_120HZ_CADENCE_HYSTERESIS=0` restores legacy immediate overwrite for A/B rollback).
+    static let highRefresh120HzHysteresisEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_120HZ_CADENCE_HYSTERESIS"] != "0"
 
     private static let maximumInterpolatableGapTicks = 2.6
     private static let sixtyToThirtyConfirmationThreshold = 8
@@ -194,6 +196,7 @@ struct ContentCadence: Sendable {
     private let interactiveSixtyGuard: Bool
     private let slipAwareThirtyReturn: Bool
     private let highRefresh120Hz: Bool
+    private let highRefresh120HzHysteresis: Bool
     private var nominalPeriod: CMTime?
     private var pendingHitchGap: Double?
     private var pendingHitchRemaining = 0
@@ -227,7 +230,8 @@ struct ContentCadence: Sendable {
         toleratingContentHitches: Bool = false, adaptiveHarmonicRate: Bool = false,
         interactiveSixtyGuard: Bool = ContentCadence.interactiveSixtyGuardEnabled,
         slipAwareThirtyReturn: Bool = ContentCadence.slipAwareThirtyReturnEnabled,
-        highRefresh120Hz: Bool = false
+        highRefresh120Hz: Bool = false,
+        highRefresh120HzHysteresis: Bool = ContentCadence.highRefresh120HzHysteresisEnabled
     ) {
         windowCadence = toleratingWindowJitter ? WindowCadence() : nil
         self.preservingRepeatedTransport = preservingRepeatedTransport
@@ -236,6 +240,7 @@ struct ContentCadence: Sendable {
         self.interactiveSixtyGuard = interactiveSixtyGuard
         self.slipAwareThirtyReturn = slipAwareThirtyReturn
         self.highRefresh120Hz = highRefresh120Hz
+        self.highRefresh120HzHysteresis = highRefresh120HzHysteresis
     }
 
     mutating func accept(
@@ -537,7 +542,9 @@ struct ContentCadence: Sendable {
                 let completesPendingHitch =
                     slipAwareThirtyReturn
                     && (pendingHitchGap.map { abs($0 + gapSeconds - 2 * nominal) <= tolerance } ?? false)
-                if highRefresh120Hz, !completesPendingHitch,
+                let defers120HzRateDrop =
+                    highRefresh120HzHysteresis && abs(gapSeconds - (nominal + tick)) <= tolerance
+                if highRefresh120Hz, !completesPendingHitch, !defers120HzRateDrop,
                     Self.isHarmonicIn120Hz(nominal, tick: tick), Self.isHarmonicIn120Hz(gapSeconds, tick: tick)
                 {
                     // Switching between 120 / 60 / 40 / 30 fps inside a 120 Hz container shares the same
@@ -692,7 +699,7 @@ struct ContentCadence: Sendable {
             toleratingWindowJitter: windowCadence != nil, preservingRepeatedTransport: preservingRepeatedTransport,
             toleratingContentHitches: toleratingContentHitches, adaptiveHarmonicRate: adaptiveHarmonicRate,
             interactiveSixtyGuard: interactiveSixtyGuard, slipAwareThirtyReturn: slipAwareThirtyReturn,
-            highRefresh120Hz: highRefresh120Hz)
+            highRefresh120Hz: highRefresh120Hz, highRefresh120HzHysteresis: highRefresh120HzHysteresis)
     }
 }
 
@@ -732,9 +739,8 @@ struct FrameTimeline: Sendable {
     private let fullEarlySlotDefer: Bool
 
     /// Opt-in half-slot ping-pong breaker (`PLAYGLIDE_FULL_EARLY_SLOT_DEFER=1`) pending hardware ABBA gate.
-    static var fullEarlySlotDeferEnabled: Bool {
+    static let fullEarlySlotDeferEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_FULL_EARLY_SLOT_DEFER"] == "1"
-    }
 
     init(capacity: Int = 8, fullEarlySlotDefer: Bool = FrameTimeline.fullEarlySlotDeferEnabled) {
         self.capacity = max(1, capacity)

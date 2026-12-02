@@ -13,7 +13,7 @@ final class SpatialUpscaler {
 
     /// Selects MetalFX Spatial intermediate texture precision (default 10-bit `.bgr10a2Unorm`/`.rgb10a2Unorm`;
     /// set `PLAYGLIDE_SPATIAL_10BIT=0` for 8-bit `.bgra8Unorm` A/B rollback, or `=fp16` for `.rgba16Float`).
-    static var configuredPrecision: Precision {
+    static let configuredPrecision: Precision = {
         switch ProcessInfo.processInfo.environment["PLAYGLIDE_SPATIAL_10BIT"]?.lowercased() {
         case "0", "false", "8", "8bit":
             return .unorm8
@@ -22,24 +22,37 @@ final class SpatialUpscaler {
         default:
             return .unorm10
         }
-    }
+    }()
+
+    /// Keep `MTLFXSpatialScaler` intermediate textures at minimal usage (omitting `.shaderWrite` on the
+    /// Direct Metal / deferred hybrid render-target path) to preserve Apple Silicon hardware lossless texture
+    /// compression (`PLAYGLIDE_SPATIAL_MINIMAL_USAGE=0` restores legacy `.shaderWrite` flags for A/B rollback).
+    static let minimalTextureUsageEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_SPATIAL_MINIMAL_USAGE"] != "0"
 
     private let device: any MTLDevice
     let precision: Precision
+    private let minimalTextureUsage: Bool
     private(set) var activePixelFormat: MTLPixelFormat = .bgra8Unorm
+    private var inputRequiresShaderWrite = false
     private var scaler: (any MTLFXSpatialScaler)?
     private var inputTexture: (any MTLTexture)?
     private var outputTexture: (any MTLTexture)?
 
-    init(device: any MTLDevice, precision: Precision = SpatialUpscaler.configuredPrecision) {
+    init(
+        device: any MTLDevice,
+        precision: Precision = SpatialUpscaler.configuredPrecision,
+        minimalTextureUsage: Bool = SpatialUpscaler.minimalTextureUsageEnabled
+    ) {
         self.device = device
         self.precision = precision
+        self.minimalTextureUsage = minimalTextureUsage
     }
 
-    func prepare(input: VideoSize, output: VideoSize) throws -> (
+    func prepare(input: VideoSize, output: VideoSize, requiresShaderWriteInput: Bool = false) throws -> (
         input: any MTLTexture, output: any MTLTexture, scaler: any MTLFXSpatialScaler
     ) {
-        try configure(input: input, output: output)
+        try configure(input: input, output: output, requiresShaderWriteInput: requiresShaderWriteInput)
         guard let scaler, let inputTexture, let outputTexture else {
             throw PipelineError(AppText("Spatial 资源不可用", "MetalFX Spatial resources are unavailable."))
         }
@@ -54,7 +67,7 @@ final class SpatialUpscaler {
         _ image: CIImage, input: VideoSize, output: VideoSize,
         context: CIContext, command: any MTLCommandBuffer, hdr10PQ: Bool = false
     ) throws -> CIImage {
-        let resources = try prepare(input: input, output: output)
+        let resources = try prepare(input: input, output: output, requiresShaderWriteInput: true)
         let colorSpace = hdr10PQ ? PixelConverter.itur2100PQ : PixelConverter.sRGB
         context.render(
             image, to: resources.input, commandBuffer: command,
@@ -66,12 +79,18 @@ final class SpatialUpscaler {
         return result
     }
 
-    private func configure(input: VideoSize, output: VideoSize) throws {
+    private func configure(input: VideoSize, output: VideoSize, requiresShaderWriteInput: Bool) throws {
+        let needsShaderWrite = !minimalTextureUsage || requiresShaderWriteInput
         if inputTexture?.width == input.width, inputTexture?.height == input.height,
-            outputTexture?.width == output.width, outputTexture?.height == output.height
+            outputTexture?.width == output.width, outputTexture?.height == output.height,
+            inputRequiresShaderWrite == needsShaderWrite
         {
             return
         }
+        // Release old textures before allocating new ones to avoid a 2× VRAM spike across resolution changes.
+        scaler = nil
+        inputTexture = nil
+        outputTexture = nil
         let candidateFormats: [MTLPixelFormat]
         switch precision {
         case .unorm8:
@@ -95,12 +114,16 @@ final class SpatialUpscaler {
                 pixelFormat: format, width: input.width,
                 height: input.height, mipmapped: false)
             source.storageMode = .private
-            source.usage = scaler.colorTextureUsage.union([.renderTarget, .shaderRead, .shaderWrite])
+            let sourceRequiredUsage: MTLTextureUsage =
+                needsShaderWrite ? [.renderTarget, .shaderRead, .shaderWrite] : [.renderTarget, .shaderRead]
+            source.usage = scaler.colorTextureUsage.union(sourceRequiredUsage)
             let destination = MTLTextureDescriptor.texture2DDescriptor(
                 pixelFormat: format, width: output.width,
                 height: output.height, mipmapped: false)
             destination.storageMode = .private
-            destination.usage = scaler.outputTextureUsage.union([.renderTarget, .shaderRead, .shaderWrite])
+            let destinationRequiredUsage: MTLTextureUsage =
+                minimalTextureUsage ? [.shaderRead] : [.renderTarget, .shaderRead, .shaderWrite]
+            destination.usage = scaler.outputTextureUsage.union(destinationRequiredUsage)
             guard let sourceTexture = device.makeTexture(descriptor: source),
                 let destinationTexture = device.makeTexture(descriptor: destination)
             else {
@@ -110,6 +133,7 @@ final class SpatialUpscaler {
             inputTexture = sourceTexture
             outputTexture = destinationTexture
             activePixelFormat = format
+            inputRequiresShaderWrite = needsShaderWrite
             return
         }
         throw PipelineError(

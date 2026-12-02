@@ -509,9 +509,8 @@ struct CaptureSurfaceDescription: Equatable, Sendable {
 final class CaptureFrameIngest {
     /// Sample the sparse 32×18 `PictureSignature` inline during plane copy and skip redundant
     /// `CVPixelBufferFillExtendedPixels` when rows have no padding (`PLAYGLIDE_INGEST_INLINE_SIGNATURE=0` opts out).
-    static var inlineSignatureEnabled: Bool {
+    static let inlineSignatureEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_INGEST_INLINE_SIGNATURE"] != "0"
-    }
 
     enum Mode: String, Sendable {
         case automatic
@@ -648,9 +647,8 @@ final class ContentDetector {
     /// Dual-layer SIMD deduplication: reject >= 3 changed bytes (> 2 LSB) inside a local 16B window or
     /// > 4 strong bytes (> 6 LSB) globally while tolerating sparse isolated 3..6 LSB capture thermal noise
     /// proportional to frame size (`PLAYGLIDE_CLUSTERED_DEDUP=0` restores strict 4-byte global limit).
-    static var clusteredDedupEnabled: Bool {
+    static let clusteredDedupEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_CLUSTERED_DEDUP"] != "0"
-    }
 
     let clusteredDedup: Bool
     private(set) var sceneCut = false
@@ -712,9 +710,8 @@ final class ContentDetector {
         let rejected = Atomic<Bool>(false)
     }
 
-    static var parallelConfirmationEnabled: Bool {
+    static let parallelConfirmationEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_PARALLEL_CONFIRM"] != "0"
-    }
     private static let parallelConfirmByteThreshold = 1_048_576
     private static let strongByteTolerance: UInt8 = 6
     private static let localClusterByteThreshold = 3

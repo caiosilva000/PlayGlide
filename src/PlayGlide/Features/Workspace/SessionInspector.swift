@@ -3,7 +3,7 @@ import SwiftUI
 
 struct SessionInspector: View {
     @Environment(\.colorScheme) private var colorScheme
-    @ObservedObject var model: WorkspaceModel
+    @Bindable var model: WorkspaceModel
     let language: AppLanguage
     @State private var audioDetailsExpanded = false
     @State private var advancedExpanded = false
@@ -424,7 +424,7 @@ struct SessionInspector: View {
             }
             if model.draft.audioEnabled {
                 if model.active && model.applied?.audioEnabled == true {
-                    Text(model.statistics.audioStatus.localized(in: language))
+                    Text(model.audioStatus.localized(in: language))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)

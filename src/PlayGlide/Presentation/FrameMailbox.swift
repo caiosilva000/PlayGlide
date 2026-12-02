@@ -433,14 +433,51 @@ struct PreviewPollState {
     }
 }
 
+struct LiveTelemetrySummary: Sendable, Equatable {
+    let received: Int
+    let content: Int
+    let generated: Int
+    let presented: Int
+    let passthroughFrames: Int
+    let ingressDropped: Int
+    let ingressCadenceDisruptions: Int
+    let generatedExpired: Int
+    let lastInputTime: Double
+    let lastOutputTime: Double
+    let inputSize: VideoSize?
+    let outputSize: VideoSize?
+    let contentInterval: Double
+    let outputFrameDuration: Double
+    let processingSampleCount: Int
+    let processingRecentMean: Double
+    let presentationLatencyP50: Double?
+    let presentationLatencyP95: Double?
+    let fgHeld: Bool
+    let activeEffectiveMultiplier: Int
+    let detectedHDR10: Bool
+    let signalWarning: AppText?
+    let error: AppText?
+    let audioStatus: AppText
+    let audioSyncErrorMilliseconds: Double?
+}
+
 final class FrameMailbox: Sendable {
-    static var fastPathEnabled: Bool {
+    static let fastPathEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_MAILBOX_FAST_PATH"] != "0"
-    }
     /// Wake late-selection waits as soon as a half-slot eligible or future-refresh frame arrives
     /// (`PLAYGLIDE_WAKE_HALF_SLOT=0` restores legacy deadline-only wakeups).
-    static var wakeHalfSlotEnabled: Bool {
+    static let wakeHalfSlotEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_WAKE_HALF_SLOT"] != "0"
+    /// Poll lightweight scalar telemetry summaries without retaining the 27 `PresentationLatency` arrays
+    /// inside `PipelineStatistics`, preventing copy-on-write heap allocations under the real-time mailbox lock
+    /// (`PLAYGLIDE_LIVE_TELEMETRY_SUMMARY=0` reverts to full `snapshot()` polling for A/B rollback).
+    static let liveTelemetrySummaryEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_LIVE_TELEMETRY_SUMMARY"] != "0"
+
+    enum PreviewSelectionResult {
+        case gpuBusy
+        case noFrame
+        case selected(frame: PresentationFrame, compare: Bool)
     }
 
     struct PreviewSubmission {
@@ -761,6 +798,85 @@ final class FrameMailbox: Sendable {
         state.withLock { if $0.generation == generation { body(&$0.statistics) } }
     }
     func snapshot() -> PipelineStatistics { state.withLock { $0.statistics } }
+    func liveSummary(
+        _ generation: UUID, includeLatencyPercentiles: Bool = true
+    ) -> LiveTelemetrySummary? {
+        let extracted: (summary: LiveTelemetrySummary, latencySamples: [Double])? = state.withLock {
+            guard $0.generation == generation else { return nil }
+            let stats = $0.statistics
+            let interval = stats.contentInterval
+            let windowSamples = interval.isFinite && interval > 0 ? max(8, min(120, Int(2 / interval))) : 0
+            let processing = stats.processingLatency.recentWindowSummary(windowSamples: windowSamples)
+            let latencySamples = includeLatencyPercentiles ? stats.presentationLatency.copyRawSamples() : []
+            let summary = LiveTelemetrySummary(
+                received: stats.received, content: stats.content, generated: stats.generated,
+                presented: stats.presented, passthroughFrames: stats.passthroughFrames,
+                ingressDropped: stats.ingressDropped,
+                ingressCadenceDisruptions: stats.ingressCadenceDisruptions,
+                generatedExpired: stats.generatedExpired, lastInputTime: stats.lastInputTime,
+                lastOutputTime: stats.lastOutputTime, inputSize: stats.inputSize, outputSize: stats.outputSize,
+                contentInterval: stats.contentInterval, outputFrameDuration: stats.outputFrameDuration,
+                processingSampleCount: processing.count, processingRecentMean: processing.mean,
+                presentationLatencyP50: nil, presentationLatencyP95: nil, fgHeld: stats.fgHeld,
+                activeEffectiveMultiplier: stats.activeEffectiveMultiplier, detectedHDR10: stats.detectedHDR10,
+                signalWarning: stats.signalWarning, error: stats.error, audioStatus: stats.audioStatus,
+                audioSyncErrorMilliseconds: stats.audioSyncErrorMilliseconds)
+            return (summary, latencySamples)
+        }
+        guard let extracted else { return nil }
+        guard includeLatencyPercentiles,
+            let percentiles = PresentationLatency.percentiles(from: extracted.latencySamples)
+        else {
+            return extracted.summary
+        }
+        let s = extracted.summary
+        return LiveTelemetrySummary(
+            received: s.received, content: s.content, generated: s.generated, presented: s.presented,
+            passthroughFrames: s.passthroughFrames, ingressDropped: s.ingressDropped,
+            ingressCadenceDisruptions: s.ingressCadenceDisruptions, generatedExpired: s.generatedExpired,
+            lastInputTime: s.lastInputTime, lastOutputTime: s.lastOutputTime, inputSize: s.inputSize,
+            outputSize: s.outputSize, contentInterval: s.contentInterval,
+            outputFrameDuration: s.outputFrameDuration, processingSampleCount: s.processingSampleCount,
+            processingRecentMean: s.processingRecentMean, presentationLatencyP50: percentiles.p50,
+            presentationLatencyP95: percentiles.p95, fgHeld: s.fgHeld,
+            activeEffectiveMultiplier: s.activeEffectiveMultiplier, detectedHDR10: s.detectedHDR10,
+            signalWarning: s.signalWarning, error: s.error, audioStatus: s.audioStatus,
+            audioSyncErrorMilliseconds: s.audioSyncErrorMilliseconds)
+    }
+    func previewLiveSummary(
+        _ generation: UUID, previous: PreviewPollState, now: Double
+    ) -> LiveTelemetrySummary? {
+        state.withLock {
+            guard $0.generation == generation else { return nil }
+            let stats = $0.statistics
+            let isWaiting = previous.isWaiting(lastInputTime: stats.lastInputTime, now: now)
+            guard
+                (previous.starting && stats.lastOutputTime > 0)
+                    || isWaiting != previous.waitingForInput
+                    || stats.inputSize != previous.inputSize
+                    || abs(stats.outputFrameDuration - previous.outputFrameDuration) > 0.00005
+                    || stats.signalWarning != previous.signalWarning
+                    || stats.detectedHDR10 != previous.detectedHDR10
+                    || (!previous.stopping && stats.error != nil)
+            else { return nil }
+            let interval = stats.contentInterval
+            let windowSamples = interval.isFinite && interval > 0 ? max(8, min(120, Int(2 / interval))) : 0
+            let processing = stats.processingLatency.recentWindowSummary(windowSamples: windowSamples)
+            return LiveTelemetrySummary(
+                received: stats.received, content: stats.content, generated: stats.generated,
+                presented: stats.presented, passthroughFrames: stats.passthroughFrames,
+                ingressDropped: stats.ingressDropped,
+                ingressCadenceDisruptions: stats.ingressCadenceDisruptions,
+                generatedExpired: stats.generatedExpired, lastInputTime: stats.lastInputTime,
+                lastOutputTime: stats.lastOutputTime, inputSize: stats.inputSize, outputSize: stats.outputSize,
+                contentInterval: stats.contentInterval, outputFrameDuration: stats.outputFrameDuration,
+                processingSampleCount: processing.count, processingRecentMean: processing.mean,
+                presentationLatencyP50: nil, presentationLatencyP95: nil, fgHeld: stats.fgHeld,
+                activeEffectiveMultiplier: stats.activeEffectiveMultiplier, detectedHDR10: stats.detectedHDR10,
+                signalWarning: stats.signalWarning, error: stats.error, audioStatus: stats.audioStatus,
+                audioSyncErrorMilliseconds: stats.audioSyncErrorMilliseconds)
+        }
+    }
     func previewSnapshot(_ generation: UUID, previous: PreviewPollState, now: Double) -> PipelineStatistics? {
         state.withLock {
             guard $0.generation == generation else { return nil }
@@ -780,9 +896,10 @@ final class FrameMailbox: Sendable {
     func ingressDropCount(_ generation: UUID) -> Int {
         state.withLock { $0.generation == generation ? $0.statistics.ingressDropped : 0 }
     }
-    func enqueue(_ frame: PresentationFrame) {
+    func enqueue(_ frame: PresentationFrame, countGenerated: Bool = false) {
         state.withLock {
             guard $0.generation == frame.generation, $0.accepting else { return }
+            if countGenerated && frame.generated { $0.statistics.generated += 1 }
             guard frame.video.sequence >= $0.minimumSourceSequence else { return }
             if frame.generated && !$0.hasInterpolated {
                 // Record the first genuine interpolation boundary. Only flush legacy untimed warmup
@@ -975,6 +1092,101 @@ final class FrameMailbox: Sendable {
             return PreviewSubmission(attempt: $0.recordSubmission(frame, at: time))
         }
     }
+    func acquireAndSelectPreviewFrame(
+        at callbackTime: Double, target: Double, now: Double,
+        refreshInterval: Double?, displayLead: Double,
+        allowRedundantRedraw: Bool, generation: UUID? = nil
+    ) -> PreviewSelectionResult {
+        state.withLock {
+            guard $0.accepting, generation == nil || $0.generation == generation else { return .gpuBusy }
+            $0.statistics.displayUpdates += 1
+            guard $0.inFlight < 2 else {
+                $0.statistics.gpuBusyUpdates += 1
+                $0.trace?.append(FrameTraceEvent(.gpuBusy, at: callbackTime, target: target))
+                if let since = $0.gpuBusySince {
+                    if callbackTime - since >= 1, $0.statistics.error == nil {
+                        $0.statistics.error = AppText("GPU 预览命令长时间未完成", "The GPU preview command has stalled.")
+                    }
+                } else {
+                    $0.gpuBusySince = callbackTime
+                }
+                return .gpuBusy
+            }
+            $0.trace?.append(FrameTraceEvent(.refresh, at: callbackTime, target: target, schedulerTime: now))
+            let current = $0.current
+            let traceTimeouts = $0.trace != nil
+            let result = $0.timeline.take(now: now, refreshInterval: refreshInterval, traceTimeouts: traceTimeouts) {
+                guard let current, let timing = current.timing, let refreshInterval,
+                    now - timing.deadline <= timing.pair.outputInterval + refreshInterval
+                else { return false }
+                return current.presentation.canPrioritizeRedraw
+            }
+            $0.statistics.generatedExpired += $0.timeline.expiredGenerated
+            $0.statistics.generatedTimedOut += $0.timeline.generatedTimedOut
+            $0.statistics.generatedPreempted += $0.timeline.generatedPreempted
+            $0.statistics.generatedFlushed += $0.timeline.generatedFlushed
+            $0.statistics.realSuperseded += $0.timeline.supersededReal
+            $0.timeline.clearDropCounters()
+            for id in result.skipped {
+                if let removed = $0.frames.removeValue(forKey: id) {
+                    $0.statistics.recordGeneratedDiscard(removed, at: callbackTime)
+                    $0.trace?.append(
+                        FrameTraceEvent(
+                            .discarded, at: callbackTime, frame: removed, target: target, schedulerTime: now,
+                            selectionTimedOut: result.timedOut.contains(id)))
+                }
+            }
+            $0.statistics.presentationDropped += result.skipped.count
+            $0.statistics.queueDepth = $0.frames.count
+            let chosen: PresentationFrame?
+            if let id = result.selected, let frame = $0.frames.removeValue(forKey: id) {
+                $0.trace?.append(
+                    FrameTraceEvent(.selected, at: callbackTime, frame: frame, target: target, schedulerTime: now))
+                $0.current = frame
+                $0.statistics.queueDepth = $0.frames.count
+                chosen = frame
+            } else {
+                $0.statistics.noDueUpdates += 1
+                if let current = $0.current {
+                    if !allowRedundantRedraw && !current.presentation.canPrioritizeRedraw {
+                        chosen = nil
+                    } else if $0.needsScanoutDrain && !current.presentation.canPrioritizeRedraw {
+                        $0.needsScanoutDrain = false
+                        chosen = nil
+                    } else {
+                        chosen = current
+                    }
+                } else {
+                    chosen = nil
+                }
+            }
+            guard let frame = chosen, $0.isCurrentPreviewFrame(frame) else { return .noFrame }
+            if let refreshInterval, refreshInterval > 0 { $0.statistics.displayInterval = refreshInterval }
+            $0.statistics.displayLead = max(0, displayLead)
+            $0.inFlight += 1
+            return .selected(frame: frame, compare: $0.original)
+        }
+    }
+
+    func completeGPU(
+        generation: UUID, submittedAt: Double, completedAt: Double, gpuDuration: Double, error: (any Error)?
+    ) {
+        state.withLock {
+            $0.inFlight = max(0, $0.inFlight - 1)
+            $0.gpuBusySince = nil
+            guard $0.generation == generation else { return }
+            $0.statistics.commandCompletionLatency.record(capturedAt: submittedAt, presentedAt: completedAt)
+            if let error {
+                $0.statistics.error = AppText(
+                    "GPU 呈现失败：\(error.localizedDescription)",
+                    "GPU presentation failed: \(error.localizedDescription)")
+            }
+            if gpuDuration > 0 {
+                $0.statistics.renderMilliseconds = gpuDuration * 1000
+            }
+        }
+    }
+
     func acquireGPU(at time: Double, target: Double, generation: UUID? = nil) -> Bool {
         state.withLock {
             guard $0.accepting, generation == nil || $0.generation == generation else { return false }

@@ -10,9 +10,8 @@ enum BuildFeatures {
 
     /// Developer-only controls (built-in test patterns, raw engine selectors, diagnostics sheet) remain hidden
     /// in the consumer UI unless explicitly requested via `PLAYGLIDE_DEV_UI=1`.
-    static var developerUI: Bool {
+    static let developerUI =
         developmentTools && ProcessInfo.processInfo.environment["PLAYGLIDE_DEV_UI"] == "1"
-    }
 }
 
 struct SessionDraft: Sendable, Equatable {
@@ -54,14 +53,16 @@ struct SessionDraft: Sendable, Equatable {
         }
     }
 
+    private static let stableWindowCadenceEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_WINDOW_CADENCE"] == "stable"
+
     var usesStableWindowCadence: Bool {
         source == .window && windowSampling == .automatic && contentMode == .automatic && interpolation == .double
-            && ProcessInfo.processInfo.environment["PLAYGLIDE_WINDOW_CADENCE"] == "stable"
+            && Self.stableWindowCadenceEnabled
     }
 
-    static var hotReconfigureEnabled: Bool {
+    static let hotReconfigureEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_HOT_RECONFIGURE"] != "0"
-    }
 
     var preservesRepeatedTransportCadence: Bool {
         contentMode == .automatic && interpolation == .double && presentationMode == .responsive
@@ -286,9 +287,8 @@ struct SessionPreferences: Sendable, Equatable, Codable {
 enum PresentationMode: String, CaseIterable, Identifiable, Sendable, Codable {
     /// Lower 1× passthrough audio-video delay floor and enable late selection across 1×/4× modes
     /// (`PLAYGLIDE_FAST_PASSTHROUGH=0` opts out for A/B rollback).
-    static var fastPassthroughEnabled: Bool {
+    static let fastPassthroughEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_FAST_PASSTHROUGH"] != "0"
-    }
 
     case responsive, steady
     var id: Self { self }
@@ -333,9 +333,8 @@ struct PreviewFrameRateRange: Sendable, Equatable {
 struct PreviewDisplayTiming: Sendable, Equatable {
     /// Enable 60/100Hz late selection, non-integer high-refresh VRR harmonic pacing (e.g. 144/165Hz -> 119.88Hz),
     /// and 5-sample median filtering on `outputFrameDuration` (`PLAYGLIDE_VRR_HARMONIC_PACING=0` opts out).
-    static var vrrHarmonicPacingEnabled: Bool {
+    static let vrrHarmonicPacingEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_VRR_HARMONIC_PACING"] != "0"
-    }
 
     private static let canonicalOutputRates: [Double] = [
         24000.0 / 1001.0, 24.0, 25.0,
@@ -457,9 +456,8 @@ enum InputColorMode: String, CaseIterable, Identifiable, Sendable, Codable {
 enum HDRDisplayStyle: String, CaseIterable, Identifiable, Sendable, Codable {
     /// Use strict ITU-R BT.2100 PQ Y'CbCr → R'G'B' decode without shadow gamma crush or chroma boost
     /// (`PLAYGLIDE_HDR10_REFERENCE_PQ=1` selects `.reference` by default).
-    static var defaultStyle: Self {
+    static let defaultStyle: Self =
         ProcessInfo.processInfo.environment["PLAYGLIDE_HDR10_REFERENCE_PQ"] == "1" ? .reference : .enhanced
-    }
 
     case enhanced, reference
     var id: Self { self }

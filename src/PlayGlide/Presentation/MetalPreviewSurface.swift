@@ -112,32 +112,27 @@ final class PreviewImageRenderer {
         func decrement(by delta: Int) { count.withLock { $0 = max(0, $0 - delta) } }
     }
 
-    static var hybridEdgeRefineEnabled: Bool {
+    static let hybridEdgeRefineEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_HYBRID_EDGE_REFINE"] != "0"
-    }
-    static var hybridWindowAAEnabled: Bool {
+    static let hybridWindowAAEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_HYBRID_WINDOW_AA"] != "0"
-    }
-    static var hdr10SoftBlackToeEnabled: Bool {
+    static let hdr10SoftBlackToeEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_HDR10_SOFT_TOE"] != "0"
-    }
     /// Strict ITU-R BT.2100 reference PQ decode without shadow gamma crush or chroma boost
     /// (`PLAYGLIDE_HDR10_REFERENCE_PQ=1`).
-    static var hdr10ReferencePQEnabled: Bool {
+    static let hdr10ReferencePQEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_HDR10_REFERENCE_PQ"] == "1"
-    }
     static func hdr10ShaderModeBits(referencePQ: Bool) -> Int {
         if referencePQ { return 3 }
         return hdr10SoftBlackToeEnabled ? 2 : 1
     }
     /// Prewarm preview render and motion-selection Metal pipeline states off the display link callback
     /// (`PLAYGLIDE_PREWARM_PIPELINES=0` opts out for cold-start A/B comparison).
-    static var prewarmPipelinesEnabled: Bool {
+    static let prewarmPipelinesEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_PREWARM_PIPELINES"] != "0"
-    }
     /// Optional 5-tap overshoot-clamped RCAS applied symmetrically to original and midpoint frames
     /// (`PLAYGLIDE_GLOBAL_RCAS=0.0..1.0`; unset or `0` disables).
-    static var globalRCASStrength: Float {
+    static let globalRCASStrength: Float = {
         guard
             let raw = ProcessInfo.processInfo.environment["PLAYGLIDE_GLOBAL_RCAS"]?
                 .trimmingCharacters(in: .whitespacesAndNewlines),
@@ -145,22 +140,19 @@ final class PreviewImageRenderer {
             let value = Float(raw), value.isFinite, value > 0
         else { return 0 }
         return min(1, value)
-    }
+    }()
     /// Luma-guided 2×2 joint-bilateral 4:2:0 → 4:4:4 chroma upsampling to suppress color bleeding on
     /// saturated UI/text edges (`PLAYGLIDE_BILATERAL_CHROMA=1`).
-    static var bilateralChromaEnabled: Bool {
+    static let bilateralChromaEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_BILATERAL_CHROMA"] == "1"
-    }
     /// Gradient-preserving 2-tap symmetric luma debanding for 8-bit UVC HDR10 PQ inputs before YCbCr→RGB decode
     /// (`PLAYGLIDE_HDR10_DEBAND=0` opts out for A/B rollback). Strictly bypasses high-contrast text and micro-texture edges.
-    static var hdr10DebandEnabled: Bool {
+    static let hdr10DebandEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_HDR10_DEBAND"] != "0"
-    }
     /// Run HDR10 luma debanding before moving-detail injection and CAS/RCAS at full source pixel scale
     /// (`PLAYGLIDE_PRE_DETAIL_HDR_DEBAND=0` restores legacy post-RCAS `lowMidTex` debanding for A/B rollback).
-    static var preDetailHDRDebandEnabled: Bool {
+    static let preDetailHDRDebandEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_PRE_DETAIL_HDR_DEBAND"] != "0"
-    }
 
     private let device: any MTLDevice
     private let context: CIContext
@@ -1290,9 +1282,10 @@ enum PreviewContainerPolicy {
     /// Keep a unified 10-bit `itur_2100_PQ` EDR container when the display already runs macOS HDR
     /// (`maximumExtendedDynamicRangeColorComponentValue > 1.0`), avoiding DP 1.4 DSC sRGB <-> PQ
     /// mode-switch blackouts (`PLAYGLIDE_UNIFIED_EDR_CONTAINER=0` disables).
-    static var unifiedEDRContainerEnabled: Bool {
+    static let unifiedEDRContainerEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_UNIFIED_EDR_CONTAINER"] != "0"
-    }
+    static let defaultPreviewPixelFormat: MTLPixelFormat =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_PREVIEW_10BIT"] == "0" ? .bgra8Unorm : .bgr10a2Unorm
 
     static func prefersPQContainer(
         hdr10Input: Bool,
@@ -1353,6 +1346,8 @@ struct MetalPreviewSurface: NSViewRepresentable {
             onDisplayEDRHeadroomChange?(Double(headroom))
         }
         view.onDisplayIDChange = onDisplayIDChange
+        view.reportDisplayIDIfNeeded()
+        view.reportEDRHeadroomIfNeeded()
         updateNSView(view, context: context)
         return view
     }
@@ -1365,11 +1360,6 @@ struct MetalPreviewSurface: NSViewRepresentable {
         view.onDisplayEDRChange = { [weak coordinator = context.coordinator, onDisplayEDRHeadroomChange] headroom in
             coordinator?.setDisplayEDRHeadroom(headroom)
             onDisplayEDRHeadroomChange?(Double(headroom))
-        }
-        view.onDisplayIDChange?(view.displayID)
-        let headroom = Double(view.effectiveDisplayEDRHeadroom)
-        if let onDisplayEDRHeadroomChange {
-            Task { @MainActor in onDisplayEDRHeadroomChange(headroom) }
         }
         view.setRoundedCorners(roundedCorners)
         view.setHDRDisplayStyle(hdrDisplayStyle)
@@ -1406,9 +1396,8 @@ final class SystemDisplayHDRController {
 
     /// Restrict automatic HDR toggling to the exact display hosting the preview window
     /// (`PLAYGLIDE_STRICT_HDR_DISPLAY=0` restores legacy first-HDR-display fallback for A/B).
-    nonisolated static var strictDisplayMatchingEnabled: Bool {
+    nonisolated static let strictDisplayMatchingEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_STRICT_HDR_DISPLAY"] != "0"
-    }
 
     private(set) var managedDisplayIDs: Set<Int> = []
     private var bundleLoaded = false
@@ -1511,6 +1500,9 @@ final class SystemDisplayHDRController {
     }
 
     private func enableHDR(on previewDisplayID: Int?) {
+        if strictDisplayMatching, let previewDisplayID, managedDisplayIDs == [previewDisplayID] {
+            return
+        }
         let displays = currentDisplays()
         let target: SystemDisplayHDRDescriptor?
         if strictDisplayMatching {
@@ -1601,8 +1593,7 @@ final class PreviewLayerContainerController: Sendable {
         guard let desired = resolvedTarget else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        let defaultPixelFormat: MTLPixelFormat =
-            ProcessInfo.processInfo.environment["PLAYGLIDE_PREVIEW_10BIT"] == "0" ? .bgra8Unorm : .bgr10a2Unorm
+        let defaultPixelFormat = PreviewContainerPolicy.defaultPreviewPixelFormat
         let targetPixelFormat: MTLPixelFormat = desired.linearEDR ? .rgba16Float : defaultPixelFormat
         if layer.pixelFormat != targetPixelFormat {
             layer.pixelFormat = targetPixelFormat
@@ -1709,6 +1700,9 @@ final class MetalPreviewView: NSView {
     let containerController = PreviewLayerContainerController()
     private var pointerTrackingArea: NSTrackingArea?
     private var lastPointerLocation: NSPoint?
+    private var hasReportedDisplayID = false
+    private var lastReportedDisplayID: Int?
+    private var lastReportedEDRHeadroom: CGFloat?
     private var immersive = false
     private var hdr10Active = false
     private var hdrDisplayStyle: HDRDisplayStyle = .defaultStyle
@@ -1721,8 +1715,7 @@ final class MetalPreviewView: NSView {
     override func makeBackingLayer() -> CALayer {
         let layer = CAMetalLayer()
         layer.device = MTLCreateSystemDefaultDevice()
-        layer.pixelFormat =
-            ProcessInfo.processInfo.environment["PLAYGLIDE_PREVIEW_10BIT"] == "0" ? .bgra8Unorm : .bgr10a2Unorm
+        layer.pixelFormat = PreviewContainerPolicy.defaultPreviewPixelFormat
         // All preview outputs write via MTLRenderCommandEncoder, allowing lossless TBDR
         // framebuffer compression and Apple Silicon fullscreen Direct-to-Display scanout.
         layer.framebufferOnly = true
@@ -1757,6 +1750,19 @@ final class MetalPreviewView: NSView {
         hdr10Active = value
         syncLayerColorContainer()
     }
+    func reportDisplayIDIfNeeded() {
+        let current = displayID
+        guard !hasReportedDisplayID || lastReportedDisplayID != current else { return }
+        hasReportedDisplayID = true
+        lastReportedDisplayID = current
+        onDisplayIDChange?(current)
+    }
+    func reportEDRHeadroomIfNeeded() {
+        let current = effectiveDisplayEDRHeadroom
+        if let last = lastReportedEDRHeadroom, abs(last - current) <= 0.005 { return }
+        lastReportedEDRHeadroom = current
+        onDisplayEDRChange?(current)
+    }
     private func syncLayerColorContainer() {
         guard let layer = layer as? CAMetalLayer else { return }
         let headroom = displayEDRHeadroom
@@ -1764,6 +1770,7 @@ final class MetalPreviewView: NSView {
         let desired = PreviewContainerPolicy.containerState(
             hdr10Input: hdr10Active, displayEDRHeadroom: headroom, immersive: immersive, referencePQ: refPQ)
         containerController.applyOnMainThread(desired, to: layer)
+        lastReportedEDRHeadroom = effectiveDisplayEDRHeadroom
         onDisplayEDRChange?(effectiveDisplayEDRHeadroom)
     }
     override func updateTrackingAreas() {
@@ -1799,7 +1806,11 @@ final class MetalPreviewView: NSView {
     }
     override func viewWillMove(toWindow newWindow: NSWindow?) {
         stopObservingWindow()
-        if newWindow == nil { onDisplayIDChange?(nil) }
+        if newWindow == nil {
+            hasReportedDisplayID = false
+            lastReportedDisplayID = nil
+            onDisplayIDChange?(nil)
+        }
         super.viewWillMove(toWindow: newWindow)
     }
     override func viewDidMoveToWindow() {
@@ -1819,7 +1830,7 @@ final class MetalPreviewView: NSView {
                 self, selector: #selector(screenParametersDidChange(_:)),
                 name: NSScreen.colorSpaceDidChangeNotification, object: nil)
         }
-        onDisplayIDChange?(displayID)
+        reportDisplayIDIfNeeded()
         onScreenChange?(maximumFPS)
         syncLayerColorContainer()
         resizeSurface()
@@ -1833,13 +1844,13 @@ final class MetalPreviewView: NSView {
         NotificationCenter.default.removeObserver(self, name: NSWindow.didChangeScreenNotification, object: window)
     }
     @objc private func windowDidChangeScreen(_ notification: Notification) {
-        onDisplayIDChange?(displayID)
+        reportDisplayIDIfNeeded()
         onScreenChange?(maximumFPS)
         syncLayerColorContainer()
         resizeSurface()
     }
     @objc private func screenParametersDidChange(_ notification: Notification) {
-        onDisplayIDChange?(displayID)
+        reportDisplayIDIfNeeded()
         onScreenChange?(maximumFPS)
         syncLayerColorContainer()
         resizeSurface()
@@ -2359,46 +2370,35 @@ private final class PreviewRenderer: NSObject, CAMetalDisplayLinkDelegate {
             selection = nil
         }
         let callbackTime = selection == nil ? started : mediaHostTime()
-        guard mailbox.acquireGPU(at: callbackTime, target: targetTime, generation: selection?.generation) else {
-            logCB("gpuBusy")
-            return
-        }
-        guard let queue, let imageRenderer else {
-            mailbox.releaseGPU()
-            return
-        }
+        guard let queue, let imageRenderer else { return }
         let expectedSize = currentDrawableSize()
-        guard expectedSize.width > 0, expectedSize.height > 0 else {
-            mailbox.releaseGPU()
-            return
-        }
+        guard expectedSize.width > 0, expectedSize.height > 0 else { return }
         // Live pairs use capture host-time anchors. Account for the system's scanout
         // lead before comparing deadlines, or a future timestamp discards valid frames.
         let now = mediaHostTime()
         let clockSample = selection == nil ? now : started
         let sourceTime = selection?.sourceTime ?? displayClock.sourceTime(target: targetTime, now: clockSample)
         let allowRedundantRedraw = selection == nil || now + 0.0007 < displayUpdate.targetTimestamp
-        guard
-            let frame = mailbox.next(
-                now: sourceTime, refreshInterval: refresh, observedAt: callbackTime, target: targetTime,
-                holdingCurrent: true, allowRedundantRedraw: allowRedundantRedraw, generation: selection?.generation)
-        else {
+        let frame: PresentationFrame
+        let compare: Bool
+        switch mailbox.acquireAndSelectPreviewFrame(
+            at: callbackTime, target: targetTime, now: sourceTime,
+            refreshInterval: refresh, displayLead: max(0, targetTime - clockSample),
+            allowRedundantRedraw: allowRedundantRedraw, generation: selection?.generation)
+        {
+        case .gpuBusy:
+            logCB("gpuBusy")
+            return
+        case .noFrame:
             logCB(
                 "noFrame",
                 extra:
                     "allowRedraw=\(allowRedundantRedraw) waitMs=\(String(format: "%.2f", (callbackTime - started) * 1000))"
             )
-            mailbox.releaseGPU()
             return
-        }
-        mailbox.mutate(frame.generation) {
-            if let refresh, refresh > 0 { $0.displayInterval = refresh }
-            $0.displayLead = max(0, targetTime - clockSample)
-        }
-        let compare = mailbox.showsOriginal
-        guard mailbox.isCurrentPreviewFrame(frame) else {
-            mailbox.releaseGPU()
-            return
+        case .selected(let selectedFrame, let showOriginal):
+            frame = selectedFrame
+            compare = showOriginal
         }
         let wantsHDR10 =
             frame.hybridRecipe?.isHDR10PQ ?? frame.video.pixelBuffer.withUnsafeBuffer { PixelConverter.isHDR10PQ($0) }
@@ -2475,24 +2475,15 @@ private final class PreviewRenderer: NSObject, CAMetalDisplayLinkDelegate {
             let latestGPUExecution = self.latestGPUExecution
             command.addCompletedHandler { completed in
                 withExtendedLifetime(frame) {}
-                mailbox.releaseGPU()
                 let gpuDuration =
                     completed.gpuEndTime > completed.gpuStartTime
                     ? completed.gpuEndTime - completed.gpuStartTime : 0
                 if gpuDuration > 0 {
                     latestGPUExecution.record(gpuDuration)
                 }
-                mailbox.mutate(frame.generation) {
-                    $0.commandCompletionLatency.record(capturedAt: submittedAt, presentedAt: mediaHostTime())
-                    if let error = completed.error {
-                        $0.error = AppText(
-                            "GPU 呈现失败：\(error.localizedDescription)",
-                            "GPU presentation failed: \(error.localizedDescription)")
-                    }
-                    if gpuDuration > 0 {
-                        $0.renderMilliseconds = gpuDuration * 1000
-                    }
-                }
+                mailbox.completeGPU(
+                    generation: frame.generation, submittedAt: submittedAt, completedAt: mediaHostTime(),
+                    gpuDuration: gpuDuration, error: completed.error)
             }
             // Schedule presentation through the command buffer so WindowServer never races ahead of GPU scheduling.
             command.present(drawable)

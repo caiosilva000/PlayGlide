@@ -157,9 +157,8 @@ struct PendingWindowSurface: @unchecked Sendable {
 final class WindowFrameSampler: Sendable {
     /// Align fixed-rate window sampling phase with SCStream surface arrivals and defer CoreImage rendering
     /// until a surface is actually sampled (`PLAYGLIDE_WINDOW_PHASE_LOCK=0` opts out for A/B rollback).
-    static var phaseLockEnabled: Bool {
+    static let phaseLockEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_WINDOW_PHASE_LOCK"] != "0"
-    }
 
     private struct State {
         var latest: VideoFrame?

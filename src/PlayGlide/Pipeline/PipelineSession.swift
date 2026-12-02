@@ -5,14 +5,12 @@ import Foundation
 actor PipelineSession {
     /// Run `PipelineSession` and `FrameProcessor` actors on dedicated `.userInteractive` serial queues
     /// to prevent QoS dips between capture callbacks and presentation (`PLAYGLIDE_PIPELINE_UI_QOS=0` opts out).
-    static var userInteractiveQoSEnabled: Bool {
+    static let userInteractiveQoSEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_PIPELINE_UI_QOS"] != "0"
-    }
     /// Reset deduplication and interpolation references whenever input color mode transitions between SDR
     /// and HDR10 PQ (`PLAYGLIDE_COLOR_MODE_RESET=0` restores legacy size/epoch-only input resets for A/B).
-    static var colorModeResetEnabled: Bool {
+    static let colorModeResetEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_COLOR_MODE_RESET"] != "0"
-    }
 
     static func inputResetReason(
         previousSize: VideoSize?, size: VideoSize,
@@ -295,9 +293,8 @@ actor PipelineSession {
                         contentWork: duplicateWork + detection, contentHitch: cadence.contentHitch,
                         phaseSlipOffset: cadence.phaseSlipOffset
                     ) {
-                        [mailbox, generation] output in
-                        mailbox.mutate(generation) { if output.generated { $0.generated += 1 } }
-                        mailbox.enqueue(output)
+                        [mailbox] output in
+                        mailbox.enqueue(output, countGenerated: true)
                     }
                     let transportInterval = frame.duration.seconds
                     let contentInterval = interval.seconds

@@ -152,9 +152,8 @@ struct ReleaseUpdateChecker: Sendable {
         }
     }
 
-    static var isDisabledByEnvironment: Bool {
+    static let isDisabledByEnvironment =
         ProcessInfo.processInfo.environment["PLAYGLIDE_DISABLE_UPDATE_CHECK"] == "1"
-    }
 
     static func shouldRunAutomaticCheck(lastCheckedAt: Date?, now: Date = Date()) -> Bool {
         guard !isDisabledByEnvironment else { return false }

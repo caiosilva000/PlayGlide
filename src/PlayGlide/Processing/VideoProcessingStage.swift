@@ -110,22 +110,19 @@ struct ProcessingPlan: Sendable, Equatable {
 
 actor FrameProcessor: VideoProcessingStage {
     /// Enable `HybridInterpolator` for even-sized 2× window capture (`PLAYGLIDE_WINDOW_HYBRID=0` opts out).
-    static var windowHybridEnabled: Bool {
+    static let windowHybridEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_WINDOW_HYBRID"] != "0"
-    }
 
     /// Enable `HybridInterpolator` for <=1080p 2× inputs (`⌘1` 1:1 zero-copy hybrid + `⌘2` 720p ANE SRAM fast path;
     /// `PLAYGLIDE_HYBRID_1080P=0` reverts to bare VideoToolbox Low Latency for A/B rollback).
-    static var hybrid1080pEnabled: Bool {
+    static let hybrid1080pEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_HYBRID_1080P"] != "0"
-    }
 
     /// Opt-in 60→120 (2×) interpolation on 60 Hz capture formats (`PLAYGLIDE_60_TO_120_ON_60HZ=1`);
     /// default keeps 30↔60 dynamic 1× menu passthrough on 60 Hz formats while 120 Hz capture formats
     /// (1440p120 / 1080p120) run 60→120 and 40→120 automatically.
-    static var sixtyToOneTwentyOnSixtyHzEnabled: Bool {
+    static let sixtyToOneTwentyOnSixtyHzEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_60_TO_120_ON_60HZ"] == "1"
-    }
 
     static func supportsWindowHybrid(
         size: VideoSize, settings: SessionDraft,

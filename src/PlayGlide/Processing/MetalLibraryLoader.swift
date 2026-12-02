@@ -6,9 +6,8 @@ import Synchronization
 /// runtime MSL source compilation for A/B comparison), validating that every required shader entry point is present
 /// before falling back cleanly to the bundled `.metal` shader resource.
 enum MetalLibraryLoader {
-    static var precompiledMetallibEnabled: Bool {
+    static let precompiledMetallibEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_PRECOMPILED_METALLIB"] != "0"
-    }
 
     private final class LibraryBox: @unchecked Sendable {
         let library: any MTLLibrary

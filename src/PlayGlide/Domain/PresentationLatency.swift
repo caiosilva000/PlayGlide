@@ -234,6 +234,23 @@ struct PipelinePressureMonitor: Sendable {
         now: Double, interval: Double, processing: [Double], processed: Int, ingress: Int,
         cadence: Int, expired: Int, held: Bool
     ) -> PipelinePressure {
+        let windowCount = interval.isFinite && interval > 0 ? max(8, min(120, Int(2 / interval))) : 0
+        let mean: Double
+        if windowCount > 0, !processing.isEmpty {
+            let costs = processing.suffix(windowCount)
+            mean = costs.reduce(0, +) / Double(costs.count)
+        } else {
+            mean = 0
+        }
+        return update(
+            now: now, interval: interval, processingCount: processing.count, processingMean: mean,
+            processed: processed, ingress: ingress, cadence: cadence, expired: expired, held: held)
+    }
+
+    mutating func update(
+        now: Double, interval: Double, processingCount: Int, processingMean: Double, processed: Int, ingress: Int,
+        cadence: Int, expired: Int, held: Bool
+    ) -> PipelinePressure {
         if startedAt == nil { startedAt = now }
         if lastProcessed != processed {
             lastProcessed = processed
@@ -250,14 +267,12 @@ struct PipelinePressureMonitor: Sendable {
             calmSince = nil
             return state
         }
-        guard now - (startedAt ?? now) >= 3, interval.isFinite, interval > 0, processing.count >= 16 else {
+        guard now - (startedAt ?? now) >= 3, interval.isFinite, interval > 0, processingCount >= 16 else {
             state = .warmingUp
             return state
         }
-        let costs = processing.suffix(max(8, min(120, Int(2 / interval))))
-        let mean = costs.reduce(0, +) / Double(costs.count)
         let candidate: PipelinePressure
-        if now - lastProgressAt <= 2 && mean > interval * 1000 * 1.05 {
+        if now - lastProgressAt <= 2 && processingMean > interval * 1000 * 1.05 {
             candidate = .processing
         } else if cadence - before.cadence >= 2 {
             candidate = .inputCadence
@@ -292,6 +307,32 @@ struct PresentationLatency: Sendable {
         guard next > 0 else { return storage }
         return Array(storage[next...] + storage[..<next])
     }
+    /// Copies raw sample values into a fresh buffer without incrementing `storage`'s copy-on-write refcount.
+    func copyRawSamples() -> [Double] {
+        guard !storage.isEmpty else { return [] }
+        var copy: [Double] = []
+        copy.reserveCapacity(storage.count)
+        copy.append(contentsOf: storage)
+        return copy
+    }
+    /// Computes the sample count and arithmetic mean of the most recent `windowSamples` entries without allocation.
+    func recentWindowSummary(windowSamples: Int) -> (count: Int, mean: Double) {
+        let totalCount = storage.count
+        guard totalCount > 0, windowSamples > 0 else { return (totalCount, 0) }
+        let sampleCount = min(totalCount, windowSamples)
+        var sum = 0.0
+        if totalCount < capacity {
+            for index in (totalCount - sampleCount)..<totalCount {
+                sum += storage[index]
+            }
+        } else {
+            for offset in 0..<sampleCount {
+                let index = (next - 1 - offset + capacity) % capacity
+                sum += storage[index]
+            }
+        }
+        return (totalCount, sum / Double(sampleCount))
+    }
     mutating func record(capturedAt: Double, presentedAt: Double) {
         guard capturedAt.isFinite, presentedAt.isFinite, capturedAt > 0, presentedAt >= capturedAt else { return }
         record(seconds: presentedAt - capturedAt)
@@ -307,6 +348,20 @@ struct PresentationLatency: Sendable {
             if next == capacity { next = 0 }
         }
     }
+    func percentiles() -> (p50: Double, p95: Double, p99: Double)? {
+        guard !isEmpty else { return nil }
+        return Self.percentiles(from: storage)
+    }
+    static func percentiles(from values: [Double]) -> (p50: Double, p95: Double, p99: Double)? {
+        guard !values.isEmpty else { return nil }
+        let sorted = values.sorted()
+        let last = Double(sorted.count - 1)
+        return (
+            p50: sorted[Int(last * 0.5)],
+            p95: sorted[Int(last * 0.95)],
+            p99: sorted[Int(last * 0.99)]
+        )
+    }
     var p50: Double? { percentile(0.5) }
     var p95: Double? { percentile(0.95) }
     var p99: Double? { percentile(0.99) }
@@ -320,14 +375,12 @@ struct PresentationLatency: Sendable {
 /// Maps source PTS onto the callback clock without changing either endpoint's media timestamp.
 /// A single late callback does not move the presentation phase; two agree on a clock jump.
 struct CaptureClock: Sendable {
-    static var decoupleTransportFloor: Bool {
+    static let decoupleTransportFloor =
         ProcessInfo.processInfo.environment["PLAYGLIDE_CLOCK_TRANSPORT_FLOOR"] != "0"
-    }
     /// Use asymmetric lower-envelope tracking (fast downward attack, slow upward release) to lock onto
     /// the zero-queue arrival floor under one-sided UVC burst sawtooth (`PLAYGLIDE_CLOCK_LOWER_ENVELOPE=1`).
-    static var lowerEnvelopeEnabled: Bool {
+    static let lowerEnvelopeEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_CLOCK_LOWER_ENVELOPE"] == "1"
-    }
     private static let lockWarmupSamples = 60
     private static let transportJitterFloor = 0.011
     private let tracksLowerEnvelope: Bool
@@ -400,9 +453,8 @@ struct DrawableSelectionBudget {
     /// Include completed Metal GPU execution duration in the late-selection submission budget
     /// (`PLAYGLIDE_BUDGET_GPU_TIME=1` remains opt-in: real PS5 4K@59.94 HDR10 ABBA showed adding GPU time
     /// onto `CAMetalDisplayLink.targetTimestamp` shrinks late-selection wait and regresses `interval p99`).
-    static var budgetGPUTimeEnabled: Bool {
+    static let budgetGPUTimeEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_BUDGET_GPU_TIME"] == "1"
-    }
 
     /// Keep 1.8 ms minimum margin before `targetTimestamp` (Direct Metal encode+render takes ~0.3 ms;
     /// `recordEncoding` / `recordGPUExecution` dynamically widen the margin for slower paths) while allowing
@@ -477,9 +529,8 @@ struct DrawableSelectionBudget {
 }
 
 struct LivePairTiming: Sendable {
-    static var exactBootstrapEnabled: Bool {
+    static let exactBootstrapEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_BOOTSTRAP_EXACT"] != "0"
-    }
 
     let sequence: Int64
     let sourcePTS: Double
@@ -542,15 +593,13 @@ struct LiveFrameTiming: Sendable {
 struct LivePresentationController: Sendable {
     /// Preserve `CaptureClock` and recent readiness samples on continuous-PTS `cadenceChanged` resets
     /// instead of re-entering cold bootstrap (`PLAYGLIDE_PRESERVE_CONTINUOUS_CLOCK=0` opts out for A/B).
-    static var preserveContinuousClockEnabled: Bool {
+    static let preserveContinuousClockEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_PRESERVE_CONTINUOUS_CLOCK"] != "0"
-    }
 
     /// Smoothly decay 1× passthrough scheduling delay toward the cold floor during sustained 60 fps menus
     /// while preserving learned 2× readiness for instant return (`PLAYGLIDE_PASSTHROUGH_DELAY_DECAY=1`).
-    static var passthroughDelayDecayEnabled: Bool {
+    static let passthroughDelayDecayEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_PASSTHROUGH_DELAY_DECAY"] == "1"
-    }
 
     static let minimumSevereExecution = 0.1
     private static let readinessWindow = 1.0
@@ -571,9 +620,8 @@ struct LivePresentationController: Sendable {
     /// Back off shrink cooldown to 2.5–4.0 s when recurring ANE DVFS waves repeatedly trigger re-expansion
     /// within 4 s of shrinking, so `selectedDelay` stops shrinking repeatedly off the same cliff
     /// (`PLAYGLIDE_ADAPTIVE_SHRINK_COOLDOWN=0` restores fixed 0.25 s cooldown for A/B rollback).
-    static var adaptiveShrinkCooldownEnabled: Bool {
+    static let adaptiveShrinkCooldownEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_ADAPTIVE_SHRINK_COOLDOWN"] != "0"
-    }
 
     private var samples: [Sample] = []
     private var resumeSampleWindow: (oldest: Double, expires: Double)?
@@ -589,6 +637,7 @@ struct LivePresentationController: Sendable {
     private var recurringReexpansions = 0
     private var settlingAfterBootstrap = false
     private let adaptiveShrinkCooldown: Bool
+    private let preservesLongPassthroughHold: Bool
     private var overrunEndedAt: Double?
     private var previousInterval = 0.0
     private var work: [WorkSample] = []
@@ -604,8 +653,12 @@ struct LivePresentationController: Sendable {
     var sampleCount: Int { samples.count }
     var hasLearnedDelay: Bool { selectedDelay > 0 || passthroughDelay != nil }
 
-    init(adaptiveShrinkCooldown: Bool = LivePresentationController.adaptiveShrinkCooldownEnabled) {
+    init(
+        adaptiveShrinkCooldown: Bool = LivePresentationController.adaptiveShrinkCooldownEnabled,
+        preservesLongPassthroughHold: Bool = ContentCadence.highRefresh120HzHysteresisEnabled
+    ) {
         self.adaptiveShrinkCooldown = adaptiveShrinkCooldown
+        self.preservesLongPassthroughHold = preservesLongPassthroughHold
     }
 
     mutating func resetTiming(retainingReadinessAt now: Double? = nil, preservingClock: Bool = false) {
@@ -616,6 +669,18 @@ struct LivePresentationController: Sendable {
         hasWorkInCurrentTiming = false
         overrunEndedAt = nil
         // Keep the overload hold and its probe schedule across reference resets.
+        if preservesLongPassthroughHold, let now, passthroughActive {
+            // Freeze passthrough delay decay across menu static holds even when 60 fps passthrough lasted
+            // longer than 2 s without appending 2× readiness samples, preserving both `passthroughDelay`
+            // and learned 2× readiness for instant return to interpolation.
+            passthroughFramesSinceStart = 0
+            if let last = samples.last?.time, now >= last, now - last > ContentCadence.maximumInterpolationGap {
+                let relearningTime = Double(Self.minimumReadinessSamples + 2) * previousInterval
+                resumeSampleWindow = (last - Self.readinessWindow, now + min(Self.readinessWindow, relearningTime))
+                needsResumeSeed = true
+            }
+            return
+        }
         guard let now, let last = samples.last?.time, now >= last, now - last <= Self.maximumReadinessHold else {
             clearReadiness()
             previousInterval = 0

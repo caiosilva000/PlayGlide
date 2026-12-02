@@ -216,9 +216,8 @@ actor CaptureCatalog {
 
     /// Expose uncompressed 120 Hz UVC capture modes (e.g. 1440p120 / 1080p120 on Elgato 4K X) and unlock
     /// high-refresh 60→120 (2×) and 40→120 (3×) interpolation pipelines (`PLAYGLIDE_ALLOW_120HZ_CAPTURE=0` opts out).
-    static var allow120HzCaptureEnabled: Bool {
+    static let allow120HzCaptureEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_ALLOW_120HZ_CAPTURE"] != "0"
-    }
 
     static func maximumFrameRate(allow120Hz: Bool = CaptureCatalog.allow120HzCaptureEnabled) -> Double {
         allow120Hz ? 120.1 : 60.01
@@ -870,21 +869,19 @@ private final class CaptureAudioDelegate: NSObject, AVCaptureAudioDataOutputSamp
 final class CaptureAudioMonitor: Sendable {
     /// Pump newly received capture audio packets immediately under the same lock instead of waiting
     /// up to 5 ms for the periodic timer (`PLAYGLIDE_AUDIO_IMMEDIATE_PUMP=0` opts out independently).
-    static var immediatePumpEnabled: Bool {
+    static let immediatePumpEnabled: Bool = {
         if let value = ProcessInfo.processInfo.environment["PLAYGLIDE_AUDIO_IMMEDIATE_PUMP"] {
             return value != "0"
         }
         return PresentationMode.fastPassthroughEnabled
-    }
+    }()
     /// Smooth audio continuity under transient video pauses, hot mode switches, USB timestamp micro-jitter,
     /// and tight CoreAudio output latency (`PLAYGLIDE_AUDIO_SMOOTH_SYNC=0` restores legacy behavior for A/B).
-    static var smoothSyncEnabled: Bool {
+    static let smoothSyncEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_AUDIO_SMOOTH_SYNC"] != "0"
-    }
     /// Emit opt-in audio synchronization diagnostics to stderr (`PLAYGLIDE_AUDIO_TRACE=1`).
-    static var traceEnabled: Bool {
+    static let traceEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_AUDIO_TRACE"] == "1"
-    }
 
     private struct TraceWindow {
         var lastSummaryHost: Double = 0

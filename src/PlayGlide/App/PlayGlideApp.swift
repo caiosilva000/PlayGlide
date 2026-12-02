@@ -37,7 +37,7 @@ enum PlayGlideLauncher {
 }
 
 struct PlayGlideApp: App {
-    @StateObject private var workspace = WorkspaceModel(defaults: .standard)
+    @State private var workspace = WorkspaceModel(defaults: .standard)
     @AppStorage(AppLanguage.preferenceKey) private var language = AppLanguage.system
     @AppStorage("com.eliosxie.PlayGlide.lightAppearance") private var usesLightAppearance = false
 
@@ -116,7 +116,7 @@ struct PlayGlideApp: App {
                     workspace.originalComparison.toggle()
                 }
                 .keyboardShortcut("c", modifiers: [.command, .option])
-                .disabled(!workspace.active || workspace.statistics.lastOutputTime == 0)
+                .disabled(!workspace.active || !workspace.hasOutput)
                 Button(
                     workspace.fullscreenHUDVisible
                         ? interfaceLanguage.text("隐藏全屏帧率角标", "Hide Fullscreen FPS Badge")

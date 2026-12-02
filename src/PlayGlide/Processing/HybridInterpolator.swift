@@ -21,14 +21,16 @@ final class HybridInterpolator {
 
         static let configured =
             Self(rawValue: ProcessInfo.processInfo.environment["PLAYGLIDE_HYBRID_DETAIL"] ?? "") ?? .detail
+        private static let configuredSharpen =
+            Float(ProcessInfo.processInfo.environment["PLAYGLIDE_HYBRID_SHARPEN"] ?? "")
 
         var usesMotion: Bool { self == .detail || self == .detailOnly }
         var sharpenStrength: Float {
             switch self {
             case .cas:
-                return Float(ProcessInfo.processInfo.environment["PLAYGLIDE_HYBRID_SHARPEN"] ?? "") ?? 0.14
+                return Self.configuredSharpen ?? 0.14
             case .detail:
-                return Float(ProcessInfo.processInfo.environment["PLAYGLIDE_HYBRID_SHARPEN"] ?? "") ?? 0.10
+                return Self.configuredSharpen ?? 0.10
             case .none, .detailOnly:
                 return 0
             }
@@ -201,71 +203,58 @@ final class HybridInterpolator {
 
     private static let pipelineCache = Mutex<[UInt64: HybridPipelines]>([:])
 
-    static var lazyResourcesEnabled: Bool {
+    static let lazyResourcesEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_HYBRID_LAZY_RESOURCES"] != "0"
-    }
     /// Contrast-gated background motion borrowing around static high-contrast HUD text
     /// (`PLAYGLIDE_HYBRID_HUD_DEHALO=0` opts out for A/B rollback).
-    static var hudDehaloEnabled: Bool {
+    static let hudDehaloEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_HYBRID_HUD_DEHALO"] != "0"
-    }
     /// Fuse hybrid midpoint composition directly into the 10-bit `MTLFXSpatialScaler` input texture on one
     /// `MTLCommandBuffer` (`PLAYGLIDE_SPATIAL_DEFERRED_COMPOSE=0` restores eager 420v round-trip for A/B rollback).
-    static var spatialDeferredComposeEnabled: Bool {
+    static let spatialDeferredComposeEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_SPATIAL_DEFERRED_COMPOSE"] != "0"
-    }
     /// Fallback to the ready VT midpoint instead of holding the previous original frame if deferred hybrid
     /// texture mapping fails (`PLAYGLIDE_DEFERRED_FALLBACK_MIDPOINT=0` restores previous-frame placeholder).
-    static var deferredFallbackMidpointEnabled: Bool {
+    static let deferredFallbackMidpointEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_DEFERRED_FALLBACK_MIDPOINT"] != "0"
-    }
     /// Use IEEE-754 exponent bit-mask checks for motion vectors so Metal's default fast-math mode cannot
     /// optimize `isfinite()` away (`PLAYGLIDE_SHADER_SAFE_FINITE=0` restores legacy `isfinite` for A/B).
-    static var shaderSafeFiniteEnabled: Bool {
+    static let shaderSafeFiniteEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_SHADER_SAFE_FINITE"] != "0"
-    }
     /// Precompute hybrid `selectMotion` asynchronously into a bounded 3-slot Metal texture pool synced via
     /// `MTLSharedEvent` so the display link callback skips compute work (`PLAYGLIDE_PRECOMPUTE_MOTION_DETAIL=0`
     /// opts out for A/B rollback).
-    static var precomputeMotionDetailEnabled: Bool {
+    static let precomputeMotionDetailEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_PRECOMPUTE_MOTION_DETAIL"] != "0"
-    }
     /// Fuse CPU 2:1 NV12 luma and chroma downscale into a single parallel barrier and move 540p forward
     /// downscaling into the concurrent motion-estimation task (`PLAYGLIDE_FUSED_CPU_SHRINK=1`).
-    static var fusedCPUShrinkEnabled: Bool {
+    static let fusedCPUShrinkEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_FUSED_CPU_SHRINK"] == "1"
-    }
     /// Preserve paired moving-detail sharpness on MetalFX Spatial 4K paths without disturbing static HUD
     /// (`PLAYGLIDE_SPATIAL_MOVING_DETAIL=0` opts out for A/B rollback).
-    static var spatialMovingDetailEnabled: Bool {
+    static let spatialMovingDetailEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_SPATIAL_MOVING_DETAIL"] != "0"
-    }
     /// Protect fast-moving small icons crossing smooth static backgrounds via local 3×3 envelope
     /// breakout gating without degrading high-contrast static text (`PLAYGLIDE_HYBRID_ICON_ENVELOPE=0` opts out).
-    static var iconEnvelopeEnabled: Bool {
+    static let iconEnvelopeEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_HYBRID_ICON_ENVELOPE"] != "0"
-    }
     /// Modulate midpoint CAS inversely with motion-detail confidence `(1 - 0.65 * conf)` so occlusion fallback
     /// regions match native 4K sharpness without over-sharpening recovered moving detail (`PLAYGLIDE_ADAPTIVE_CAS=0`
     /// opts out for A/B rollback).
-    static var adaptiveCASEnabled: Bool {
+    static let adaptiveCASEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_ADAPTIVE_CAS"] != "0"
-    }
     /// Unconditionally enforce forward-backward cycle consistency (including bilateral collapse on symmetric-error
     /// periodic textures such as fences and grass; `PLAYGLIDE_STRICT_FB_CONSISTENCY=0` opts out for A/B rollback).
-    static var strictFBConsistencyEnabled: Bool {
+    static let strictFBConsistencyEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_STRICT_FB_CONSISTENCY"] != "0"
-    }
     /// Cap post-VT wait on concurrent media-engine motion estimation to the remaining midpoint scheduling budget
     /// (`PLAYGLIDE_BOUNDED_ME_WAIT=0` opts out for A/B rollback; falls back to ready backward ME or pure VT).
-    static var boundedMotionWaitEnabled: Bool {
+    static let boundedMotionWaitEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_BOUNDED_ME_WAIT"] != "0"
-    }
     /// Align 4:2:0 chroma siting and skip redundant 1:1 luma/chroma difference taps when `low == input`
     /// (`PLAYGLIDE_IDENTITY_HYBRID_SITING_FIX=0` opts out for A/B rollback).
-    static var identityHybridSitingFixEnabled: Bool {
+    static let identityHybridSitingFixEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_IDENTITY_HYBRID_SITING_FIX"] != "0"
-    }
 
     let input: VideoSize
     let low: VideoSize

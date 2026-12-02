@@ -100,9 +100,8 @@ final class FlowInterpolator {
     /// Preserve HDR10 PQ pixel encoding and BT.2020/ST.2084 attachments across explicit optical-flow and
     /// VideoToolbox FRC backends so generated frames match original frame luminance and color
     /// (`PLAYGLIDE_FLOW_HDR_PASSTHROUGH=0` opts out for A/B rollback).
-    static var hdrPassthroughEnabled: Bool {
+    static let hdrPassthroughEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_FLOW_HDR_PASSTHROUGH"] != "0"
-    }
     private let staticFlowLimit: Float
     private let preservesHDR10: Bool
     var hdr10ReferencePQOverride: Bool?

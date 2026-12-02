@@ -1,10 +1,57 @@
 import AppKit
-import Combine
 import Foundation
+import Observation
 
 @MainActor
-final class WorkspaceModel: ObservableObject {
-    @Published var draft = SessionDraft() {
+@Observable
+final class LiveTelemetryModel {
+    var inputFPS = 0.0
+    var contentFPS = 0.0
+    var presentedFPS = 0.0
+    var generatedFPS = 0.0
+    var pressure = PipelinePressure.warmingUp
+    var recentReplacements = 0
+    var presentationLatencyP50: Double?
+    var presentationLatencyP95: Double?
+    var audioSyncErrorMilliseconds: Double?
+    var activeEffectiveMultiplier = 1
+    var fgHeld = false
+    var passthroughFrames = 0
+    var contentInterval = 0.0
+
+    var overloaded: Bool { pressure.isWarning }
+
+    func performanceMessage(active: Bool) -> AppText {
+        guard active else { return PipelinePressure.normal.message }
+        if pressure == .normal, recentReplacements > 0 {
+            return AppText(
+                "采集有过短暂波动，现已恢复稳定。",
+                "Capture briefly skipped frames and has stabilized.")
+        }
+        return pressure.message
+    }
+
+    func reset() {
+        inputFPS = 0
+        contentFPS = 0
+        presentedFPS = 0
+        generatedFPS = 0
+        pressure = .warmingUp
+        recentReplacements = 0
+        presentationLatencyP50 = nil
+        presentationLatencyP95 = nil
+        audioSyncErrorMilliseconds = nil
+        activeEffectiveMultiplier = 1
+        fgHeld = false
+        passthroughFrames = 0
+        contentInterval = 0
+    }
+}
+
+@MainActor
+@Observable
+final class WorkspaceModel {
+    var draft = SessionDraft() {
         didSet {
             savePreferences()
             scheduleHotApplyIfPossible()
@@ -13,34 +60,46 @@ final class WorkspaceModel: ObservableObject {
     private static let inspectorVisibleKey = "com.eliosxie.PlayGlide.inspectorVisible"
     private static let fullscreenHUDVisibleKey = "com.eliosxie.PlayGlide.fullscreenHUDVisible"
 
-    @Published var inspectorVisible = true {
+    var inspectorVisible = true {
         didSet {
             guard !loadingPreferences, let defaults else { return }
             defaults.set(inspectorVisible, forKey: Self.inspectorVisibleKey)
         }
     }
-    @Published var audioControls = AudioPlaybackControls() {
+    var audioControls = AudioPlaybackControls() {
         didSet {
             mailbox.setAudioControls(audioControls)
             savePreferences()
         }
     }
-    @Published private(set) var devices: [CaptureDeviceDescriptor] = []
-    @Published private(set) var audioDevices: [CaptureAudioDeviceDescriptor] = []
-    @Published private(set) var audioOutputDevices: [AudioOutputDeviceDescriptor] = []
-    @Published private(set) var state: SessionState = .idle
-    @Published private(set) var statistics = PipelineStatistics()
-    @Published private(set) var inputFPS = 0.0
-    @Published private(set) var contentFPS = 0.0
-    @Published private(set) var presentedFPS = 0.0
-    @Published private(set) var generatedFPS = 0.0
-    @Published private(set) var pressure = PipelinePressure.warmingUp
-    @Published private(set) var applied: SessionDraft?
-    @Published var errorMessage: AppText?
-    @Published var originalComparison = false {
+    private(set) var devices: [CaptureDeviceDescriptor] = []
+    private(set) var audioDevices: [CaptureAudioDeviceDescriptor] = []
+    private(set) var audioOutputDevices: [AudioOutputDeviceDescriptor] = []
+    private(set) var state: SessionState = .idle
+    private(set) var statistics = PipelineStatistics()
+    private(set) var hasOutput = false
+    private(set) var inputSize: VideoSize?
+    private(set) var outputSize: VideoSize?
+    private(set) var outputFrameDuration: Double = 0
+    private(set) var detectedHDR10 = false
+    private var activeSignalWarning: AppText?
+    private(set) var audioStatus = AppText("未启用", "Disabled")
+    private(set) var activeModeFGHeld = false
+    private(set) var activeModeEffectiveMultiplier = 1
+    private(set) var activeModePassthrough = false
+    private(set) var activeModeHighRefreshPassthrough = false
+    let telemetry = LiveTelemetryModel()
+    var inputFPS: Double { telemetry.inputFPS }
+    var contentFPS: Double { telemetry.contentFPS }
+    var presentedFPS: Double { telemetry.presentedFPS }
+    var generatedFPS: Double { telemetry.generatedFPS }
+    var pressure: PipelinePressure { telemetry.pressure }
+    private(set) var applied: SessionDraft?
+    var errorMessage: AppText?
+    var originalComparison = false {
         didSet { mailbox.compareOriginal(originalComparison) }
     }
-    @Published var immersive = false {
+    var immersive = false {
         didSet {
             if immersive {
                 if !oldValue {
@@ -55,19 +114,19 @@ final class WorkspaceModel: ObservableObject {
             syncSystemHDRMode()
         }
     }
-    @Published private(set) var fullscreenControlsVisible = false
-    @Published private(set) var fullscreenChromeHovering = false
-    @Published private(set) var waitingForInput = false
-    @Published private(set) var displayEDRHeadroom: Double = 1.0
-    @Published private(set) var updateStatus: UpdateCheckStatus = .idle
-    @Published private(set) var dismissedUpdateTag: String?
+    private(set) var fullscreenControlsVisible = false
+    private(set) var fullscreenChromeHovering = false
+    private(set) var waitingForInput = false
+    private(set) var displayEDRHeadroom: Double = 1.0
+    private(set) var updateStatus: UpdateCheckStatus = .idle
+    private(set) var dismissedUpdateTag: String?
     let appVersion: AppVersionInfo
-    @Published var previewExpanded = false {
+    var previewExpanded = false {
         didSet { if !previewExpanded { refreshStatistics() } }
     }
-    @Published private(set) var windowTitle = AppText("尚未选择窗口", "No window selected")
-    @Published private(set) var choosingWindow = false
-    @Published var diagnosticsPresented = false {
+    private(set) var windowTitle = AppText("尚未选择窗口", "No window selected")
+    private(set) var choosingWindow = false
+    var diagnosticsPresented = false {
         didSet {
             if diagnosticsPresented {
                 refreshStatistics()
@@ -79,7 +138,7 @@ final class WorkspaceModel: ObservableObject {
     }
     /// Opt-in minimal fullscreen performance badge (`⌥⌘S`), disabled by default to preserve
     /// zero-compositing 1-refresh Direct-to-Display scanout.
-    @Published var fullscreenHUDVisible = false {
+    var fullscreenHUDVisible = false {
         didSet {
             if !loadingPreferences, let defaults {
                 defaults.set(fullscreenHUDVisible, forKey: Self.fullscreenHUDVisibleKey)
@@ -88,10 +147,10 @@ final class WorkspaceModel: ObservableObject {
         }
     }
     /// Auto-hide the macOS cursor after fullscreen inactivity (`PLAYGLIDE_AUTO_HIDE_CURSOR=0` disables).
-    nonisolated static var autoHideCursorByEnvironment: Bool {
+    nonisolated static let autoHideCursorByEnvironment =
         ProcessInfo.processInfo.environment["PLAYGLIDE_AUTO_HIDE_CURSOR"] != "0"
-    }
-    private(set) var cursorHidden = false
+    @ObservationIgnored private(set) var cursorHidden = false
+    @ObservationIgnored private(set) var systemHDRSyncCount = 0
     let mailbox = FrameMailbox()
     private let catalog = CaptureCatalog()
     private let defaults: UserDefaults?
@@ -100,26 +159,26 @@ final class WorkspaceModel: ObservableObject {
     private let fullscreenChromeHoverIdleTimeout: Duration
     private let isApplicationActive: @MainActor () -> Bool
     private let applyCursorHidden: @MainActor (Bool) -> Void
-    private var loadingPreferences = false
-    private var applyingDiscoveredDevices = false
-    private var preferredCaptureDeviceID = ""
-    private var preferredFormatByDeviceID: [String: String] = [:]
-    private var sessionStartedAt: Double = 0
-    nonisolated(unsafe) private var audioOutputObserver: (any NSObjectProtocol)?
-    private var session: PipelineSession?
-    private var runTask: Task<Void, Never>?
-    private var pollTask: Task<Void, Never>?
-    private var hideControlsTask: Task<Void, Never>?
-    private var hotApplyTask: Task<Void, Never>?
-    private var hudPollTick = 0
-    private var generation = UUID()
-    private var pressureMonitor = PipelinePressureMonitor()
-    private var stopRequested = false
-    private var rateWindow = FrameRateWindow()
-    private var activity: (any NSObjectProtocol)?
+    @ObservationIgnored private var loadingPreferences = false
+    @ObservationIgnored private var applyingDiscoveredDevices = false
+    @ObservationIgnored private var preferredCaptureDeviceID = ""
+    @ObservationIgnored private var preferredFormatByDeviceID: [String: String] = [:]
+    @ObservationIgnored private var sessionStartedAt: Double = 0
+    @ObservationIgnored nonisolated(unsafe) private var audioOutputObserver: (any NSObjectProtocol)?
+    @ObservationIgnored private var session: PipelineSession?
+    @ObservationIgnored private var runTask: Task<Void, Never>?
+    @ObservationIgnored private var pollTask: Task<Void, Never>?
+    @ObservationIgnored private var hideControlsTask: Task<Void, Never>?
+    @ObservationIgnored private var hotApplyTask: Task<Void, Never>?
+    @ObservationIgnored private var hudPollTick = 0
+    @ObservationIgnored private var generation = UUID()
+    @ObservationIgnored private var pressureMonitor = PipelinePressureMonitor()
+    @ObservationIgnored private var stopRequested = false
+    @ObservationIgnored private var rateWindow = FrameRateWindow()
+    @ObservationIgnored private var activity: (any NSObjectProtocol)?
     private let windowPicker = WindowSharingPicker()
-    private var windowSource: WindowCaptureSource?
-    private var previewDisplayID: Int?
+    @ObservationIgnored private var windowSource: WindowCaptureSource?
+    @ObservationIgnored private var previewDisplayID: Int?
 
     init(
         defaults: UserDefaults? = nil,
@@ -215,7 +274,7 @@ final class WorkspaceModel: ObservableObject {
         guard let size = selectedFormat?.size else { return [] }
         return OutputPreset.allCases.filter { $0.canUpscale(from: size) }
     }
-    var signalWarning: AppText? { active ? statistics.signalWarning : nil }
+    var signalWarning: AppText? { active ? activeSignalWarning : nil }
     var hasBlockingSignalWarning: Bool {
         guard let warning = signalWarning else { return false }
         return warning != CaptureSampleGate.sdrInHDRWarning
@@ -322,35 +381,44 @@ final class WorkspaceModel: ObservableObject {
         let url = updateStatus.availableUpdate?.releaseURL ?? ReleaseUpdateChecker.releasesPageURL
         NSWorkspace.shared.open(url)
     }
-    var overloaded: Bool { pressure.isWarning }
-    var performanceMessage: AppText {
-        guard active else { return PipelinePressure.normal.message }
-        if pressure == .normal, pressureMonitor.recentReplacements > 0 {
-            return AppText(
-                "采集有过短暂波动，现已恢复稳定。",
-                "Capture briefly skipped frames and has stabilized.")
-        }
-        return pressure.message
-    }
+    var overloaded: Bool { telemetry.overloaded }
+    var performanceMessage: AppText { telemetry.performanceMessage(active: active) }
     var configurationChanged: Bool { applied.map { $0.hasRelevantChanges(comparedTo: draft) } == true }
     var canHotApplyConfiguration: Bool {
         active && !stopRequested && draft.isAvailableInBuild && applied.map { $0.canHotReconfigure(to: draft) } == true
     }
     func activeModeTag(in language: AppLanguage) -> String {
-        Self.formatActiveModeTag(settings: applied ?? draft, statistics: statistics, language: language)
+        Self.formatActiveModeTag(
+            settings: applied ?? draft, fgHeld: activeModeFGHeld,
+            activeEffectiveMultiplier: activeModeEffectiveMultiplier,
+            hasPassthroughFrames: activeModePassthrough,
+            isHighRefreshPassthrough: activeModeHighRefreshPassthrough,
+            language: language)
     }
 
     static func formatActiveModeTag(
         settings: SessionDraft, statistics: PipelineStatistics, language: AppLanguage
     ) -> String {
+        formatActiveModeTag(
+            settings: settings, fgHeld: statistics.fgHeld,
+            activeEffectiveMultiplier: statistics.activeEffectiveMultiplier,
+            hasPassthroughFrames: statistics.passthroughFrames > 0,
+            isHighRefreshPassthrough: statistics.contentInterval > 0 && statistics.contentInterval < 1.0 / 90.0,
+            language: language)
+    }
+
+    static func formatActiveModeTag(
+        settings: SessionDraft, fgHeld: Bool, activeEffectiveMultiplier: Int,
+        hasPassthroughFrames: Bool, isHighRefreshPassthrough: Bool, language: AppLanguage
+    ) -> String {
         if settings.interpolation == .off {
             return language.text("原画直通", "Passthrough")
         }
-        if statistics.fgHeld {
+        if fgHeld {
             return language.text("负载直通", "Auto Passthrough")
         }
-        if statistics.activeEffectiveMultiplier == 1, statistics.passthroughFrames > 0 {
-            if statistics.contentInterval > 0, statistics.contentInterval < 1.0 / 90.0 {
+        if activeEffectiveMultiplier == 1, hasPassthroughFrames {
+            if isHighRefreshPassthrough {
                 return language.text("原生 120 fps", "Native 120 fps")
             }
             return language.text("原生 60 fps", "Native 60 fps")
@@ -371,19 +439,36 @@ final class WorkspaceModel: ObservableObject {
 
     func fullscreenHUDSummary(in language: AppLanguage) -> String {
         Self.formatFullscreenHUDSummary(
-            presentedFPS: presentedFPS, settings: applied ?? draft, statistics: statistics, language: language)
+            presentedFPS: telemetry.presentedFPS, settings: applied ?? draft,
+            fgHeld: telemetry.fgHeld, activeEffectiveMultiplier: telemetry.activeEffectiveMultiplier,
+            passthroughFrames: telemetry.passthroughFrames, contentInterval: telemetry.contentInterval,
+            latencyP50: telemetry.presentationLatencyP50,
+            audioSyncErrorMilliseconds: telemetry.audioSyncErrorMilliseconds, language: language)
     }
 
     static func formatFullscreenHUDSummary(
         presentedFPS: Double, settings: SessionDraft, statistics: PipelineStatistics, language: AppLanguage
     ) -> String {
+        formatFullscreenHUDSummary(
+            presentedFPS: presentedFPS, settings: settings, fgHeld: statistics.fgHeld,
+            activeEffectiveMultiplier: statistics.activeEffectiveMultiplier,
+            passthroughFrames: statistics.passthroughFrames, contentInterval: statistics.contentInterval,
+            latencyP50: statistics.presentationLatency.p50,
+            audioSyncErrorMilliseconds: statistics.audioSyncErrorMilliseconds, language: language)
+    }
+
+    static func formatFullscreenHUDSummary(
+        presentedFPS: Double, settings: SessionDraft, fgHeld: Bool, activeEffectiveMultiplier: Int,
+        passthroughFrames: Int, contentInterval: Double, latencyP50: Double?,
+        audioSyncErrorMilliseconds: Double?, language: AppLanguage
+    ) -> String {
         let mode: String
         if settings.interpolation == .off {
             mode = language.text("直通", "Passthrough")
-        } else if statistics.fgHeld {
+        } else if fgHeld {
             mode = language.text("过载直出", "Passthrough Under Load")
-        } else if statistics.activeEffectiveMultiplier == 1, statistics.passthroughFrames > 0 {
-            if statistics.contentInterval > 0, statistics.contentInterval < 1.0 / 90.0 {
+        } else if activeEffectiveMultiplier == 1, passthroughFrames > 0 {
+            if contentInterval > 0, contentInterval < 1.0 / 90.0 {
                 mode = language.text("1× 原生 120fps", "1× Native 120 fps")
             } else {
                 mode = language.text("1× 原生直通", "1× Native Passthrough")
@@ -402,10 +487,10 @@ final class WorkspaceModel: ObservableObject {
         var parts = [
             String(format: "%.1f fps", presentedFPS),
             mode,
-            statistics.presentationLatency.p50.map { String(format: "p50 %.1f ms", $0) } ?? "p50 —",
+            latencyP50.map { String(format: "p50 %.1f ms", $0) } ?? "p50 —",
         ]
         if settings.source == .captureCard, settings.audioEnabled,
-            let sync = statistics.audioSyncErrorMilliseconds
+            let sync = audioSyncErrorMilliseconds
         {
             parts.append(String(format: language.text("音频 %+.1f ms", "Audio %+.1f ms"), sync))
         }
@@ -414,19 +499,19 @@ final class WorkspaceModel: ObservableObject {
 
     func diagnosticSummary(in language: AppLanguage) -> String {
         func values(_ latency: PresentationLatency) -> String {
-            guard let p50 = latency.p50, let p95 = latency.p95 else { return "—" }
-            return String(format: "%.1f / %.1f ms", p50, p95)
+            guard let percentiles = latency.percentiles() else { return "—" }
+            return String(format: "%.1f / %.1f ms", percentiles.p50, percentiles.p95)
         }
         func discardP95(_ key: KeyPath<GeneratedDiscardTiming, Double>) -> String {
             let samples = statistics.generatedDiscardTimings.map { $0[keyPath: key] }.sorted()
             guard !samples.isEmpty else { return "—" }
             return String(format: "%.2f ms", samples[Int(Double(samples.count - 1) * 0.95)])
         }
-        let presentedIntervals = statistics.presentedIntervals
+        let presentedPercentiles = statistics.presentedIntervals.percentiles()
         let intervalSummary =
             statistics.longestPresentedInterval > 0
             ? String(
-                format: "%.2f / %.2f / %.2f ms", presentedIntervals.p95 ?? 0, presentedIntervals.p99 ?? 0,
+                format: "%.2f / %.2f / %.2f ms", presentedPercentiles?.p95 ?? 0, presentedPercentiles?.p99 ?? 0,
                 statistics.longestPresentedInterval * 1000)
             : "—"
         let flow = statistics.opticalFlowLatencies
@@ -651,11 +736,8 @@ final class WorkspaceModel: ObservableObject {
         generation = token
         mailbox.begin(token)
         statistics = PipelineStatistics()
-        inputFPS = 0
-        contentFPS = 0
-        presentedFPS = 0
-        generatedFPS = 0
-        pressure = .warmingUp
+        resetStructuralMetrics()
+        telemetry.reset()
         pressureMonitor = PipelinePressureMonitor()
         rateWindow = FrameRateWindow()
         hudPollTick = 0
@@ -691,6 +773,15 @@ final class WorkspaceModel: ObservableObject {
                 self.mailbox.finish(token)
                 let statistics = self.mailbox.snapshot()
                 self.statistics = statistics
+                self.applyStructuralMetrics(
+                    hasOutput: statistics.lastOutputTime > 0, inputSize: statistics.inputSize,
+                    outputSize: statistics.outputSize, outputFrameDuration: statistics.outputFrameDuration,
+                    detectedHDR10: statistics.detectedHDR10, signalWarning: statistics.signalWarning,
+                    audioStatus: statistics.audioStatus, fgHeld: statistics.fgHeld,
+                    activeEffectiveMultiplier: statistics.activeEffectiveMultiplier,
+                    hasPassthroughFrames: statistics.passthroughFrames > 0,
+                    isHighRefreshPassthrough: statistics.contentInterval > 0
+                        && statistics.contentInterval < 1.0 / 90.0)
                 let trace = self.mailbox.frameTrace(token)
                 let snapshots = self.mailbox.frameTraceSnapshots(token)
                 if let run = self.mailbox.takeFinishedPresentationRun(token) {
@@ -727,10 +818,7 @@ final class WorkspaceModel: ObservableObject {
                 self.waitingForInput = false
                 self.state = .idle
                 self.syncSystemHDRMode()
-                self.inputFPS = 0
-                self.contentFPS = 0
-                self.presentedFPS = 0
-                self.generatedFPS = 0
+                self.telemetry.reset()
             }
         } catch {
             mailbox.finish(token)
@@ -751,15 +839,13 @@ final class WorkspaceModel: ObservableObject {
         switch activeSettings.colorMode {
         case .sdrRec709: return false
         case .hdr10PQ: return true
-        case .automatic: return statistics.detectedHDR10
+        case .automatic: return detectedHDR10
         }
     }
     func setPreviewDisplayID(_ displayID: Int?) {
-        let changed = previewDisplayID != displayID
+        guard previewDisplayID != displayID else { return }
         previewDisplayID = displayID
-        if changed || effectiveHDR10Active {
-            syncSystemHDRMode()
-        }
+        syncSystemHDRMode()
     }
     func setDisplayEDRHeadroom(_ headroom: Double) {
         let clamped = headroom.isFinite && headroom >= 1.0 ? headroom : 1.0
@@ -785,6 +871,7 @@ final class WorkspaceModel: ObservableObject {
         displayEDRHeadroom > 1.01
     }
     func syncSystemHDRMode() {
+        systemHDRSyncCount += 1
         guard defaults === UserDefaults.standard else { return }
         SystemDisplayHDRController.shared.update(
             hdrSessionActive: effectiveHDR10Active,
@@ -851,16 +938,54 @@ final class WorkspaceModel: ObservableObject {
         poll(generation, forcePublish: true)
     }
 
+    private func resetStructuralMetrics() {
+        if hasOutput { hasOutput = false }
+        if inputSize != nil { inputSize = nil }
+        if outputSize != nil { outputSize = nil }
+        if outputFrameDuration != 0 { outputFrameDuration = 0 }
+        if detectedHDR10 { detectedHDR10 = false }
+        if activeSignalWarning != nil { activeSignalWarning = nil }
+        let disabledAudio = AppText("未启用", "Disabled")
+        if audioStatus != disabledAudio { audioStatus = disabledAudio }
+        if activeModeFGHeld { activeModeFGHeld = false }
+        if activeModeEffectiveMultiplier != 1 { activeModeEffectiveMultiplier = 1 }
+        if activeModePassthrough { activeModePassthrough = false }
+        if activeModeHighRefreshPassthrough { activeModeHighRefreshPassthrough = false }
+    }
+
+    private func applyStructuralMetrics(
+        hasOutput nextHasOutput: Bool, inputSize nextInputSize: VideoSize?, outputSize nextOutputSize: VideoSize?,
+        outputFrameDuration nextOutputFrameDuration: Double, detectedHDR10 nextDetectedHDR10: Bool,
+        signalWarning nextSignalWarning: AppText?, audioStatus nextAudioStatus: AppText,
+        fgHeld nextFGHeld: Bool, activeEffectiveMultiplier nextMultiplier: Int,
+        hasPassthroughFrames nextPassthrough: Bool, isHighRefreshPassthrough nextHighRefreshPassthrough: Bool
+    ) {
+        if hasOutput != nextHasOutput { hasOutput = nextHasOutput }
+        if inputSize != nextInputSize { inputSize = nextInputSize }
+        if outputSize != nextOutputSize { outputSize = nextOutputSize }
+        if abs(outputFrameDuration - nextOutputFrameDuration) > 0.00005 {
+            outputFrameDuration = nextOutputFrameDuration
+        }
+        if detectedHDR10 != nextDetectedHDR10 { detectedHDR10 = nextDetectedHDR10 }
+        if activeSignalWarning != nextSignalWarning { activeSignalWarning = nextSignalWarning }
+        if audioStatus != nextAudioStatus { audioStatus = nextAudioStatus }
+        if activeModeFGHeld != nextFGHeld { activeModeFGHeld = nextFGHeld }
+        if activeModeEffectiveMultiplier != nextMultiplier { activeModeEffectiveMultiplier = nextMultiplier }
+        if activeModePassthrough != nextPassthrough { activeModePassthrough = nextPassthrough }
+        if activeModeHighRefreshPassthrough != nextHighRefreshPassthrough {
+            activeModeHighRefreshPassthrough = nextHighRefreshPassthrough
+        }
+    }
+
     private func poll(_ token: UUID, forcePublish: Bool = false) {
         guard generation == token else { return }
         let now = mediaHostTime()
         let activeSource = (applied ?? draft).source
         let previous = PreviewPollState(
             starting: state == .starting, active: active, stopping: stopRequested, waitingForInput: waitingForInput,
-            inputSize: statistics.inputSize, outputFrameDuration: statistics.outputFrameDuration,
-            signalWarning: statistics.signalWarning, detectedHDR10: statistics.detectedHDR10,
+            inputSize: inputSize, outputFrameDuration: outputFrameDuration,
+            signalWarning: activeSignalWarning, detectedHDR10: detectedHDR10,
             source: activeSource, sessionStartedAt: sessionStartedAt)
-        let next: PipelineStatistics
         let wantsHUDRefresh: Bool
         if immersive && fullscreenHUDVisible {
             hudPollTick &+= 1
@@ -868,6 +993,59 @@ final class WorkspaceModel: ObservableObject {
         } else {
             wantsHUDRefresh = false
         }
+        if FrameMailbox.liveTelemetrySummaryEnabled && !diagnosticsPresented {
+            let summary: LiveTelemetrySummary
+            if !forcePublish && previewOnly && !wantsHUDRefresh {
+                guard let changed = mailbox.previewLiveSummary(token, previous: previous, now: now) else { return }
+                summary = changed
+            } else {
+                guard
+                    let fetched = mailbox.liveSummary(
+                        token, includeLatencyPercentiles: !previewOnly || wantsHUDRefresh)
+                else { return }
+                summary = fetched
+            }
+            let becameRunning = state == .starting && summary.lastOutputTime > 0
+            let isWaiting = previous.isWaiting(lastInputTime: summary.lastInputTime, now: now)
+            let rates = rateWindow.record(
+                time: now, input: summary.received, content: summary.content,
+                generated: summary.generated, presented: summary.presented)
+            let nextPressure = pressureMonitor.update(
+                now: now, interval: summary.contentInterval,
+                processingCount: summary.processingSampleCount, processingMean: summary.processingRecentMean,
+                processed: summary.content, ingress: summary.ingressDropped,
+                cadence: summary.ingressCadenceDisruptions, expired: summary.generatedExpired,
+                held: summary.fgHeld)
+            telemetry.inputFPS = rates.input
+            telemetry.contentFPS = rates.content
+            telemetry.presentedFPS = rates.presented
+            telemetry.generatedFPS = rates.generated
+            telemetry.pressure = nextPressure
+            telemetry.recentReplacements = pressureMonitor.recentReplacements
+            telemetry.presentationLatencyP50 = summary.presentationLatencyP50
+            telemetry.presentationLatencyP95 = summary.presentationLatencyP95
+            telemetry.audioSyncErrorMilliseconds = summary.audioSyncErrorMilliseconds
+            telemetry.activeEffectiveMultiplier = summary.activeEffectiveMultiplier
+            telemetry.fgHeld = summary.fgHeld
+            telemetry.passthroughFrames = summary.passthroughFrames
+            telemetry.contentInterval = summary.contentInterval
+            applyStructuralMetrics(
+                hasOutput: summary.lastOutputTime > 0, inputSize: summary.inputSize, outputSize: summary.outputSize,
+                outputFrameDuration: summary.outputFrameDuration, detectedHDR10: summary.detectedHDR10,
+                signalWarning: summary.signalWarning, audioStatus: summary.audioStatus, fgHeld: summary.fgHeld,
+                activeEffectiveMultiplier: summary.activeEffectiveMultiplier,
+                hasPassthroughFrames: summary.passthroughFrames > 0,
+                isHighRefreshPassthrough: summary.contentInterval > 0 && summary.contentInterval < 1.0 / 90.0)
+            if previous.detectedHDR10 != summary.detectedHDR10 { syncSystemHDRMode() }
+            if waitingForInput != isWaiting { waitingForInput = isWaiting }
+            if becameRunning { state = .running }
+            if let error = summary.error, !stopRequested {
+                errorMessage = error
+                stop()
+            }
+            return
+        }
+        let next: PipelineStatistics
         // Keep idle fullscreen polls from retaining all of the statistics arrays.
         if !forcePublish && previewOnly && !diagnosticsPresented && !wantsHUDRefresh {
             guard let changed = mailbox.previewSnapshot(token, previous: previous, now: now) else { return }
@@ -880,16 +1058,32 @@ final class WorkspaceModel: ObservableObject {
         let rates = rateWindow.record(
             time: now, input: next.received, content: next.content,
             generated: next.generated, presented: next.presented)
-        inputFPS = rates.input
-        contentFPS = rates.content
-        presentedFPS = rates.presented
-        generatedFPS = rates.generated
-        pressure = pressureMonitor.update(
+        let nextPressure = pressureMonitor.update(
             now: now, interval: next.contentInterval, processing: next.processingSamples,
             processed: next.content, ingress: next.ingressDropped, cadence: next.ingressCadenceDisruptions,
             expired: next.generatedExpired, held: next.fgHeld)
+        let latencyPercentiles = next.presentationLatency.percentiles()
+        telemetry.inputFPS = rates.input
+        telemetry.contentFPS = rates.content
+        telemetry.presentedFPS = rates.presented
+        telemetry.generatedFPS = rates.generated
+        telemetry.pressure = nextPressure
+        telemetry.recentReplacements = pressureMonitor.recentReplacements
+        telemetry.presentationLatencyP50 = latencyPercentiles?.p50
+        telemetry.presentationLatencyP95 = latencyPercentiles?.p95
+        telemetry.audioSyncErrorMilliseconds = next.audioSyncErrorMilliseconds
+        telemetry.activeEffectiveMultiplier = next.activeEffectiveMultiplier
+        telemetry.fgHeld = next.fgHeld
+        telemetry.passthroughFrames = next.passthroughFrames
+        telemetry.contentInterval = next.contentInterval
         statistics = next
-        if !previewOnly { refreshDisplayEDRHeadroom() }
+        applyStructuralMetrics(
+            hasOutput: next.lastOutputTime > 0, inputSize: next.inputSize, outputSize: next.outputSize,
+            outputFrameDuration: next.outputFrameDuration, detectedHDR10: next.detectedHDR10,
+            signalWarning: next.signalWarning, audioStatus: next.audioStatus, fgHeld: next.fgHeld,
+            activeEffectiveMultiplier: next.activeEffectiveMultiplier,
+            hasPassthroughFrames: next.passthroughFrames > 0,
+            isHighRefreshPassthrough: next.contentInterval > 0 && next.contentInterval < 1.0 / 90.0)
         if previous.detectedHDR10 != next.detectedHDR10 { syncSystemHDRMode() }
         if waitingForInput != isWaiting { waitingForInput = isWaiting }
         if becameRunning { state = .running }
