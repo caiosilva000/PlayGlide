@@ -366,6 +366,7 @@ struct PipelineStatistics: Sendable {
     var fgHoldTransitions = 0
     var fastPanGuardFrames = 0
     var fastPanGuardActive = false
+    var adaptiveFlowScaleFrames = 0
     var generatedExpired = 0
     var generatedTimedOut = 0
     var generatedPreempted = 0

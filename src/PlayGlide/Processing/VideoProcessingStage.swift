@@ -24,9 +24,11 @@ struct FastPanGuard: Sendable {
 
     private static let binCount = 64
     private static let binWidth: Float = 0.002
-    /// Minimum directional coherence among fast-moving blocks to separate genuine full-stick whip-pans
+    /// Minimum directional coherence among fast-moving blocks to separate genuine camera pans
     /// from incoherent dark-scene motion-estimation noise or local fast objects.
     static let minimumCoherence: Float = 0.50
+    /// Minimum normalized block speed included in directional coherence estimation (~77 px @ 4K).
+    static let coherenceMinPanRatio: Float = 0.020
 
     private(set) var isActive = false
     private var calmPairs = 0
@@ -88,7 +90,7 @@ struct FastPanGuard: Sendable {
                             let bin = min(Self.binCount - 1, max(0, rawBin))
                             hist[bin] &+= 1
                             count &+= 1
-                            if normMag >= FastPanGuardPolicy.exitPanRatio {
+                            if normMag >= Self.coherenceMinPanRatio {
                                 fastSumX += vx
                                 fastSumY += vy
                                 fastSumMag += mag
@@ -178,6 +180,60 @@ struct FastPanGuard: Sendable {
         }
         let metrics = Self.measure(backwardMotion: backward, referenceSize: referenceSize)
         return evaluate(metrics: metrics, enabled: enabled)
+    }
+}
+
+/// Seamless Flow-Scale controller (`1080p ↔ 720p` VT) for 4K `hd1080` interpolation: keeps 100% interpolated
+/// 60 fps cadence while shifting VT into 720p during medium/fast camera pans so large displacements stay
+/// inside Apple's low-latency receptive field (cutting VT latency from ~11.6 ms to ~3.6 ms and avoiding
+/// skull melting / 120 px silhouette smears).
+struct AdaptiveFlowScaleController: Sendable {
+    static let enterPanRatio: Float = 0.032
+    static let exitPanRatio: Float = 0.022
+    static let minimumCoherence: Float = 0.45
+    static let exitHoldPairs = 2
+
+    private(set) var isFastScale = false
+    private var calmPairs = 0
+
+    mutating func reset() {
+        isFastScale = false
+        calmPairs = 0
+    }
+
+    @discardableResult
+    mutating func evaluate(metrics: FastPanGuard.Metrics, enabled: Bool) -> Bool {
+        guard enabled else {
+            isFastScale = false
+            calmPairs = 0
+            return false
+        }
+        guard metrics.sampleCount >= 16 else {
+            if isFastScale {
+                calmPairs += 1
+                if calmPairs >= Self.exitHoldPairs {
+                    isFastScale = false
+                    calmPairs = 0
+                }
+            }
+            return isFastScale
+        }
+        let coherentPan = metrics.coherence >= Self.minimumCoherence
+        if isFastScale {
+            if metrics.p80 <= Self.exitPanRatio || !coherentPan {
+                calmPairs += 1
+                if calmPairs >= Self.exitHoldPairs {
+                    isFastScale = false
+                    calmPairs = 0
+                }
+            } else {
+                calmPairs = 0
+            }
+        } else if metrics.p80 >= Self.enterPanRatio && coherentPan {
+            isFastScale = true
+            calmPairs = 0
+        }
+        return isFastScale
     }
 }
 
@@ -365,6 +421,7 @@ actor FrameProcessor: VideoProcessingStage {
     private var activePair: LivePairTiming?
     private var fastPanGuard = FastPanGuard()
     private var fastPanGuardWasActive = false
+    private var adaptiveFlowScale = AdaptiveFlowScaleController()
 
     private var isFastPanGuardEnabled: Bool {
         FastPanGuardPolicy.isEnabled(for: settings)
@@ -422,6 +479,7 @@ actor FrameProcessor: VideoProcessingStage {
         submittedPair = false
         fastPanGuard.reset()
         fastPanGuardWasActive = false
+        adaptiveFlowScale.reset()
         let plan = try ProcessingPlan.make(size: size, settings: settings)
         self.plan = plan
         mailbox.mutate(generation) {
@@ -636,6 +694,7 @@ actor FrameProcessor: VideoProcessingStage {
             flowInterpolator?.reset()
             hybrid?.reset()
             fastPanGuard.reset()
+            adaptiveFlowScale.reset()
             if fastPanGuardWasActive {
                 fastPanGuardWasActive = false
                 mailbox.mutate(generation) { $0.fastPanGuardActive = false }
@@ -958,21 +1017,44 @@ actor FrameProcessor: VideoProcessingStage {
         plan: ProcessingPlan, emit: @escaping @Sendable (PresentationFrame) -> Void
     ) async throws -> Bool {
         let started = mediaHostTime()
-        let previousLow = try hybrid.lowFrame(previous)
-        let currentLow = try hybrid.lowFrame(current)
+        let previousLow1080 = try hybrid.lowFrame(previous)
+        let currentLow1080 = try hybrid.lowFrame(current)
         let phases = ContentCadence.lowLatencyPhases(count: placements.count, multiplier: multiplier)
+        var useFastFlowScale =
+            hybrid.supportsAdaptiveFlowScale && adaptiveFlowScale.isFastScale && !fastPanGuard.isActive
+        var activePreviousLow = previousLow1080
+        var activeCurrentLow = currentLow1080
+        var activeLowSize = hybrid.low
+        var activeVTSession = hybrid.session
+        var destinations: [VTFrameProcessorFrame] = []
         let destinationIsHDR10 =
             hybrid.input == hybrid.low && current.pixelBuffer.withUnsafeBuffer { PixelConverter.isHDR10PQ($0) }
-        let destinations = try placements.map {
-            try hybrid.destination(
-                at: $0.time, hdr10PQ: destinationIsHDR10, copyChromaLocationFrom: current.pixelBuffer)
+        if useFastFlowScale, let fastSession = hybrid.adaptiveFastSession {
+            if let fastPrev = try? hybrid.fastLowFrame(previous, from: previousLow1080),
+                let fastCurr = try? hybrid.fastLowFrame(current, from: currentLow1080),
+                let fastDests = try? placements.map({ try hybrid.fastDestination(at: $0.time, hdr10PQ: false) })
+            {
+                activePreviousLow = fastPrev
+                activeCurrentLow = fastCurr
+                activeLowSize = HybridInterpolator.adaptiveFlowScaleSize
+                activeVTSession = fastSession
+                destinations = fastDests
+            } else {
+                useFastFlowScale = false
+            }
+        }
+        if !useFastFlowScale {
+            destinations = try placements.map {
+                try hybrid.destination(
+                    at: $0.time, hdr10PQ: destinationIsHDR10, copyChromaLocationFrom: current.pixelBuffer)
+            }
         }
         var previousVT: VTFrameProcessorFrame?
         var currentVT: VTFrameProcessorFrame?
-        previousLow.withUnsafeBuffer {
+        activePreviousLow.withUnsafeBuffer {
             previousVT = VTFrameProcessorFrame(buffer: $0, presentationTimeStamp: previous.presentationTime)
         }
-        currentLow.withUnsafeBuffer {
+        activeCurrentLow.withUnsafeBuffer {
             currentVT = VTFrameProcessorFrame(buffer: $0, presentationTimeStamp: current.presentationTime)
         }
         guard let previousVT, let currentVT,
@@ -982,7 +1064,7 @@ actor FrameProcessor: VideoProcessingStage {
         else { throw PipelineError(AppText("混合插帧参数创建失败", "Could not create hybrid interpolation frame parameters.")) }
         let downscaled = mediaHostTime()
         // Submit ANE VT before kicking off auxiliary 540p downscale + media-engine motion estimation.
-        let vtOutputs = Self.streamVTOutputs(hybrid.session, parameters: parameters)
+        let vtOutputs = Self.streamVTOutputs(activeVTSession, parameters: parameters)
         let motionHandle = hybrid.startMotionEstimation(previous: previous, current: current)
         let usesDeferredCompose =
             HybridInterpolator.deferredComposeEnabled
@@ -1040,9 +1122,16 @@ actor FrameProcessor: VideoProcessingStage {
                         timedOut: motionTimedOut)
                     let fastPanBypass: Bool
                     if nextIndex == 0 {
-                        fastPanBypass = fastPanGuard.evaluate(
-                            motionField: resolvedMotion, referenceSize: hybrid.motionSize,
-                            enabled: isFastPanGuardEnabled)
+                        let needsMetrics = isFastPanGuardEnabled || hybrid.supportsAdaptiveFlowScale
+                        let panMetrics: FastPanGuard.Metrics
+                        if needsMetrics, let backward = resolvedMotion?.backward {
+                            panMetrics = FastPanGuard.measure(
+                                backwardMotion: backward, referenceSize: hybrid.motionSize)
+                        } else {
+                            panMetrics = FastPanGuard.Metrics(p50: 0, p75: 0, p80: 0, coherence: 0, sampleCount: 0)
+                        }
+                        fastPanBypass = fastPanGuard.evaluate(metrics: panMetrics, enabled: isFastPanGuardEnabled)
+                        adaptiveFlowScale.evaluate(metrics: panMetrics, enabled: hybrid.supportsAdaptiveFlowScale)
                         if fastPanBypass != fastPanGuardWasActive {
                             fastPanGuardWasActive = fastPanBypass
                             mailbox.mutate(generation) { $0.fastPanGuardActive = fastPanBypass }
@@ -1057,10 +1146,14 @@ actor FrameProcessor: VideoProcessingStage {
                         pixel = phases[nextIndex] <= 0.5 ? previous.pixelBuffer : current.pixelBuffer
                         mailbox.mutate(generation) { $0.fastPanGuardFrames += 1 }
                     } else {
+                        if useFastFlowScale {
+                            mailbox.mutate(generation) { $0.adaptiveFlowScaleFrames += 1 }
+                        }
                         if usesDeferredCompose {
                             deferredRecipe = hybrid.makePreviewRecipe(
-                                previous: previous, current: current, previousLow: previousLow, currentLow: currentLow,
-                                midpoint: next.frame, phase: phases[nextIndex], motionField: resolvedMotion)
+                                previous: previous, current: current, previousLow: activePreviousLow,
+                                currentLow: activeCurrentLow, midpoint: next.frame, phase: phases[nextIndex],
+                                motionField: resolvedMotion, lowSize: activeLowSize)
                         } else {
                             deferredRecipe = nil
                         }
@@ -1070,10 +1163,12 @@ actor FrameProcessor: VideoProcessingStage {
                                 ? next.frame : previous.pixelBuffer
                         } else {
                             pixel = try hybrid.compose(
-                                previous: previous, current: current, previousLow: previousLow, currentLow: currentLow,
-                                midpoint: next.frame, phase: phases[nextIndex], motionField: resolvedMotion,
+                                previous: previous, current: current, previousLow: activePreviousLow,
+                                currentLow: activeCurrentLow, midpoint: next.frame, phase: phases[nextIndex],
+                                motionField: resolvedMotion,
                                 stabilizesSpatialDetail: HybridInterpolator.spatialMovingDetailEnabled
-                                    && plan.spatial && multiplier == 2 && plan.input == InputPreset.qhd1440.size)
+                                    && plan.spatial && multiplier == 2 && plan.input == InputPreset.qhd1440.size,
+                                lowSize: activeLowSize)
                         }
                     }
                     let composed = mediaHostTime()
@@ -1329,6 +1424,7 @@ actor FrameProcessor: VideoProcessingStage {
         usesStableWindowCadence = next.usesStableWindowCadence
         if !isFastPanGuardEnabled {
             fastPanGuard.reset()
+            adaptiveFlowScale.reset()
             if fastPanGuardWasActive {
                 fastPanGuardWasActive = false
                 mailbox.mutate(generation) { $0.fastPanGuardActive = false }
@@ -1372,6 +1468,7 @@ actor FrameProcessor: VideoProcessingStage {
         activePair = nil
         fastPanGuard.reset()
         fastPanGuardWasActive = false
+        adaptiveFlowScale.reset()
         sourcePool = nil
         sourceRowAlignment = 1
         destinationPool = nil
@@ -1393,6 +1490,7 @@ actor FrameProcessor: VideoProcessingStage {
         activePair = nil
         fastPanGuard.reset()
         fastPanGuardWasActive = false
+        adaptiveFlowScale.reset()
         sourcePool = nil
         sourceRowAlignment = 1
         destinationPool = nil

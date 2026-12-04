@@ -304,6 +304,16 @@ final class HybridInterpolator {
     /// (`PLAYGLIDE_STATIC_CONTOUR_GUARD=0` opts out for A/B rollback).
     static let staticContourGuardEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_STATIC_CONTOUR_GUARD"] != "0"
+    /// Suppress occlusion-halo CAS/RCAS amplification, grazing silhouette rim speckles in `strokeW`, and
+    /// unverified one-sided chroma/luma detail artifacts (`PLAYGLIDE_HALO_SUPPRESS=0` opts out for A/B rollback).
+    static let haloSuppressEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_HALO_SUPPRESS"] != "0"
+    /// Seamlessly shift 4K `hd1080` VT interpolation from 1080p to 720p Flow Scale during fast camera pans
+    /// (keeping 100% interpolated cadence, 1080p motion estimation, and 4K HUD/detail recovery;
+    /// `PLAYGLIDE_ADAPTIVE_FLOW_SCALE=0` opts out for A/B rollback).
+    static let adaptiveFlowScaleEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_ADAPTIVE_FLOW_SCALE"] != "0"
+    static let adaptiveFlowScaleSize = VideoSize(width: 1280, height: 720)
 
     let input: VideoSize
     let low: VideoSize
@@ -312,7 +322,14 @@ final class HybridInterpolator {
     let reusedCompiledPipelines: Bool
     var loadedFromPrecompiledMetallib: Bool { pipelines.loadedFromPrecompiledMetallib }
     var hasMotionEstimation: Bool { motionSession != nil }
+    var supportsAdaptiveFlowScale: Bool {
+        fastSession != nil && fastSourcePool != nil && fastDestinationPool != nil
+    }
+    var adaptiveFastSession: VTFrameProcessor? { fastSession }
     let session = VTFrameProcessor()
+    private let fastSession: VTFrameProcessor?
+    private let fastSourcePool: PixelBufferPool?
+    private let fastDestinationPool: PixelBufferPool?
     private let motionSession: VTMotionEstimationSession?
     private let forwardMotionSession: VTMotionEstimationSession?
     let motionSize: VideoSize
@@ -375,6 +392,7 @@ final class HybridInterpolator {
     }
 
     private var cachedLow: [(source: CVReadOnlyPixelBuffer, low: CVReadOnlyPixelBuffer)] = []
+    private var cachedFastLow: [(source: CVReadOnlyPixelBuffer, low: CVReadOnlyPixelBuffer)] = []
     private var cachedMotionLow: [(source: CVReadOnlyPixelBuffer, low: CVReadOnlyPixelBuffer)] = []
     private let cachedForwardLow = ForwardLowCache()
     private var lastMotionCurrentBufferID: ObjectIdentifier?
@@ -406,6 +424,7 @@ final class HybridInterpolator {
     var shaderGatherOptOverride: Bool?
     var meNextRefHintOverride: Bool?
     var staticContourGuardOverride: Bool?
+    var haloSuppressOverride: Bool?
 
     /// Queries VideoToolbox low-latency interpolation dimension limits on macOS 27+, falling back to macOS 26's
     /// 1080p / 360p bounds when running on macOS 26 or compiling with the Xcode 26 SDK.
@@ -626,6 +645,35 @@ final class HybridInterpolator {
             : nil
         destinationPool = try PixelBufferPool(
             size: low, format: format, requirements: configuration.destinationPixelBufferAttributes)
+        if Self.adaptiveFlowScaleEnabled && size == InputPreset.uhd4K.size && low == InputPreset.hd1080.size
+            && clampedMultiplier == 2 && motionEnabled,
+            let fastConfig = VTLowLatencyFrameInterpolationConfiguration(
+                frameWidth: Self.adaptiveFlowScaleSize.width,
+                frameHeight: Self.adaptiveFlowScaleSize.height,
+                numberOfInterpolatedFrames: 1),
+            fastConfig.supportedPixelFormats.first == format,
+            let auxSourcePool = try? PixelBufferPool(
+                size: Self.adaptiveFlowScaleSize, format: format,
+                requirements: fastConfig.sourcePixelBufferAttributes),
+            let auxDestPool = try? PixelBufferPool(
+                size: Self.adaptiveFlowScaleSize, format: format,
+                requirements: fastConfig.destinationPixelBufferAttributes)
+        {
+            let auxSession = VTFrameProcessor()
+            if (try? auxSession.startSession(configuration: fastConfig)) != nil {
+                fastSession = auxSession
+                fastSourcePool = auxSourcePool
+                fastDestinationPool = auxDestPool
+            } else {
+                fastSession = nil
+                fastSourcePool = nil
+                fastDestinationPool = nil
+            }
+        } else {
+            fastSession = nil
+            fastSourcePool = nil
+            fastDestinationPool = nil
+        }
         if lazyResources {
             outputPool = nil
             outputNV12Pool = nil
@@ -737,12 +785,14 @@ final class HybridInterpolator {
 
     deinit {
         motionEpochBox.advance()
+        fastSession?.endSession()
         session.endSession()
     }
 
     func reset() {
         motionEpochBox.advance()
         cachedLow.removeAll()
+        cachedFastLow.removeAll()
         cachedMotionLow.removeAll()
         cachedForwardLow.removeAll()
         lastMotionCurrentBufferID = nil
@@ -930,6 +980,65 @@ final class HybridInterpolator {
         return low
     }
 
+    /// Downscales the cached 1080p NV12 reference (3.1 MB) to 720p (~0.18 ms on Metal) for Adaptive Flow Scale
+    /// during fast camera pans, reusing per-frame cache entries across consecutive pairs.
+    func fastLowFrame(_ frame: VideoFrame, from low1080: CVReadOnlyPixelBuffer) throws -> CVReadOnlyPixelBuffer {
+        guard let fastSourcePool else { return low1080 }
+        if let hit = cachedFastLow.first(where: { $0.source === frame.pixelBuffer }) { return hit.low }
+        let target = Self.adaptiveFlowScaleSize
+        let lowPlanes = try planes(low1080, size: low)
+        let output = try fastSourcePool.makeMutable()
+        try output.withUnsafeBuffer { destination in
+            PixelConverter.attach709(to: destination)
+            let luma = try texture(destination, format: .r8Unorm, size: target, usage: .shaderWrite)
+            let half = VideoSize(width: target.width / 2, height: target.height / 2)
+            let lowChroma = try texture(destination, format: .rg8Unorm, size: half, plane: 1, usage: .shaderWrite)
+            guard let command = queue.makeCommandBuffer(),
+                let encoder = command.makeComputeCommandEncoder(
+                    dispatchType: Self.concurrentShrinkEncoderEnabled ? .concurrent : .serial),
+                let lumaTexture = CVMetalTextureGetTexture(luma),
+                let chromaTexture = CVMetalTextureGetTexture(lowChroma)
+            else {
+                throw PipelineError(AppText("无法编码自适应流尺度缩图", "Could not encode adaptive flow-scale downscaling."))
+            }
+            encoder.setComputePipelineState(shrinkLuma)
+            encoder.setTexture(lowPlanes.luma, index: 0)
+            encoder.setTexture(lumaTexture, index: 1)
+            encoder.dispatchThreads(
+                MTLSize(width: target.width, height: target.height, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+            encoder.setComputePipelineState(shrinkChroma)
+            encoder.setTexture(lowPlanes.chroma, index: 0)
+            encoder.setTexture(chromaTexture, index: 1)
+            var offset = SIMD2<Float>.zero
+            encoder.setBytes(&offset, length: MemoryLayout<SIMD2<Float>>.stride, index: 0)
+            encoder.dispatchThreads(
+                MTLSize(width: half.width, height: half.height, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+            encoder.endEncoding()
+            withExtendedLifetime((lowPlanes, luma, lowChroma)) {
+                command.commit()
+                command.waitUntilCompleted()
+            }
+            flushTextureCacheIfDue()
+            if let error = command.error { throw error }
+            guard command.status == .completed else {
+                throw PipelineError(
+                    AppText("自适应流尺度缩图没有完成", "Adaptive flow-scale downscaling did not complete."))
+            }
+        }
+        let fastLow = CVReadOnlyPixelBuffer(output)
+        cachedFastLow = Array((cachedFastLow + [(frame.pixelBuffer, fastLow)]).suffix(2))
+        return fastLow
+    }
+
+    func fastDestination(at time: CMTime, hdr10PQ: Bool = false) throws -> VTFrameProcessorFrame {
+        guard let fastDestinationPool else {
+            throw PipelineError(AppText("自适应流尺度输出池未建立", "The adaptive flow-scale destination pool is unavailable."))
+        }
+        return try fastDestinationPool.makeVTFrame(at: time, hdr10PQ: hdr10PQ)
+    }
+
     func destination(
         at time: CMTime, hdr10PQ: Bool = false, copyChromaLocationFrom reference: CVReadOnlyPixelBuffer? = nil
     ) throws -> VTFrameProcessorFrame {
@@ -1092,16 +1201,17 @@ final class HybridInterpolator {
     func precomputeMotionDetail(
         previousLow: CVReadOnlyPixelBuffer, currentLow: CVReadOnlyPixelBuffer,
         midpoint: CVReadOnlyPixelBuffer, phase: Float, motionField: MotionFields,
-        isHDR10PQ: Bool, sharpenStrength: Float? = nil
+        isHDR10PQ: Bool, sharpenStrength: Float? = nil, lowSize: VideoSize? = nil
     ) -> PrecomputedMotionDetail? {
         guard detailMode.usesMotion else { return nil }
+        let activeLow = lowSize ?? low
         if motionDetailPool == nil {
             motionDetailPool = MotionDetailSlotPool(device: device, selectSize: selectSize)
         }
         guard let pool = motionDetailPool else { return nil }
-        guard let lowA = try? planes(previousLow, size: low),
-            let lowB = try? planes(currentLow, size: low),
-            let lowMid = try? planes(midpoint, size: low)
+        guard let lowA = try? planes(previousLow, size: activeLow),
+            let lowB = try? planes(currentLow, size: activeLow),
+            let lowMid = try? planes(midpoint, size: activeLow)
         else { return nil }
         var motionView: CVMetalTexture?
         var forwardMotionView: CVMetalTexture?
@@ -1123,7 +1233,7 @@ final class HybridInterpolator {
         guard let command = queue.makeCommandBuffer(), let select = command.makeComputeCommandEncoder() else {
             return nil
         }
-        let sampledMid = selectSize != low
+        let sampledMid = selectSize != activeLow
         if sampledMid {
             select.setComputePipelineState(
                 forwardMotionTexture != nil ? selectMotionBidirSampleMid : selectMotionSampleMid)
@@ -1186,7 +1296,8 @@ final class HybridInterpolator {
         previous: VideoFrame, current: VideoFrame, previousLow: CVReadOnlyPixelBuffer,
         currentLow: CVReadOnlyPixelBuffer, midpoint: CVReadOnlyPixelBuffer, phase: Float,
         motionField: MotionFields? = nil, sharpenStrength: Float? = nil,
-        precomputeMotionDetail: Bool = HybridInterpolator.precomputeMotionDetailEnabled
+        precomputeMotionDetail: Bool = HybridInterpolator.precomputeMotionDetailEnabled,
+        lowSize: VideoSize? = nil
     ) -> HybridPreviewRecipe? {
         func isDirectNV12(_ buffer: CVReadOnlyPixelBuffer) -> (valid: Bool, hdr10: Bool) {
             buffer.withUnsafeBuffer { pixel in
@@ -1221,12 +1332,13 @@ final class HybridInterpolator {
         let prevCheck = isDirectNV12(previous.pixelBuffer)
         let currCheck = isDirectNV12(current.pixelBuffer)
         guard prevCheck.valid, currCheck.valid, prevCheck.hdr10 == currCheck.hdr10 else { return nil }
+        let activeLow = lowSize ?? low
         let precomputed: PrecomputedMotionDetail?
         if precomputeMotionDetail, let motionField {
             precomputed = self.precomputeMotionDetail(
                 previousLow: previousLow, currentLow: currentLow, midpoint: midpoint,
                 phase: phase, motionField: motionField, isHDR10PQ: prevCheck.hdr10,
-                sharpenStrength: sharpenStrength)
+                sharpenStrength: sharpenStrength, lowSize: activeLow)
         } else {
             precomputed = nil
         }
@@ -1236,7 +1348,7 @@ final class HybridInterpolator {
             motionBackward: motionField?.backward, motionForward: motionField?.forward,
             phase: phase, sharpenStrength: sharpenStrength ?? detailMode.sharpenStrength,
             restoresStaticPixels: restoresStaticPixels,
-            inputSize: input, lowSize: low, motionSize: motionSize, forwardMotionSize: forwardMotionSize,
+            inputSize: input, lowSize: activeLow, motionSize: motionSize, forwardMotionSize: forwardMotionSize,
             selectSize: selectSize, isHDR10PQ: prevCheck.hdr10,
             precomputedMotionDetail: precomputed)
     }
@@ -1246,15 +1358,17 @@ final class HybridInterpolator {
     func compose(
         previous: VideoFrame, current: VideoFrame, previousLow: CVReadOnlyPixelBuffer,
         currentLow: CVReadOnlyPixelBuffer, midpoint: CVReadOnlyPixelBuffer, phase: Float,
-        motionField: MotionFields? = nil, sharpenStrength: Float? = nil, stabilizesSpatialDetail: Bool = false
+        motionField: MotionFields? = nil, sharpenStrength: Float? = nil, stabilizesSpatialDetail: Bool = false,
+        lowSize: VideoSize? = nil
     ) throws -> CVReadOnlyPixelBuffer {
         try autoreleasepool {
+            let activeLow = lowSize ?? low
             guard let first = try reference(previous), let second = try reference(current) else {
                 throw PipelineError(AppText("混合插帧不支持此源格式", "Hybrid interpolation does not support this source format."))
             }
-            let lowA = try planes(previousLow, size: low)
-            let lowB = try planes(currentLow, size: low)
-            let lowMid = try planes(midpoint, size: low)
+            let lowA = try planes(previousLow, size: activeLow)
+            let lowB = try planes(currentLow, size: activeLow)
+            let lowMid = try planes(midpoint, size: activeLow)
             var motionView: CVMetalTexture?
             var forwardMotionView: CVMetalTexture?
             if let motionField {
@@ -1306,8 +1420,9 @@ final class HybridInterpolator {
                 let motionOOBGuard = motionOOBGuardOverride ?? Self.motionOOBGuardEnabled
                 let shaderGatherOpt = shaderGatherOptOverride ?? Self.shaderGatherOptEnabled
                 let staticContourGuard = staticContourGuardOverride ?? Self.staticContourGuardEnabled
+                let haloSuppress = haloSuppressOverride ?? Self.haloSuppressEnabled
                 let identityLow =
-                    (identityHybridSitingFixOverride ?? Self.identityHybridSitingFixEnabled) && input == low
+                    (identityHybridSitingFixOverride ?? Self.identityHybridSitingFixEnabled) && input == activeLow
                 let resolvedReferencePQ =
                     hdr10ReferencePQOverride ?? PreviewImageRenderer.hdr10ReferencePQEnabled
                 let hdrBits =
@@ -1324,7 +1439,7 @@ final class HybridInterpolator {
                         hdrBits | (hudDehalo ? 4 : 0) | (stabilizesSpatialDetail ? 8 : 0)
                             | (iconEnvelope ? 16 : 0) | (adaptiveCAS ? 32 : 0) | (identityLow ? 64 : 0)
                             | (motionOOBGuard ? 256 : 0) | (shaderGatherOpt ? 512 : 0)
-                            | (staticContourGuard ? 1024 : 0)))
+                            | (staticContourGuard ? 1024 : 0) | (haloSuppress ? 2048 : 0)))
                 var motionParams = SIMD4<Float>(
                     1 / Float(motionSize.width), 1 / Float(motionSize.height),
                     Float(motionSize.width) / Float(forwardMotionSize.width),
@@ -1334,7 +1449,7 @@ final class HybridInterpolator {
                     guard let select = command.makeComputeCommandEncoder() else {
                         throw PipelineError(AppText("无法编码运动筛选", "Could not encode motion selection."))
                     }
-                    let sampledMid = selectSize != low
+                    let sampledMid = selectSize != activeLow
                     if sampledMid {
                         select.setComputePipelineState(
                             forwardMotionTexture != nil ? selectMotionBidirSampleMid : selectMotionSampleMid)
@@ -1368,7 +1483,7 @@ final class HybridInterpolator {
                         let outUV = CVMetalTextureGetTexture(outUVView)
                     else { throw PipelineError(AppText("无法映射混合插帧 NV12 输出", "Could not map the hybrid NV12 output.")) }
                     retainedViews = [outYView, outUVView]
-                    if input.width == low.width * 2 && input.height == low.height * 2 {
+                    if input.width == activeLow.width * 2 && input.height == activeLow.height * 2 {
                         merge.setComputePipelineState(useMotion ? mergeDetailNV12Out2x : mergeNV12Out2x)
                     } else {
                         merge.setComputePipelineState(useMotion ? mergeDetailNV12Out : mergeNV12Out)

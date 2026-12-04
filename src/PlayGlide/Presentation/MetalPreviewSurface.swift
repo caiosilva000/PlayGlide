@@ -221,6 +221,7 @@ final class PreviewImageRenderer {
     var full2LSBDitherOverride: Bool?
     var shaderGatherOptOverride: Bool?
     var staticContourGuardOverride: Bool?
+    var haloSuppressOverride: Bool?
     private var resolvedReferencePQ: Bool { hdr10ReferencePQOverride ?? Self.hdr10ReferencePQEnabled }
     /// The frame whose MetalFX output is still in the upscaler's output texture.
     private var spatialKey: Key?
@@ -1106,6 +1107,7 @@ final class PreviewImageRenderer {
                 | (full2LSBDither ? 8 : 0) | (shaderGatherOpt ? 16 : 0))
         let motionOOBGuard = motionOOBGuardOverride ?? HybridInterpolator.motionOOBGuardEnabled
         let staticContourGuard = staticContourGuardOverride ?? HybridInterpolator.staticContourGuardEnabled
+        let haloSuppress = haloSuppressOverride ?? HybridInterpolator.haloSuppressEnabled
         let identityLow =
             (identityHybridSitingFixOverride ?? HybridInterpolator.identityHybridSitingFixEnabled)
             && recipe.lowSize == recipe.inputSize
@@ -1113,7 +1115,7 @@ final class PreviewImageRenderer {
             (Self.hybridEdgeRefineEnabled ? 1 : 0) | (hudDehalo ? 4 : 0)
             | (stabilizesSpatialDetail ? 8 : 0) | (iconEnvelope ? 16 : 0) | (adaptiveCAS ? 32 : 0)
             | (identityLow ? 64 : 0) | (motionOOBGuard ? 256 : 0)
-            | (shaderGatherOpt ? 512 : 0) | (staticContourGuard ? 1024 : 0)
+            | (shaderGatherOpt ? 512 : 0) | (staticContourGuard ? 1024 : 0) | (haloSuppress ? 2048 : 0)
         var uniforms = HybridPreviewUniforms(
             primary: primaryUniforms,
             split: SIMD4<Float>(
