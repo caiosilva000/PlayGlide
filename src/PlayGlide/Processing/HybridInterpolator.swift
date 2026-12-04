@@ -299,6 +299,11 @@ final class HybridInterpolator {
     /// caches the current buffer's pyramid from pair 1 onward (`PLAYGLIDE_ME_NEXT_REF_HINT=0` restores legacy gating).
     static let meNextRefHintEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_ME_NEXT_REF_HINT"] != "0"
+    /// Motion- and static-contrast-gated cleanup of false `lowStatic`/`staticW`/`strokeW` zero-crossing contours
+    /// on smooth moving surfaces, opaque HUD bar hole prevention, and occlusion-aware HUD edge deghosting
+    /// (`PLAYGLIDE_STATIC_CONTOUR_GUARD=0` opts out for A/B rollback).
+    static let staticContourGuardEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_STATIC_CONTOUR_GUARD"] != "0"
 
     let input: VideoSize
     let low: VideoSize
@@ -310,7 +315,7 @@ final class HybridInterpolator {
     let session = VTFrameProcessor()
     private let motionSession: VTMotionEstimationSession?
     private let forwardMotionSession: VTMotionEstimationSession?
-    private let motionSize: VideoSize
+    let motionSize: VideoSize
     private let forwardMotionSize: VideoSize
     private let selectSize: VideoSize
     private let device: any MTLDevice
@@ -400,6 +405,7 @@ final class HybridInterpolator {
     var motionOOBGuardOverride: Bool?
     var shaderGatherOptOverride: Bool?
     var meNextRefHintOverride: Bool?
+    var staticContourGuardOverride: Bool?
 
     /// Queries VideoToolbox low-latency interpolation dimension limits on macOS 27+, falling back to macOS 26's
     /// 1080p / 360p bounds when running on macOS 26 or compiling with the Xcode 26 SDK.
@@ -1134,9 +1140,11 @@ final class HybridInterpolator {
         let strictFB = strictFBConsistencyOverride ?? Self.strictFBConsistencyEnabled
         let mvGridAlign = mvGridAlignOverride ?? Self.mvGridAlignEnabled
         let motionOOBGuard = motionOOBGuardOverride ?? Self.motionOOBGuardEnabled
+        let staticContourGuard = staticContourGuardOverride ?? Self.staticContourGuardEnabled
         let motionFlags =
             hdrBits | (hudDehalo ? 8 : 0) | (Self.shaderSafeFiniteEnabled ? 16 : 0) | (strictFB ? 32 : 0)
             | (mvGridAlign ? 64 : 0) | (motionOOBGuard ? 256 : 0)
+            | (staticContourGuard ? 512 : 0)
         var weights = SIMD4<Float>(
             phase, restoresStaticPixels ? 1 : 0, sharpenStrength ?? detailMode.sharpenStrength,
             Float(motionSize.width))
@@ -1297,6 +1305,7 @@ final class HybridInterpolator {
                 let mvGridAlign = mvGridAlignOverride ?? Self.mvGridAlignEnabled
                 let motionOOBGuard = motionOOBGuardOverride ?? Self.motionOOBGuardEnabled
                 let shaderGatherOpt = shaderGatherOptOverride ?? Self.shaderGatherOptEnabled
+                let staticContourGuard = staticContourGuardOverride ?? Self.staticContourGuardEnabled
                 let identityLow =
                     (identityHybridSitingFixOverride ?? Self.identityHybridSitingFixEnabled) && input == low
                 let resolvedReferencePQ =
@@ -1307,13 +1316,15 @@ final class HybridInterpolator {
                 let motionFlags =
                     hdrBits | (hudDehalo ? 8 : 0) | (Self.shaderSafeFiniteEnabled ? 16 : 0) | (strictFB ? 32 : 0)
                     | (mvGridAlign ? 64 : 0) | (motionOOBGuard ? 256 : 0)
+                    | (staticContourGuard ? 512 : 0)
                 var weights = SIMD4<Float>(
                     phase, restoresStaticPixels ? 1 : 0,
                     sharpenStrength ?? detailMode.sharpenStrength,
                     Float(
                         hdrBits | (hudDehalo ? 4 : 0) | (stabilizesSpatialDetail ? 8 : 0)
                             | (iconEnvelope ? 16 : 0) | (adaptiveCAS ? 32 : 0) | (identityLow ? 64 : 0)
-                            | (motionOOBGuard ? 256 : 0) | (shaderGatherOpt ? 512 : 0)))
+                            | (motionOOBGuard ? 256 : 0) | (shaderGatherOpt ? 512 : 0)
+                            | (staticContourGuard ? 1024 : 0)))
                 var motionParams = SIMD4<Float>(
                     1 / Float(motionSize.width), 1 / Float(motionSize.height),
                     Float(motionSize.width) / Float(forwardMotionSize.width),

@@ -11,6 +11,176 @@ enum InterpolationReset: Sendable {
     case none, reference, continuousCadence, timing
 }
 
+/// Evaluates media-engine `rg16Float` motion fields in O(N) (< 0.02 ms, zero heap allocations) to detect
+/// extreme camera whip-pans where 2D optical flow breaks down around foreground silhouettes.
+struct FastPanGuard: Sendable {
+    struct Metrics: Sendable, Equatable {
+        let p50: Float
+        let p75: Float
+        let p80: Float
+        let coherence: Float
+        let sampleCount: Int
+    }
+
+    private static let binCount = 64
+    private static let binWidth: Float = 0.002
+    /// Minimum directional coherence among fast-moving blocks to separate genuine full-stick whip-pans
+    /// from incoherent dark-scene motion-estimation noise or local fast objects.
+    static let minimumCoherence: Float = 0.50
+
+    private(set) var isActive = false
+    private var calmPairs = 0
+    private(set) var lastMetrics = Metrics(p50: 0, p75: 0, p80: 0, coherence: 0, sampleCount: 0)
+
+    mutating func reset() {
+        isActive = false
+        calmPairs = 0
+        lastMetrics = Metrics(p50: 0, p75: 0, p80: 0, coherence: 0, sampleCount: 0)
+    }
+
+    static func measure(backwardMotion: CVReadOnlyPixelBuffer, referenceSize: VideoSize) -> Metrics {
+        let maxDim = Float(max(1, max(referenceSize.width, referenceSize.height)))
+        let invDim = 1.0 / maxDim
+        return backwardMotion.withUnsafeBuffer { pixel in
+            guard CVPixelBufferGetPixelFormatType(pixel) == kCVPixelFormatType_TwoComponent16Half else {
+                return Metrics(p50: 0, p75: 0, p80: 0, coherence: 0, sampleCount: 0)
+            }
+            guard CVPixelBufferLockBaseAddress(pixel, .readOnly) == kCVReturnSuccess else {
+                return Metrics(p50: 0, p75: 0, p80: 0, coherence: 0, sampleCount: 0)
+            }
+            defer { CVPixelBufferUnlockBaseAddress(pixel, .readOnly) }
+            let width = CVPixelBufferGetWidth(pixel)
+            let height = CVPixelBufferGetHeight(pixel)
+            let bytesPerRow = CVPixelBufferGetBytesPerRow(pixel)
+            guard width >= 4, height >= 4, bytesPerRow >= width * 4,
+                let base = CVPixelBufferGetBaseAddress(pixel)
+            else {
+                return Metrics(p50: 0, p75: 0, p80: 0, coherence: 0, sampleCount: 0)
+            }
+            let step = width >= 96 ? 2 : 1
+            let xStart = width > 4 ? 1 : 0
+            let xEnd = width > 4 ? width - 1 : width
+            let yStart = height > 4 ? 1 : 0
+            let yEnd = height > 4 ? height - 1 : height
+            var count = 0
+            var fastSumX: Float = 0
+            var fastSumY: Float = 0
+            var fastSumMag: Float = 0
+            var bins = (
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+            )
+            return withUnsafeMutableBytes(of: &bins) { rawBins in
+                let hist = rawBins.bindMemory(to: Int.self)
+                var y = yStart
+                while y < yEnd {
+                    let rowPtr = base.advanced(by: y * bytesPerRow).assumingMemoryBound(to: Float16.self)
+                    var x = xStart
+                    while x < xEnd {
+                        let vx = Float(rowPtr[x * 2])
+                        let vy = Float(rowPtr[x * 2 + 1])
+                        if vx.isFinite && vy.isFinite {
+                            let mag = hypot(vx, vy)
+                            let normMag = mag * invDim
+                            let rawBin = Int(normMag / Self.binWidth)
+                            let bin = min(Self.binCount - 1, max(0, rawBin))
+                            hist[bin] &+= 1
+                            count &+= 1
+                            if normMag >= FastPanGuardPolicy.exitPanRatio {
+                                fastSumX += vx
+                                fastSumY += vy
+                                fastSumMag += mag
+                            }
+                        }
+                        x &+= step
+                    }
+                    y &+= step
+                }
+                guard count > 0 else { return Metrics(p50: 0, p75: 0, p80: 0, coherence: 0, sampleCount: 0) }
+                let r50 = (count * 50) / 100
+                let r75 = (count * 75) / 100
+                let r80 = (count * 80) / 100
+                var acc = 0
+                var p50: Float = 0
+                var p75: Float = 0
+                var p80: Float = 0
+                var found50 = false
+                var found75 = false
+                for b in 0..<Self.binCount {
+                    acc &+= hist[b]
+                    let center = (Float(b) + 0.5) * Self.binWidth
+                    if !found50 && acc > r50 {
+                        p50 = center
+                        found50 = true
+                    }
+                    if !found75 && acc > r75 {
+                        p75 = center
+                        found75 = true
+                    }
+                    if acc > r80 {
+                        p80 = center
+                        break
+                    }
+                }
+                let coherence = fastSumMag > 1e-4 ? hypot(fastSumX, fastSumY) / fastSumMag : 0
+                return Metrics(p50: p50, p75: p75, p80: p80, coherence: coherence, sampleCount: count)
+            }
+        }
+    }
+
+    mutating func evaluate(metrics: Metrics, enabled: Bool) -> Bool {
+        lastMetrics = metrics
+        guard enabled else {
+            isActive = false
+            calmPairs = 0
+            return false
+        }
+        guard metrics.sampleCount >= 16 else {
+            if isActive {
+                calmPairs += 1
+                if calmPairs >= FastPanGuardPolicy.exitHoldPairs {
+                    isActive = false
+                    calmPairs = 0
+                }
+            }
+            return isActive
+        }
+        let coherentFastPan = metrics.coherence >= Self.minimumCoherence
+        if isActive {
+            if metrics.p80 <= FastPanGuardPolicy.exitPanRatio || !coherentFastPan {
+                calmPairs += 1
+                if calmPairs >= FastPanGuardPolicy.exitHoldPairs {
+                    isActive = false
+                    calmPairs = 0
+                }
+            } else {
+                calmPairs = 0
+            }
+        } else if metrics.p80 >= FastPanGuardPolicy.enterPanRatio && coherentFastPan {
+            isActive = true
+            calmPairs = 0
+        }
+        return isActive
+    }
+
+    mutating func evaluate(
+        motionField: HybridInterpolator.MotionFields?, referenceSize: VideoSize, enabled: Bool
+    ) -> Bool {
+        guard enabled else {
+            isActive = false
+            calmPairs = 0
+            return false
+        }
+        guard let backward = motionField?.backward else {
+            return evaluate(metrics: Metrics(p50: 0, p75: 0, p80: 0, coherence: 0, sampleCount: 0), enabled: enabled)
+        }
+        let metrics = Self.measure(backwardMotion: backward, referenceSize: referenceSize)
+        return evaluate(metrics: metrics, enabled: enabled)
+    }
+}
+
 protocol VideoProcessingStage: Actor {
     func process(
         _ frame: VideoFrame, resetHistory: InterpolationReset, contentDuration: CMTime?, schedulingInterval: CMTime?,
@@ -193,6 +363,12 @@ actor FrameProcessor: VideoProcessingStage {
     private var resetting = false
     private var presentation = LivePresentationController()
     private var activePair: LivePairTiming?
+    private var fastPanGuard = FastPanGuard()
+    private var fastPanGuardWasActive = false
+
+    private var isFastPanGuardEnabled: Bool {
+        FastPanGuardPolicy.isEnabled(for: settings)
+    }
 
     nonisolated var unownedExecutor: UnownedSerialExecutor {
         executorQueue.asUnownedSerialExecutor()
@@ -244,6 +420,8 @@ actor FrameProcessor: VideoProcessingStage {
         processor = nil
         previous = nil
         submittedPair = false
+        fastPanGuard.reset()
+        fastPanGuardWasActive = false
         let plan = try ProcessingPlan.make(size: size, settings: settings)
         self.plan = plan
         mailbox.mutate(generation) {
@@ -457,6 +635,11 @@ actor FrameProcessor: VideoProcessingStage {
             submittedPair = false
             flowInterpolator?.reset()
             hybrid?.reset()
+            fastPanGuard.reset()
+            if fastPanGuardWasActive {
+                fastPanGuardWasActive = false
+                mailbox.mutate(generation) { $0.fastPanGuardActive = false }
+            }
         }
         let period = schedulingInterval?.seconds
         let anchor = presentation.anchor(
@@ -855,25 +1038,43 @@ actor FrameProcessor: VideoProcessingStage {
                         forwardFinishedAt: resolvedMotion?.timing?.forwardFinishedAt,
                         afterMotionWaitAt: interpolated,
                         timedOut: motionTimedOut)
-                    let deferredRecipe: HybridPreviewRecipe?
-                    if usesDeferredCompose {
-                        deferredRecipe = hybrid.makePreviewRecipe(
-                            previous: previous, current: current, previousLow: previousLow, currentLow: currentLow,
-                            midpoint: next.frame, phase: phases[nextIndex], motionField: resolvedMotion)
+                    let fastPanBypass: Bool
+                    if nextIndex == 0 {
+                        fastPanBypass = fastPanGuard.evaluate(
+                            motionField: resolvedMotion, referenceSize: hybrid.motionSize,
+                            enabled: isFastPanGuardEnabled)
+                        if fastPanBypass != fastPanGuardWasActive {
+                            fastPanGuardWasActive = fastPanBypass
+                            mailbox.mutate(generation) { $0.fastPanGuardActive = fastPanBypass }
+                        }
                     } else {
-                        deferredRecipe = nil
+                        fastPanBypass = fastPanGuard.isActive
                     }
+                    let deferredRecipe: HybridPreviewRecipe?
                     let pixel: CVReadOnlyPixelBuffer
-                    if deferredRecipe != nil {
-                        pixel =
-                            HybridInterpolator.deferredFallbackMidpointEnabled
-                            ? next.frame : previous.pixelBuffer
+                    if fastPanBypass {
+                        deferredRecipe = nil
+                        pixel = phases[nextIndex] <= 0.5 ? previous.pixelBuffer : current.pixelBuffer
+                        mailbox.mutate(generation) { $0.fastPanGuardFrames += 1 }
                     } else {
-                        pixel = try hybrid.compose(
-                            previous: previous, current: current, previousLow: previousLow, currentLow: currentLow,
-                            midpoint: next.frame, phase: phases[nextIndex], motionField: resolvedMotion,
-                            stabilizesSpatialDetail: HybridInterpolator.spatialMovingDetailEnabled
-                                && plan.spatial && multiplier == 2 && plan.input == InputPreset.qhd1440.size)
+                        if usesDeferredCompose {
+                            deferredRecipe = hybrid.makePreviewRecipe(
+                                previous: previous, current: current, previousLow: previousLow, currentLow: currentLow,
+                                midpoint: next.frame, phase: phases[nextIndex], motionField: resolvedMotion)
+                        } else {
+                            deferredRecipe = nil
+                        }
+                        if deferredRecipe != nil {
+                            pixel =
+                                HybridInterpolator.deferredFallbackMidpointEnabled
+                                ? next.frame : previous.pixelBuffer
+                        } else {
+                            pixel = try hybrid.compose(
+                                previous: previous, current: current, previousLow: previousLow, currentLow: currentLow,
+                                midpoint: next.frame, phase: phases[nextIndex], motionField: resolvedMotion,
+                                stabilizesSpatialDetail: HybridInterpolator.spatialMovingDetailEnabled
+                                    && plan.spatial && multiplier == 2 && plan.input == InputPreset.qhd1440.size)
+                        }
                     }
                     let composed = mediaHostTime()
                     let generated = VideoFrame(
@@ -1126,6 +1327,13 @@ actor FrameProcessor: VideoProcessingStage {
         let presentationModeChanged = settings.presentationMode != next.presentationMode
         settings = next
         usesStableWindowCadence = next.usesStableWindowCadence
+        if !isFastPanGuardEnabled {
+            fastPanGuard.reset()
+            if fastPanGuardWasActive {
+                fastPanGuardWasActive = false
+                mailbox.mutate(generation) { $0.fastPanGuardActive = false }
+            }
+        }
         let referencePQOverride: Bool? = next.hdrDisplayStyle == .reference ? true : nil
         hybrid?.hdr10ReferencePQOverride = referencePQOverride
         flowInterpolator?.hdr10ReferencePQOverride = referencePQOverride
@@ -1162,6 +1370,8 @@ actor FrameProcessor: VideoProcessingStage {
         submittedPair = false
         presentation = LivePresentationController()
         activePair = nil
+        fastPanGuard.reset()
+        fastPanGuardWasActive = false
         sourcePool = nil
         sourceRowAlignment = 1
         destinationPool = nil
@@ -1181,6 +1391,8 @@ actor FrameProcessor: VideoProcessingStage {
         plan = nil
         presentation = LivePresentationController()
         activePair = nil
+        fastPanGuard.reset()
+        fastPanGuardWasActive = false
         sourcePool = nil
         sourceRowAlignment = 1
         destinationPool = nil

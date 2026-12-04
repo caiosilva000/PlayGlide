@@ -38,6 +38,7 @@ struct SessionDraft: Sendable, Equatable {
     var outputPreset: OutputPreset = .double
     var presentationMode: PresentationMode = .responsive
     var powerPreference: InterpolationPowerPreference = .lowLatency
+    var fastPanGuardEnabled = false
 
     var isAvailableInBuild: Bool {
         if BuildFeatures.developmentTools { return true }
@@ -80,6 +81,7 @@ struct SessionDraft: Sendable, Equatable {
             || backend != other.backend || hybridQuality != other.hybridQuality
             || upscaling != other.upscaling || outputPreset != other.outputPreset
             || presentationMode != other.presentationMode || powerPreference != other.powerPreference
+            || fastPanGuardEnabled != other.fastPanGuardEnabled
         if processingDiffers { return true }
         switch source {
         case .captureCard:
@@ -171,6 +173,7 @@ struct SessionPreferences: Sendable, Equatable, Codable {
     var outputPreset: OutputPreset = .double
     var presentationMode: PresentationMode = .responsive
     var powerPreference: InterpolationPowerPreference = .lowLatency
+    var fastPanGuardEnabled = false
     var audioControls = AudioPlaybackControls()
 
     init() {}
@@ -203,6 +206,7 @@ struct SessionPreferences: Sendable, Equatable, Codable {
         outputPreset = draft.outputPreset
         presentationMode = draft.presentationMode
         powerPreference = draft.powerPreference
+        fastPanGuardEnabled = draft.fastPanGuardEnabled
         self.audioControls = AudioPlaybackControls(
             volume: audioControls.clampedVolume,
             muted: audioControls.muted,
@@ -238,6 +242,8 @@ struct SessionPreferences: Sendable, Equatable, Codable {
             try container.decodeIfPresent(PresentationMode.self, forKey: .presentationMode) ?? .responsive
         powerPreference =
             try container.decodeIfPresent(InterpolationPowerPreference.self, forKey: .powerPreference) ?? .lowLatency
+        fastPanGuardEnabled =
+            try container.decodeIfPresent(Bool.self, forKey: .fastPanGuardEnabled) ?? false
         audioControls =
             try container.decodeIfPresent(AudioPlaybackControls.self, forKey: .audioControls)
             ?? AudioPlaybackControls()
@@ -264,6 +270,7 @@ struct SessionPreferences: Sendable, Equatable, Codable {
         draft.outputPreset = outputPreset
         draft.presentationMode = presentationMode
         draft.powerPreference = powerPreference
+        draft.fastPanGuardEnabled = fastPanGuardEnabled
     }
 
     static func load(from defaults: UserDefaults) -> Self? {
@@ -322,6 +329,30 @@ enum InterpolationPowerPreference: String, CaseIterable, Identifiable, Sendable,
         }
     }
     var allowsPerformanceHold: Bool { self == .lowLatency }
+}
+
+/// AMD AFMF-style visual integrity guard settings (default OFF to keep 100% full interpolated cadence;
+/// `PLAYGLIDE_FAST_PAN_GUARD=1/0` overrides for A/B testing).
+enum FastPanGuardPolicy {
+    static let envOverride: Bool? = {
+        switch ProcessInfo.processInfo.environment["PLAYGLIDE_FAST_PAN_GUARD"] {
+        case "0", "off", "false": false
+        case "1", "on", "true": true
+        default: nil
+        }
+    }()
+
+    /// Extreme whip-pan calibration (80th-percentile pan magnitude / max frame dimension):
+    /// - Off by default so slow, normal, and brisk gamepad turns stay 100% full interpolated frame rate.
+    /// - When opted in via Advanced Settings, only extreme full-stick whip-pans (>= 7.5% width, >= ~288 px @4K)
+    ///   hold crisp native originals, resuming interpolation on the very next calm pair (<= 5.5% width).
+    static let enterPanRatio: Float = 0.075
+    static let exitPanRatio: Float = 0.055
+    static let exitHoldPairs = 1
+
+    static func isEnabled(for draft: SessionDraft) -> Bool {
+        envOverride ?? draft.fastPanGuardEnabled
+    }
 }
 
 struct PreviewFrameRateRange: Sendable, Equatable {

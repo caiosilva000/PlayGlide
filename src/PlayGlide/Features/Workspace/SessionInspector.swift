@@ -543,6 +543,20 @@ struct SessionInspector: View {
                         }
                     }
 
+                    if model.draft.interpolation != .off && model.draft.source != .window {
+                        HStack {
+                            Text(language.text("快速转镜防撕裂", "Fast-Pan Guard"))
+                                .font(.callout)
+                            Spacer()
+                            StudioSwitch(isOn: $model.draft.fastPanGuardEnabled)
+                        }
+                        .help(
+                            language.text(
+                                "可选保护（默认关闭以保证全程满帧补帧）：开启后仅在极端满杆甩镜时瞬时暂留清晰原生帧，以短暂回退原生帧率换取人物边缘不碎，减速后下一帧立即恢复补帧。随时实时生效不断流。",
+                                "Optional guard (off by default for 100% interpolated cadence): when enabled, holds crisp native frames only during extreme full-stick whip-pans to avoid silhouette tearing, resuming interpolation on the next calm frame. Applies live."
+                            ))
+                    }
+
                     HStack {
                         Text(language.text("全屏帧率角标", "Fullscreen FPS Badge"))
                             .font(.callout)

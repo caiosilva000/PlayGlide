@@ -220,6 +220,7 @@ final class PreviewImageRenderer {
     var motionOOBGuardOverride: Bool?
     var full2LSBDitherOverride: Bool?
     var shaderGatherOptOverride: Bool?
+    var staticContourGuardOverride: Bool?
     private var resolvedReferencePQ: Bool { hdr10ReferencePQOverride ?? Self.hdr10ReferencePQEnabled }
     /// The frame whose MetalFX output is still in the upscaler's output texture.
     private var spatialKey: Key?
@@ -273,6 +274,7 @@ final class PreviewImageRenderer {
         spatial = nil
         spatialKey = nil
         hybridMotionDetailTexture = nil
+        hybridMotionDetailFrameID = nil
         textureCacheFlushCounter = 0
         if let textureCache { CVMetalTextureCacheFlush(textureCache, 0) }
     }
@@ -1019,12 +1021,15 @@ final class PreviewImageRenderer {
                     let strictFB = strictFBConsistencyOverride ?? HybridInterpolator.strictFBConsistencyEnabled
                     let mvGridAlign = mvGridAlignOverride ?? HybridInterpolator.mvGridAlignEnabled
                     let motionOOBGuard = motionOOBGuardOverride ?? HybridInterpolator.motionOOBGuardEnabled
+                    let staticContourGuard =
+                        staticContourGuardOverride ?? HybridInterpolator.staticContourGuardEnabled
                     let motionFlags =
                         hdrBits | (hudDehalo ? 8 : 0)
                         | (HybridInterpolator.shaderSafeFiniteEnabled ? 16 : 0)
                         | (strictFB ? 32 : 0)
                         | (mvGridAlign ? 64 : 0)
                         | (motionOOBGuard ? 256 : 0)
+                        | (staticContourGuard ? 512 : 0)
                     var weights = SIMD4<Float>(
                         recipe.phase, recipe.restoresStaticPixels ? 1 : 0, recipe.sharpenStrength,
                         Float(recipe.motionSize.width))
@@ -1100,6 +1105,7 @@ final class PreviewImageRenderer {
             (bilateralChroma ? 1 : 0) | (hdr10Deband ? 2 : 0) | (preDetailHDRDeband ? 4 : 0)
                 | (full2LSBDither ? 8 : 0) | (shaderGatherOpt ? 16 : 0))
         let motionOOBGuard = motionOOBGuardOverride ?? HybridInterpolator.motionOOBGuardEnabled
+        let staticContourGuard = staticContourGuardOverride ?? HybridInterpolator.staticContourGuardEnabled
         let identityLow =
             (identityHybridSitingFixOverride ?? HybridInterpolator.identityHybridSitingFixEnabled)
             && recipe.lowSize == recipe.inputSize
@@ -1107,7 +1113,7 @@ final class PreviewImageRenderer {
             (Self.hybridEdgeRefineEnabled ? 1 : 0) | (hudDehalo ? 4 : 0)
             | (stabilizesSpatialDetail ? 8 : 0) | (iconEnvelope ? 16 : 0) | (adaptiveCAS ? 32 : 0)
             | (identityLow ? 64 : 0) | (motionOOBGuard ? 256 : 0)
-            | (shaderGatherOpt ? 512 : 0)
+            | (shaderGatherOpt ? 512 : 0) | (staticContourGuard ? 1024 : 0)
         var uniforms = HybridPreviewUniforms(
             primary: primaryUniforms,
             split: SIMD4<Float>(

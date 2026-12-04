@@ -252,6 +252,92 @@ static inline bool isFiniteMotion(half2 raw, float2 value, bool safeFinite) {
     if (safeFinite) return isFiniteHalf2(raw);
     return isfinite(value.x) && isfinite(value.y);
 }
+// Verifies whether a low-res static candidate sits on a genuine stationary high-contrast HUD/UI
+// structure rather than an accidental 1D zero-crossing contour on a smooth panning surface.
+static inline bool hasStaticContrastAnchor(
+    texture2d<half, access::sample> lowA,
+    texture2d<half, access::sample> lowB,
+    float2 uv,
+    float2 lowStep
+) {
+    // Gapless bilinear cross covering every pixel in +/-11 low-res px (+/-22 4K px):
+    // half-integer taps (+/-2.5, +/-4.5, +/-6.5, +/-8.5, +/-10.5) catch even 1 px HUD borders
+    // with zero blind spots while keeping flat moving skies rejected (span < 0.09).
+    const float2 taps[25] = {
+        float2(0.0f, 0.0f),
+        float2(1.0f, 0.0f), float2(-1.0f, 0.0f), float2(0.0f, 1.0f), float2(0.0f, -1.0f),
+        float2(2.5f, 0.0f), float2(-2.5f, 0.0f), float2(0.0f, 2.5f), float2(0.0f, -2.5f),
+        float2(4.5f, 0.0f), float2(-4.5f, 0.0f), float2(0.0f, 4.5f), float2(0.0f, -4.5f),
+        float2(6.5f, 0.0f), float2(-6.5f, 0.0f), float2(0.0f, 6.5f), float2(0.0f, -6.5f),
+        float2(8.5f, 0.0f), float2(-8.5f, 0.0f), float2(0.0f, 8.5f), float2(0.0f, -8.5f),
+        float2(10.5f, 0.0f), float2(-10.5f, 0.0f), float2(0.0f, 10.5f), float2(0.0f, -10.5f)
+    };
+    half minSY = half(1.0);
+    half maxSY = half(0.0);
+    int adjStatic = 0;
+    for (int i = 0; i < 25; ++i) {
+        float2 p = uv + taps[i] * lowStep;
+        half ya = saturate(nv12Luma(lowA.sample(linearSampler, p).r));
+        half yb = saturate(nv12Luma(lowB.sample(linearSampler, p).r));
+        if (abs(ya - yb) < half(0.028)) {
+            half sm = (ya + yb) * half(0.5);
+            minSY = min(minSY, sm);
+            maxSY = max(maxSY, sm);
+            if (i >= 1 && i <= 4) { adjStatic += 1; }
+        }
+        if (i == 4 && adjStatic < 2) return false;
+        if (i >= 4 && (maxSY - minSY) >= half(0.09)) return true;
+    }
+    return adjStatic >= 2 && (maxSY - minSY) >= half(0.09);
+}
+// Requires at least two +/-2 px cardinal neighbors to also agree between native frames A and B,
+// collapsing isolated 1-2 px moving zero-crossing filaments while keeping fixed HUD strokes intact.
+static inline half nativeStaticNeighborGateNV12(
+    texture2d<half, access::sample> a,
+    texture2d<half, access::sample> b,
+    float2 uv,
+    float2 step2
+) {
+    half dN = abs(a.sample(linearSampler, uv + float2(0.0f, -step2.y)).r
+                - b.sample(linearSampler, uv + float2(0.0f, -step2.y)).r) * half(255.0 / 219.0);
+    half dS = abs(a.sample(linearSampler, uv + float2(0.0f,  step2.y)).r
+                - b.sample(linearSampler, uv + float2(0.0f,  step2.y)).r) * half(255.0 / 219.0);
+    half dE = abs(a.sample(linearSampler, uv + float2( step2.x, 0.0f)).r
+                - b.sample(linearSampler, uv + float2( step2.x, 0.0f)).r) * half(255.0 / 219.0);
+    half dW = abs(a.sample(linearSampler, uv + float2(-step2.x, 0.0f)).r
+                - b.sample(linearSampler, uv + float2(-step2.x, 0.0f)).r) * half(255.0 / 219.0);
+    half lo1 = min(dN, dS), hi1 = max(dN, dS);
+    half lo2 = min(dE, dW), hi2 = max(dE, dW);
+    half secondMin = min(max(lo1, lo2), min(hi1, hi2));
+    return reverseSmoothstep(half(0.026), half(0.012), secondMin);
+}
+static inline half nativeStaticLocalContrastNV12(
+    texture2d<half, access::sample> a,
+    texture2d<half, access::sample> b,
+    float2 uv,
+    float2 stepPx,
+    half centerY
+) {
+    const float2 dirs[8] = {
+        float2(2.0f, 0.0f), float2(-2.0f, 0.0f), float2(0.0f, 2.0f), float2(0.0f, -2.0f),
+        float2(4.0f, 0.0f), float2(-4.0f, 0.0f), float2(0.0f, 4.0f), float2(0.0f, -4.0f)
+    };
+    half minY = centerY;
+    half maxY = centerY;
+    int staticCount = 0;
+    for (int i = 0; i < 8; ++i) {
+        float2 p = uv + dirs[i] * stepPx;
+        half ya = a.sample(nearestSampler, p).r;
+        half yb = b.sample(nearestSampler, p).r;
+        if (abs(ya - yb) * half(255.0 / 219.0) < half(0.018)) {
+            half ym = half(0.5) * (ya + yb);
+            minY = min(minY, ym);
+            maxY = max(maxY, ym);
+            staticCount += 1;
+        }
+    }
+    return staticCount >= 2 ? (maxY - minY) * half(255.0 / 219.0) : half(0.0);
+}
 // Evaluates bidirectional motion-vector candidates, edge-aware patch mismatch, forward-backward
 // occlusion consistency, and low-frequency static candidacy once per downscaled pixel (1/4 the
 // threads of 4K), packing (bestDUV.x, bestDUV.y, lowStatic ? wA + 2 : wA, wB) for full-res merge.
@@ -278,6 +364,7 @@ kernel void selectMotion(texture2d<half, access::sample> lowA [[texture(0)]],
     bool strictFB = (motionFlags & 32u) != 0u;
     bool mvGridAlign = (motionFlags & 64u) != 0u;
     bool motionOOBGuard = (motionFlags & 256u) != 0u;
+    bool staticContourGuard = (motionFlags & 512u) != 0u;
     bool lowStatic = false;
     if (weights.y > 0.5f) {
         half3 la = lowBlur(lowA, lowAChroma, uv, hdrMode);
@@ -305,6 +392,40 @@ kernel void selectMotion(texture2d<half, access::sample> lowA [[texture(0)]],
     float2 centerV = float2(centerRaw);
     bool centerFinite = isFiniteMotion(centerRaw, centerV, safeFinite);
     bool centerSmall = !centerFinite || (abs(centerV.x) < 0.25f && abs(centerV.y) < 0.25f);
+    float2 gridFrac = fract(mvUV * gridSize);
+    float sx = gridFrac.x < 0.5f ? -1.0f : 1.0f;
+    float sy = gridFrac.y < 0.5f ? -1.0f : 1.0f;
+    if (staticContourGuard && lowStatic) {
+        float maxLocalMV = centerFinite ? length(centerV) : 0.0f;
+        const float2 localMVOffsets[4] = {
+            float2(sx, 0.0f), float2(0.0f, sy), float2(-sx, 0.0f), float2(0.0f, -sy)
+        };
+        for (int n = 0; n < 4; ++n) {
+            half2 nr = motion.sample(nearestSampler, mvUV + localMVOffsets[n] * gridStep).rg;
+            float2 nv = float2(nr);
+            if (isFiniteMotion(nr, nv, safeFinite)) {
+                maxLocalMV = max(maxLocalMV, length(nv));
+            }
+        }
+        half lmY = sampleMid ? lowMid.sample(linearSampler, uv).r : lowMid.read(gid).r;
+        half laY = lowA.sample(linearSampler, uv).r;
+        half midDiff = abs(lmY - laY) * half(255.0 / 219.0);
+        bool needsAnchorCheck = midDiff >= half(0.024);
+        if (!needsAnchorCheck && maxLocalMV >= 1.25f) {
+            if (midDiff >= half(0.010)) {
+                needsAnchorCheck = true;
+            } else {
+                half gE = abs(lowA.sample(linearSampler, uv + float2( lowStep.x, 0.0f)).r - laY);
+                half gW = abs(lowA.sample(linearSampler, uv + float2(-lowStep.x, 0.0f)).r - laY);
+                half gS = abs(lowA.sample(linearSampler, uv + float2(0.0f,  lowStep.y)).r - laY);
+                half gN = abs(lowA.sample(linearSampler, uv + float2(0.0f, -lowStep.y)).r - laY);
+                needsAnchorCheck = max(max(gE, gW), max(gS, gN)) * half(255.0 / 219.0) >= half(0.014);
+            }
+        }
+        if (needsAnchorCheck) {
+            lowStatic = hasStaticContrastAnchor(lowA, lowB, uv, lowStep);
+        }
+    }
     if (lowStatic && centerSmall) {
         detailOut.write(half4(half(0.0), half(0.0), half(2.0), half(0.0)), gid);
         return;
@@ -312,9 +433,6 @@ kernel void selectMotion(texture2d<half, access::sample> lowA [[texture(0)]],
     half2 centerFwdRaw = hasForwardMotion
         ? forwardMotion.sample(nearestSampler, fwdMVUV).rg : half2(half(0.0));
     float2 centerFwdV = hasForwardMotion ? -float2(centerFwdRaw) * fwdScale : float2(0.0f);
-    float2 gridFrac = fract(mvUV * gridSize);
-    float sx = gridFrac.x < 0.5f ? -1.0f : 1.0f;
-    float sy = gridFrac.y < 0.5f ? -1.0f : 1.0f;
     float t = weights.x;
     half m0, m1, m2, m3, m4;
     if (sampleMid) {
@@ -487,7 +605,133 @@ kernel void selectMotion(texture2d<half, access::sample> lowA [[texture(0)]],
         if (!uvInBounds(finalUVA)) wA = half(0.0);
         if (!uvInBounds(finalUVB)) wB = half(0.0);
     }
-    if (hasForwardMotion && (wA + wB > half(0.02))) {
+    bool hudDisoccluded = false;
+    bool chromaDisagrees = false;
+    if (staticContourGuard && hudDehalo && !lowStatic && !centerSmall && bestScore < half(0.012)
+        && (!motionOOBGuard || (uvInBounds(finalUVA) && uvInBounds(finalUVB)))) {
+        half2 cAB = abs(lowAChroma.sample(linearSampler, finalUVA).rg - lowBChroma.sample(linearSampler, finalUVB).rg)
+            * half(255.0 / 224.0);
+        chromaDisagrees = max(cAB.x, cAB.y) >= half(0.035);
+    }
+    if (staticContourGuard && hudDehalo && !lowStatic && (centerSmall || bestScore >= half(0.012) || chromaDisagrees)) {
+        // Occlusion-aware HUD edge disocclusion reconstruction (independent of corrupted lowMid):
+        // Check L1-resident motion ring FIRST so static/MV=0 dark scenes exit in 0 luma/chroma fetches.
+        const float2 ringOffsets[8] = {
+            float2(2.0f, 0.0f), float2(-2.0f, 0.0f), float2(0.0f, 2.0f), float2(0.0f, -2.0f),
+            float2(3.0f, 0.0f), float2(-3.0f, 0.0f), float2(0.0f, 3.0f), float2(0.0f, -3.0f)
+        };
+        float2 candVs[9];
+        int candCount = 0;
+        if (centerFinite && length(centerV) >= 6.0f) {
+            candVs[candCount++] = centerV;
+        }
+        for (int r = 0; r < 8; ++r) {
+            half2 rv = motion.sample(nearestSampler, mvUV + ringOffsets[r] * gridStep).rg;
+            float2 fv = float2(rv);
+            if (isFiniteMotion(rv, fv, safeFinite) && length(fv) >= 6.0f) {
+                candVs[candCount++] = fv;
+            }
+        }
+        float2 bgV = float2(0.0f);
+        int bestSupport = 0;
+        float bestBgMag = 0.0f;
+        if (candCount >= 3) {
+            for (int i = 0; i < candCount; ++i) {
+                float mag = length(candVs[i]);
+                float tol = max(2.5f, 0.22f * mag);
+                int support = 0;
+                float2 sumV = float2(0.0f);
+                for (int j = 0; j < candCount; ++j) {
+                    if (length(candVs[j] - candVs[i]) <= tol) {
+                        support += 1;
+                        sumV += candVs[j];
+                    }
+                }
+                if (support >= 3 && (support > bestSupport || (support == bestSupport && mag > bestBgMag))) {
+                    bestSupport = support;
+                    bestBgMag = mag;
+                    bgV = sumV / float(support);
+                }
+            }
+        }
+        if (bestSupport >= 3) {
+            bool nearStaticHUD = false;
+            const float2 nearHUDOffsets[8] = {
+                float2(-0.5f, 0.0f), float2(0.5f, 0.0f), float2(0.0f, -0.5f), float2(0.0f, 0.5f),
+                float2(-1.0f, 0.0f), float2(1.0f, 0.0f), float2(0.0f, -1.0f), float2(0.0f, 1.0f)
+            };
+            for (int g = 0; g < 8; ++g) {
+                float2 gp = uv + nearHUDOffsets[g] * gridStep;
+                if (motionOOBGuard && !uvInBounds(gp)) continue;
+                half dgpY = abs(lowA.sample(linearSampler, gp).r - lowB.sample(linearSampler, gp).r)
+                    * half(255.0 / 219.0);
+                if (dgpY < half(0.020)) {
+                    half2 dgpC = abs(lowAChroma.sample(linearSampler, gp).rg - lowBChroma.sample(linearSampler, gp).rg)
+                        * half(255.0 / 224.0);
+                    if (max(dgpC.x, dgpC.y) < half(0.020) && hasStaticContrastAnchor(lowA, lowB, gp, lowStep)) {
+                        nearStaticHUD = true;
+                        break;
+                    }
+                }
+            }
+            if (nearStaticHUD) {
+                float2 bgDUV = bgV * motionScale.xy;
+                float2 bgUVA = uv + t * bgDUV;
+                float2 bgUVB = uv - (1.0f - t) * bgDUV;
+                if ((!motionOOBGuard || (uvInBounds(bgUVA) && uvInBounds(bgUVB)))) {
+                    half occAY = abs(lowA.sample(linearSampler, bgUVA).r - lowB.sample(linearSampler, bgUVA).r)
+                        * half(255.0 / 219.0);
+                    half2 occAC = abs(lowAChroma.sample(linearSampler, bgUVA).rg - lowBChroma.sample(linearSampler, bgUVA).rg)
+                        * half(255.0 / 224.0);
+                    bool staticAtA = occAY < half(0.020) && max(occAC.x, occAC.y) < half(0.020)
+                        && hasStaticContrastAnchor(lowA, lowB, bgUVA, lowStep);
+                    half occBY = abs(lowA.sample(linearSampler, bgUVB).r - lowB.sample(linearSampler, bgUVB).r)
+                        * half(255.0 / 219.0);
+                    half2 occBC = abs(lowAChroma.sample(linearSampler, bgUVB).rg - lowBChroma.sample(linearSampler, bgUVB).rg)
+                        * half(255.0 / 224.0);
+                    bool staticAtB = occBY < half(0.020) && max(occBC.x, occBC.y) < half(0.020)
+                        && hasStaticContrastAnchor(lowA, lowB, bgUVB, lowStep);
+                    float bgTol = max(4.0f, 0.35f * bestBgMag);
+                    if (staticAtA && !staticAtB) {
+                        half2 rawAtB = motion.sample(nearestSampler, bgUVB * mvUVScale).rg;
+                        float2 vAtB = float2(rawAtB);
+                        bool bgOK = occBY >= half(0.025) || max(occBC.x, occBC.y) >= half(0.025)
+                            || (isFiniteMotion(rawAtB, vAtB, safeFinite)
+                                && (length(vAtB - bgV) <= bgTol
+                                    || (length(vAtB) < 0.25f && !hasStaticContrastAnchor(lowA, lowB, bgUVB, lowStep))));
+                        if (bgOK) {
+                            hudDisoccluded = true;
+                            bestDUV = bgDUV;
+                            bestV = bgV;
+                            finalUVA = bgUVA;
+                            finalUVB = bgUVB;
+                            wA = half(0.0);
+                            wB = half(1.0);
+                        }
+                    } else if (staticAtB && !staticAtA) {
+                        half2 rawAtA = hasForwardMotion
+                            ? forwardMotion.sample(nearestSampler, bgUVA * fwdMVUVScale).rg
+                            : motion.sample(nearestSampler, bgUVA * mvUVScale).rg;
+                        float2 vAtA = hasForwardMotion ? -float2(rawAtA) * fwdScale : float2(rawAtA);
+                        bool bgOK = occAY >= half(0.025) || max(occAC.x, occAC.y) >= half(0.025)
+                            || (isFiniteMotion(rawAtA, vAtA, safeFinite)
+                                && (length(vAtA - bgV) <= bgTol
+                                    || (length(vAtA) < 0.25f && !hasStaticContrastAnchor(lowA, lowB, bgUVA, lowStep))));
+                        if (bgOK) {
+                            hudDisoccluded = true;
+                            bestDUV = bgDUV;
+                            bestV = bgV;
+                            finalUVA = bgUVA;
+                            finalUVB = bgUVB;
+                            wA = half(1.0);
+                            wB = half(0.0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (!hudDisoccluded && hasForwardMotion && (wA + wB > half(0.02))) {
         half2 rawAB = forwardMotion.sample(nearestSampler, finalUVA * fwdMVUVScale).rg;
         half2 rawBA = motion.sample(nearestSampler, finalUVB * mvUVScale).rg;
         float2 vABatA = float2(rawAB) * fwdScale;
@@ -541,11 +785,13 @@ kernel void merge(texture2d<half, access::sample> a [[texture(0)]],
     float2 uv = (float2(gid) + 0.5f) / float2(output.get_width(), output.get_height());
     uint qualityFlags = uint(weights.w + 0.5f);
     uint hdrMode = qualityFlags & 3u;
+    bool hudDehalo = (qualityFlags & 4u) != 0u;
     bool iconEnvelope = (qualityFlags & 16u) != 0u;
     bool adaptiveCAS = (qualityFlags & 32u) != 0u;
     bool identityLow = (qualityFlags & 64u) != 0u;
     bool motionOOBGuard = (qualityFlags & 256u) != 0u;
     bool shaderGatherOpt = (qualityFlags & 512u) != 0u;
+    bool staticContourGuard = (qualityFlags & 1024u) != 0u;
     float2 lowChromaOffset = identityLow ? 0.5f * (offsets.xy + offsets.zw) : float2(0.0f);
     half4 md = half4(0.0);
     bool lowStatic = false;
@@ -563,10 +809,14 @@ kernel void merge(texture2d<half, access::sample> a [[texture(0)]],
         half3 ca = sourceColor(a, aChroma, uv, offsets.xy, hdrMode);
         half3 cb = sourceColor(b, bChroma, uv, offsets.zw, hdrMode);
         if (length(ca - cb) < half(0.014)) {
-            half release = iconEnvelope
+            half release = (iconEnvelope && !(staticContourGuard && hasMotion))
                 ? iconEnvelopeRelease(lowA, lowAChroma, lowB, lowBChroma, lowMid, lowMidChroma, uv)
                 : half(0.0);
             staticW = half(1.0) - release;
+            if (staticContourGuard && nv12 && staticW > half(0.001)) {
+                float2 step2 = 2.0f / float2(a.get_width(), a.get_height());
+                staticW *= nativeStaticNeighborGateNV12(a, b, uv, step2);
+            }
             staticColor = mix(ca, cb, half(weights.x));
             if (staticW >= half(0.999)) {
                 output.write(half4(staticColor, half(1.0)), gid);
@@ -593,35 +843,94 @@ kernel void merge(texture2d<half, access::sample> a [[texture(0)]],
         if (wA + wB > half(0.02)) {
             half conf = max(wA, wB);
             motionConf = conf;
-            if (!(shaderGatherOpt && identityLow && nv12)) {
+            bool singleSidedHUD = staticContourGuard && hudDehalo
+                && ((wB > half(0.70) && wA < half(0.05)) || (wA > half(0.70) && wB < half(0.05)));
+            if (!(shaderGatherOpt && identityLow && nv12) || singleSidedHUD) {
                 half3 srcA = midpoint, srcB = midpoint;
+                half3 baseA = midpoint, baseB = midpoint;
                 half3 hiA = half3(0.0), hiB = half3(0.0);
                 if (wA > half(0.01)) {
                     srcA = sourceColor(a, aChroma, uvA, offsets.xy, hdrMode);
                     if (!identityLow || !nv12) {
-                        half3 baseA = nv12Color(
+                        baseA = nv12Color(
                             lowA.sample(linearSampler, uvA).r,
                             lowAChroma.sample(linearSampler, uvA + (identityLow ? offsets.xy : float2(0.0f))).rg,
                             hdrMode);
                         hiA = srcA - baseA;
+                    } else {
+                        baseA = srcA;
                     }
                 }
                 if (wB > half(0.01)) {
                     srcB = sourceColor(b, bChroma, uvB, offsets.zw, hdrMode);
                     if (!identityLow || !nv12) {
-                        half3 baseB = nv12Color(
+                        baseB = nv12Color(
                             lowB.sample(linearSampler, uvB).r,
                             lowBChroma.sample(linearSampler, uvB + (identityLow ? offsets.zw : float2(0.0f))).rg,
                             hdrMode);
                         hiB = srcB - baseB;
+                    } else {
+                        baseB = srcB;
                     }
                 }
-                half wa = half(1.0 - t) * wA;
-                half wb = half(t) * wB;
-                half3 detail = (hiA * wa + hiB * wb) / max(wa + wb, half(1e-4));
-                half3 envMin = min(midpoint, min(wA > half(0.1) ? srcA : midpoint, wB > half(0.1) ? srcB : midpoint));
-                half3 envMax = max(midpoint, max(wA > half(0.1) ? srcA : midpoint, wB > half(0.1) ? srcB : midpoint));
-                color = clamp(midpoint + conf * detail, envMin, envMax);
+                half3 baseColor = midpoint;
+                bool rejectUncontaminatedDisocc = false;
+                if (singleSidedHUD) {
+                    half curAY = saturate(nv12Luma(lowA.sample(linearSampler, uv).r));
+                    half curBY = saturate(nv12Luma(lowB.sample(linearSampler, uv).r));
+                    half2 curAUV = lowAChroma.sample(linearSampler, uv).rg;
+                    half2 curBUV = lowBChroma.sample(linearSampler, uv).rg;
+                    half midYNorm = saturate(nv12Luma(midRawY));
+                    half devY = max(half(0.0), max(min(curAY, curBY) - midYNorm, midYNorm - max(curAY, curBY)));
+                    half2 devUV = max(half2(0.0), max(min(curAUV, curBUV) - midUV, midUV - max(curAUV, curBUV)))
+                        * half(255.0 / 224.0);
+                    half envEscape = max(devY, max(devUV.x, devUV.y));
+                    if (wB > half(0.70) && wA < half(0.05) && (!motionOOBGuard || uvInBounds(uvA))) {
+                        half occA = abs(lowA.sample(linearSampler, uvA).r - lowB.sample(linearSampler, uvA).r)
+                            * half(255.0 / 219.0);
+                        if (occA < half(0.028)) {
+                            half baseBY = saturate(nv12Luma(lowB.sample(linearSampler, uvB).r));
+                            half2 baseBUV = lowBChroma.sample(linearSampler, uvB).rg;
+                            half hudY = saturate(nv12Luma(lowA.sample(linearSampler, uvA).r));
+                            half2 hudUV = lowAChroma.sample(linearSampler, uvA).rg;
+                            half3 vMid = half3(midYNorm - baseBY, (midUV - baseBUV) * half(255.0 / 224.0));
+                            half3 vHud = half3(hudY - baseBY, (hudUV - baseBUV) * half(255.0 / 224.0));
+                            half hLen = length(vHud);
+                            half toward = hLen > half(0.04) ? dot(vMid, vHud) / hLen : half(0.0);
+                            if (envEscape >= half(0.028) && toward >= half(0.025)) {
+                                baseColor = mix(midpoint, baseB, wB);
+                            } else if (max(abs(midYNorm - baseBY), max(abs(midUV.x - baseBUV.x), abs(midUV.y - baseBUV.y)) * half(255.0 / 224.0)) >= half(0.045)) {
+                                rejectUncontaminatedDisocc = true;
+                            }
+                        }
+                    } else if (wA > half(0.70) && wB < half(0.05) && (!motionOOBGuard || uvInBounds(uvB))) {
+                        half occB = abs(lowA.sample(linearSampler, uvB).r - lowB.sample(linearSampler, uvB).r)
+                            * half(255.0 / 219.0);
+                        if (occB < half(0.028)) {
+                            half baseAY = saturate(nv12Luma(lowA.sample(linearSampler, uvA).r));
+                            half2 baseAUV = lowAChroma.sample(linearSampler, uvA).rg;
+                            half hudY = saturate(nv12Luma(lowB.sample(linearSampler, uvB).r));
+                            half2 hudUV = lowBChroma.sample(linearSampler, uvB).rg;
+                            half3 vMid = half3(midYNorm - baseAY, (midUV - baseAUV) * half(255.0 / 224.0));
+                            half3 vHud = half3(hudY - baseAY, (hudUV - baseAUV) * half(255.0 / 224.0));
+                            half hLen = length(vHud);
+                            half toward = hLen > half(0.04) ? dot(vMid, vHud) / hLen : half(0.0);
+                            if (envEscape >= half(0.028) && toward >= half(0.025)) {
+                                baseColor = mix(midpoint, baseA, wA);
+                            } else if (max(abs(midYNorm - baseAY), max(abs(midUV.x - baseAUV.x), abs(midUV.y - baseAUV.y)) * half(255.0 / 224.0)) >= half(0.045)) {
+                                rejectUncontaminatedDisocc = true;
+                            }
+                        }
+                    }
+                }
+                if (!rejectUncontaminatedDisocc) {
+                    half wa = half(1.0 - t) * wA;
+                    half wb = half(t) * wB;
+                    half3 detail = (hiA * wa + hiB * wb) / max(wa + wb, half(1e-4));
+                    half3 envMin = min(midpoint, min(wA > half(0.1) ? srcA : midpoint, wB > half(0.1) ? srcB : midpoint));
+                    half3 envMax = max(midpoint, max(wA > half(0.1) ? srcA : midpoint, wB > half(0.1) ? srcB : midpoint));
+                    color = clamp(baseColor + conf * detail, envMin, envMax);
+                }
             }
         }
     }
@@ -701,6 +1010,7 @@ kernel void mergeNV12Out(texture2d<half, access::sample> a [[texture(0)]],
     bool identityLow = (qualityFlags & 64u) != 0u;
     bool motionOOBGuard = (qualityFlags & 256u) != 0u;
     bool shaderGatherOpt = (qualityFlags & 512u) != 0u;
+    bool staticContourGuard = (qualityFlags & 1024u) != 0u;
     half4 md = half4(0.0);
     bool lowStatic = false;
     if (hasMotion) {
@@ -714,7 +1024,7 @@ kernel void mergeNV12Out(texture2d<half, access::sample> a [[texture(0)]],
     }
     half tHalf = half(weights.x);
     float2 lowChromaOffset = identityLow ? 0.5f * (offsets.xy + offsets.zw) : float2(0.0f);
-    half iconRelease = (iconEnvelope && lowStatic)
+    half iconRelease = (iconEnvelope && !(staticContourGuard && hasMotion) && lowStatic)
         ? iconEnvelopeRelease(lowA, lowAChroma, lowB, lowBChroma, lowMid, lowMidChroma, uvCenter)
         : half(0.0);
     half pairedConfidence = (qualityFlags & 8u) != 0u && hasMotion
@@ -747,7 +1057,7 @@ kernel void mergeNV12Out(texture2d<half, access::sample> a [[texture(0)]],
             half bl = dY + dB;
             diff2[k] = r * r + g * g + bl * bl;
         }
-        if (pairedConfidence == half(0.0) && iconRelease < half(0.001)
+        if (!staticContourGuard && pairedConfidence == half(0.0) && iconRelease < half(0.001)
             && max(max(diff2[0], diff2[1]), max(diff2[2], diff2[3])) < half(0.014 * 0.014)) {
             outY.write(half4(mix(yA[0], yB[0], tHalf)), base);
             outY.write(half4(mix(yA[1], yB[1], tHalf)), base + uint2(1, 0));
@@ -763,8 +1073,10 @@ kernel void mergeNV12Out(texture2d<half, access::sample> a [[texture(0)]],
     half wA = md.z;
     half wB = md.w;
     bool applyMotion = hasMotion && (wA + wB > half(0.02));
+    bool singleSidedHUD = staticContourGuard && hudDehalo
+        && ((wB > half(0.70) && wA < half(0.05)) || (wA > half(0.70) && wB < half(0.05)));
     half2 outChroma = midUV;
-    if (applyMotion && !(shaderGatherOpt && identityLow)) {
+    if (applyMotion && (!(shaderGatherOpt && identityLow) || singleSidedHUD)) {
         float2 uvAC = uvCenter + t * bestDUV;
         float2 uvBC = uvCenter - (1.0f - t) * bestDUV;
         half wAC = (!motionOOBGuard || uvInBounds(uvAC)) ? wA : half(0.0);
@@ -788,10 +1100,71 @@ kernel void mergeNV12Out(texture2d<half, access::sample> a [[texture(0)]],
                     hiBUV = srcBUV - lowBChroma.sample(linearSampler, uvBC).rg;
                 }
             }
-            half2 detailUV = (hiAUV * waC + hiBUV * wbC) * invWABC;
-            half2 uvMin = min(midUV, min(wAC > half(0.1) ? srcAUV : midUV, wBC > half(0.1) ? srcBUV : midUV));
-            half2 uvMax = max(midUV, max(wAC > half(0.1) ? srcAUV : midUV, wBC > half(0.1) ? srcBUV : midUV));
-            outChroma = clamp(midUV + confC * detailUV, uvMin, uvMax);
+            half2 baseUVC = midUV;
+            bool rejectUncontaminatedChroma = false;
+            if (staticContourGuard && hudDehalo) {
+                if (wBC > half(0.70) && wAC < half(0.05) && (!motionOOBGuard || uvInBounds(uvAC))) {
+                    half occA = abs(lowA.sample(linearSampler, uvAC).r - lowB.sample(linearSampler, uvAC).r)
+                        * half(255.0 / 219.0);
+                    if (occA < half(0.028)) {
+                        half curAY = saturate(nv12Luma(lowA.sample(linearSampler, uvCenter).r));
+                        half curBY = saturate(nv12Luma(lowB.sample(linearSampler, uvCenter).r));
+                        half curMidY = saturate(nv12Luma(lowMid.sample(linearSampler, uvCenter).r));
+                        half2 curAUV = lowAChroma.sample(linearSampler, uvCenter).rg;
+                        half2 curBUV = lowBChroma.sample(linearSampler, uvCenter).rg;
+                        half baseBYC = saturate(nv12Luma(lowB.sample(linearSampler, uvBC).r));
+                        half2 baseBUV = identityLow ? srcBUV : lowBChroma.sample(linearSampler, uvBC).rg;
+                        half hudYC = saturate(nv12Luma(lowA.sample(linearSampler, uvAC).r));
+                        half2 hudUVC = lowAChroma.sample(linearSampler, uvAC).rg;
+                        half devY = max(half(0.0), max(min(curAY, curBY) - curMidY, curMidY - max(curAY, curBY)));
+                        half2 devUV = max(half2(0.0), max(min(curAUV, curBUV) - midUV, midUV - max(curAUV, curBUV)))
+                            * half(255.0 / 224.0);
+                        half envEscape = max(devY, max(devUV.x, devUV.y));
+                        half3 vMid = half3(curMidY - baseBYC, (midUV - baseBUV) * half(255.0 / 224.0));
+                        half3 vHud = half3(hudYC - baseBYC, (hudUVC - baseBUV) * half(255.0 / 224.0));
+                        half hLen = length(vHud);
+                        half toward = hLen > half(0.04) ? dot(vMid, vHud) / hLen : half(0.0);
+                        if (envEscape >= half(0.028) && toward >= half(0.025)) {
+                            baseUVC = mix(midUV, baseBUV, wBC);
+                        } else if (max(abs(curMidY - baseBYC), max(abs(midUV.x - baseBUV.x), abs(midUV.y - baseBUV.y)) * half(255.0 / 224.0)) >= half(0.045)) {
+                            rejectUncontaminatedChroma = true;
+                        }
+                    }
+                } else if (wAC > half(0.70) && wBC < half(0.05) && (!motionOOBGuard || uvInBounds(uvBC))) {
+                    half occB = abs(lowA.sample(linearSampler, uvBC).r - lowB.sample(linearSampler, uvBC).r)
+                        * half(255.0 / 219.0);
+                    if (occB < half(0.028)) {
+                        half curAY = saturate(nv12Luma(lowA.sample(linearSampler, uvCenter).r));
+                        half curBY = saturate(nv12Luma(lowB.sample(linearSampler, uvCenter).r));
+                        half curMidY = saturate(nv12Luma(lowMid.sample(linearSampler, uvCenter).r));
+                        half2 curAUV = lowAChroma.sample(linearSampler, uvCenter).rg;
+                        half2 curBUV = lowBChroma.sample(linearSampler, uvCenter).rg;
+                        half baseAYC = saturate(nv12Luma(lowA.sample(linearSampler, uvAC).r));
+                        half2 baseAUV = identityLow ? srcAUV : lowAChroma.sample(linearSampler, uvAC).rg;
+                        half hudYC = saturate(nv12Luma(lowB.sample(linearSampler, uvBC).r));
+                        half2 hudUVC = lowBChroma.sample(linearSampler, uvBC).rg;
+                        half devY = max(half(0.0), max(min(curAY, curBY) - curMidY, curMidY - max(curAY, curBY)));
+                        half2 devUV = max(half2(0.0), max(min(curAUV, curBUV) - midUV, midUV - max(curAUV, curBUV)))
+                            * half(255.0 / 224.0);
+                        half envEscape = max(devY, max(devUV.x, devUV.y));
+                        half3 vMid = half3(curMidY - baseAYC, (midUV - baseAUV) * half(255.0 / 224.0));
+                        half3 vHud = half3(hudYC - baseAYC, (hudUVC - baseAUV) * half(255.0 / 224.0));
+                        half hLen = length(vHud);
+                        half toward = hLen > half(0.04) ? dot(vMid, vHud) / hLen : half(0.0);
+                        if (envEscape >= half(0.028) && toward >= half(0.025)) {
+                            baseUVC = mix(midUV, baseAUV, wAC);
+                        } else if (max(abs(curMidY - baseAYC), max(abs(midUV.x - baseAUV.x), abs(midUV.y - baseAUV.y)) * half(255.0 / 224.0)) >= half(0.045)) {
+                            rejectUncontaminatedChroma = true;
+                        }
+                    }
+                }
+            }
+            if (!rejectUncontaminatedChroma) {
+                half2 detailUV = (hiAUV * waC + hiBUV * wbC) * invWABC;
+                half2 uvMin = min(midUV, min(wAC > half(0.1) ? srcAUV : midUV, wBC > half(0.1) ? srcBUV : midUV));
+                half2 uvMax = max(midUV, max(wAC > half(0.1) ? srcAUV : midUV, wBC > half(0.1) ? srcBUV : midUV));
+                outChroma = clamp(baseUVC + confC * detailUV, uvMin, uvMax);
+            }
         }
     }
     half catY[4];
@@ -845,12 +1218,15 @@ kernel void mergeNV12Out(texture2d<half, access::sample> a [[texture(0)]],
             half staticW = lowStatic
                 ? reverseSmoothstep(half(0.022), half(0.011), sqrt(diff2[k])) * (half(1.0) - iconRelease)
                 : half(0.0);
+            float2 uv = (float2(px) + 0.5f) * invFull;
+            if (staticContourGuard && staticW > half(0.001)) {
+                staticW *= nativeStaticNeighborGateNV12(a, b, uv, 2.0f * invFull);
+            }
             if (staticW >= half(0.999) && pairedConfidence == half(0.0)) {
                 staticWeightSum += staticW;
                 outY.write(half4(mix(yA[k], yB[k], tHalf)), px);
                 continue;
             }
-            float2 uv = (float2(px) + 0.5f) * invFull;
             half midY = exactTwoX ? catY[k] : saturate(nv12Luma(half(catmullRom(lowMid, uv, shaderGatherOpt))));
             half y = midY;
             half alignedY = midY;
@@ -899,16 +1275,73 @@ kernel void mergeNV12Out(texture2d<half, access::sample> a [[texture(0)]],
                         }
                     }
                     half baseY = midY;
+                    bool rejectUncontaminatedY = false;
                     if (hudDehalo) {
                         if (pwB > half(0.70) && pwA < half(0.05)) {
                             half haloGate = half(1.0) - smoothstep(half(0.04), half(0.12), abs(midY - baseBY));
-                            baseY = mix(midY, baseBY, pwB * haloGate * half(0.45));
+                            half pull = pwB * haloGate * half(0.45);
+                            if (staticContourGuard && (!motionOOBGuard || uvInBounds(uvA))) {
+                                half occA = abs(lowA.sample(linearSampler, uvA).r - lowB.sample(linearSampler, uvA).r)
+                                    * half(255.0 / 219.0);
+                                if (occA < half(0.028)) {
+                                    half curAY = saturate(nv12Luma(lowA.sample(linearSampler, uv).r));
+                                    half curBY = saturate(nv12Luma(lowB.sample(linearSampler, uv).r));
+                                    half2 curAUV = lowAChroma.sample(linearSampler, uv).rg;
+                                    half2 curBUV = lowBChroma.sample(linearSampler, uv).rg;
+                                    half2 baseBUV = lowBChroma.sample(linearSampler, uvB).rg;
+                                    half hudY = saturate(nv12Luma(lowA.sample(linearSampler, uvA).r));
+                                    half2 hudUV = lowAChroma.sample(linearSampler, uvA).rg;
+                                    half devY = max(half(0.0), max(min(curAY, curBY) - midY, midY - max(curAY, curBY)));
+                                    half2 devUV = max(half2(0.0), max(min(curAUV, curBUV) - midUV, midUV - max(curAUV, curBUV)))
+                                        * half(255.0 / 224.0);
+                                    half envEscape = max(devY, max(devUV.x, devUV.y));
+                                    half3 vMid = half3(midY - baseBY, (midUV - baseBUV) * half(255.0 / 224.0));
+                                    half3 vHud = half3(hudY - baseBY, (hudUV - baseBUV) * half(255.0 / 224.0));
+                                    half hLen = length(vHud);
+                                    half toward = hLen > half(0.04) ? dot(vMid, vHud) / hLen : half(0.0);
+                                    if (envEscape >= half(0.028) && toward >= half(0.025)) {
+                                        pull = max(pull, pwB);
+                                    } else if (max(abs(midY - baseBY), max(abs(midUV.x - baseBUV.x), abs(midUV.y - baseBUV.y)) * half(255.0 / 224.0)) >= half(0.045)) {
+                                        rejectUncontaminatedY = true;
+                                        pull = half(0.0);
+                                    }
+                                }
+                            }
+                            baseY = mix(midY, baseBY, pull);
                         } else if (pwA > half(0.70) && pwB < half(0.05)) {
                             half haloGate = half(1.0) - smoothstep(half(0.04), half(0.12), abs(midY - baseAY));
-                            baseY = mix(midY, baseAY, pwA * haloGate * half(0.45));
+                            half pull = pwA * haloGate * half(0.45);
+                            if (staticContourGuard && (!motionOOBGuard || uvInBounds(uvB))) {
+                                half occB = abs(lowA.sample(linearSampler, uvB).r - lowB.sample(linearSampler, uvB).r)
+                                    * half(255.0 / 219.0);
+                                if (occB < half(0.028)) {
+                                    half curAY = saturate(nv12Luma(lowA.sample(linearSampler, uv).r));
+                                    half curBY = saturate(nv12Luma(lowB.sample(linearSampler, uv).r));
+                                    half2 curAUV = lowAChroma.sample(linearSampler, uv).rg;
+                                    half2 curBUV = lowBChroma.sample(linearSampler, uv).rg;
+                                    half2 baseAUV = lowAChroma.sample(linearSampler, uvA).rg;
+                                    half hudY = saturate(nv12Luma(lowB.sample(linearSampler, uvB).r));
+                                    half2 hudUV = lowBChroma.sample(linearSampler, uvB).rg;
+                                    half devY = max(half(0.0), max(min(curAY, curBY) - midY, midY - max(curAY, curBY)));
+                                    half2 devUV = max(half2(0.0), max(min(curAUV, curBUV) - midUV, midUV - max(curAUV, curBUV)))
+                                        * half(255.0 / 224.0);
+                                    half envEscape = max(devY, max(devUV.x, devUV.y));
+                                    half3 vMid = half3(midY - baseAY, (midUV - baseAUV) * half(255.0 / 224.0));
+                                    half3 vHud = half3(hudY - baseAY, (hudUV - baseAUV) * half(255.0 / 224.0));
+                                    half hLen = length(vHud);
+                                    half toward = hLen > half(0.04) ? dot(vMid, vHud) / hLen : half(0.0);
+                                    if (envEscape >= half(0.028) && toward >= half(0.025)) {
+                                        pull = max(pull, pwA);
+                                    } else if (max(abs(midY - baseAY), max(abs(midUV.x - baseAUV.x), abs(midUV.y - baseAUV.y)) * half(255.0 / 224.0)) >= half(0.045)) {
+                                        rejectUncontaminatedY = true;
+                                        pull = half(0.0);
+                                    }
+                                }
+                            }
+                            baseY = mix(midY, baseAY, pull);
                         }
                     }
-                    if (needsA || needsB) {
+                    if ((needsA || needsB) && !rejectUncontaminatedY) {
                         half detailY = (hiAY * pwa + hiBY * pwb) * pInvWAB;
                         half envMinY = min(midY, min(pwA > half(0.1) ? srcAY : midY, pwB > half(0.1) ? srcBY : midY));
                         half envMaxY = max(midY, max(pwA > half(0.1) ? srcAY : midY, pwB > half(0.1) ? srcBY : midY));
@@ -928,28 +1361,55 @@ kernel void mergeNV12Out(texture2d<half, access::sample> a [[texture(0)]],
                                 - alignedWeight * smoothstep(half(0.025), half(0.10), movement);
                         }
                     }
+                    if (staticContourGuard && staticW > half(0.001) && min(pwA, pwB) > half(0.35)) {
+                        half origY = saturate(nv12Luma(mix(yA[k], yB[k], tHalf)));
+                        half movY = mix(srcAY, srcBY, tHalf);
+                        half movSup = smoothstep(half(0.35), half(0.75), min(pwA, pwB))
+                            * smoothstep(half(0.020), half(0.060), abs(movY - origY));
+                        staticW *= half(1.0) - movSup;
+                    }
                 }
             }
-            if (hudDehalo && !lowStatic && !appliedPixelMotion && weights.y > 0.5f) {
+            bool allowStrokeRecover = !appliedPixelMotion || (staticContourGuard && min(wA, wB) < half(0.35));
+            if (hudDehalo && !lowStatic && allowStrokeRecover && weights.y > 0.5f) {
                 half syA = a.sample(nearestSampler, uv).r;
                 half syB = b.sample(nearestSampler, uv).r;
                 half dSY = abs(syA - syB) * half(255.0 / 219.0);
                 if (dSY < half(0.012)) {
-                    half lowAY = saturate(nv12Luma(lowA.sample(linearSampler, uv).r));
-                    half lowBY = saturate(nv12Luma(lowB.sample(linearSampler, uv).r));
-                    half midDev = max(half(0.0), max(min(lowAY, lowBY) - midY, midY - max(lowAY, lowBY)));
-                    half2 scA = aChroma.sample(linearSampler, uvCenter + offsets.xy).rg;
-                    half2 scB = bChroma.sample(linearSampler, uvCenter + offsets.zw).rg;
-                    half dSC = length((scA - scB) * half(255.0 / 224.0));
-                    half strokeW = (half(1.0) - smoothstep(half(0.005), half(0.012), dSY))
-                        * (half(1.0) - smoothstep(half(0.012), half(0.024), dSC))
-                        * (half(1.0) - smoothstep(half(0.025), half(0.065), midDev));
-                    if (strokeW > half(0.01)) {
-                        yA[k] = syA;
-                        yB[k] = syB;
-                        caUV = scA;
-                        cbUV = scB;
-                        staticW = max(staticW, strokeW);
+                    half nbrGate = staticContourGuard
+                        ? nativeStaticNeighborGateNV12(a, b, uv, 2.0f * invFull)
+                        : half(1.0);
+                    half localStaticSpan = (staticContourGuard && nbrGate > half(0.1))
+                        ? nativeStaticLocalContrastNV12(a, b, uv, invFull, half(0.5) * (syA + syB))
+                        : half(0.0);
+                    bool strongLocalEdge = staticContourGuard && localStaticSpan >= half(0.10);
+                    bool contrastOK = !staticContourGuard
+                        || (nbrGate > half(0.1)
+                            && (strongLocalEdge
+                                || (!appliedPixelMotion
+                                    && hasStaticContrastAnchor(
+                                        lowA, lowB, uv, 1.0f / float2(lowA.get_width(), lowA.get_height())))));
+                    if (contrastOK) {
+                        half lowAY = saturate(nv12Luma(lowA.sample(linearSampler, uv).r));
+                        half lowBY = saturate(nv12Luma(lowB.sample(linearSampler, uv).r));
+                        half midDev = max(half(0.0), max(min(lowAY, lowBY) - midY, midY - max(lowAY, lowBY)));
+                        half midGate = strongLocalEdge
+                            ? half(1.0)
+                            : (half(1.0) - smoothstep(half(0.025), half(0.065), midDev));
+                        half2 scA = aChroma.sample(linearSampler, uvCenter + offsets.xy).rg;
+                        half2 scB = bChroma.sample(linearSampler, uvCenter + offsets.zw).rg;
+                        half dSC = length((scA - scB) * half(255.0 / 224.0));
+                        half strokeW = (half(1.0) - smoothstep(half(0.005), half(0.012), dSY))
+                            * (half(1.0) - smoothstep(half(0.012), half(0.024), dSC))
+                            * midGate
+                            * nbrGate;
+                        if (strokeW > half(0.01)) {
+                            yA[k] = syA;
+                            yB[k] = syB;
+                            caUV = scA;
+                            cbUV = scB;
+                            staticW = max(staticW, strokeW);
+                        }
                     }
                 }
             }
