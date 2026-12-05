@@ -719,6 +719,56 @@ static inline half previewNativeStaticLocalContrast(
     }
     return staticCount >= minStaticCount ? (maxY - minY) * half(255.0 / 219.0) : half(0.0);
 }
+static inline bool previewBilateralPatchEval(
+    texture2d<half, access::sample> lowA,
+    texture2d<half, access::sample> lowAChroma,
+    texture2d<half, access::sample> lowB,
+    texture2d<half, access::sample> lowBChroma,
+    float2 uv,
+    float2 dUV,
+    float t,
+    float2 lowStep,
+    bool motionOOBGuard,
+    thread half &outErr,
+    thread half &outBiY,
+    thread half &outContrast,
+    thread half &outLaplacian
+) {
+    float2 uvA = uv + t * dUV;
+    float2 uvB = uv - (1.0f - t) * dUV;
+    if (motionOOBGuard && (!previewUVInBounds(uvA) || !previewUVInBounds(uvB))) {
+        return false;
+    }
+    const float2 offs[5] = {
+        float2(0.0f, 0.0f),
+        float2( lowStep.x, 0.0f), float2(-lowStep.x, 0.0f),
+        float2(0.0f,  lowStep.y), float2(0.0f, -lowStep.y)
+    };
+    half sumY = half(0.0);
+    half sumNbrY = half(0.0);
+    half minY = half(1.0);
+    half maxY = half(0.0);
+    half centerBiY = half(0.0);
+    for (int i = 0; i < 5; ++i) {
+        half ya = saturate(previewNv12Luma(lowA.sample(previewSampler, uvA + offs[i]).r));
+        half yb = saturate(previewNv12Luma(lowB.sample(previewSampler, uvB + offs[i]).r));
+        sumY += abs(ya - yb);
+        half ym = half(0.5) * (ya + yb);
+        if (i == 0) { centerBiY = ym; } else { sumNbrY += ym; }
+        minY = min(minY, ym);
+        maxY = max(maxY, ym);
+    }
+    half2 cA = lowAChroma.sample(previewSampler, uvA).rg;
+    half2 cB = lowBChroma.sample(previewSampler, uvB).rg;
+    half2 dC = abs(cA - cB) * half(255.0 / 224.0);
+    half lumaErr = sumY * half(0.2);
+    half chromaErr = max(dC.x, dC.y);
+    outErr = max(lumaErr, fma(half(0.72), lumaErr, half(0.35) * chromaErr));
+    outBiY = centerBiY;
+    outContrast = maxY - minY;
+    outLaplacian = abs(fma(half(4.0), centerBiY, -sumNbrY));
+    return true;
+}
 kernel void previewSelectMotion(
     texture2d<half, access::sample> lowA [[texture(0)]],
     texture2d<half, access::sample> lowAChroma [[texture(1)]],
@@ -745,6 +795,7 @@ kernel void previewSelectMotion(
     bool mvGridAlign = (motionFlags & 64u) != 0u;
     bool motionOOBGuard = (motionFlags & 256u) != 0u;
     bool staticContourGuard = (motionFlags & 512u) != 0u;
+    bool bilateralFlowRescue = (motionFlags & 1024u) != 0u;
     bool lowStatic = false;
     if (weights.y > 0.5f) {
         half3 la = previewLowBlur(lowA, lowAChroma, uv, hdrMode);
@@ -1136,10 +1187,203 @@ kernel void previewSelectMotion(
             }
         }
     }
+    bool bilateralRescued = false;
+    if (previewSampleMid && bilateralFlowRescue && !hudDisoccluded) {
+        float motionWidth = 1.0f / max(motionScale.x, 1e-6f);
+        float scaleFactor = motionWidth / 1920.0f;
+        float maxRescueMag = 36.0f * scaleFactor;
+        float fastCenterThresh = 48.0f * scaleFactor;
+        float minFastCenterMag = 7.5f * scaleFactor;
+        float centerMag = centerFinite ? length(centerV) : 0.0f;
+        half midY = saturate(previewNv12Luma(m0));
+        bool allowStaticSelfOverlap = false;
+        if (lowStatic && centerFinite && centerMag >= 1.5f * scaleFactor && centerMag <= maxRescueMag) {
+            half la0 = saturate(previewNv12Luma(lowA.sample(previewSampler, uv).r));
+            allowStaticSelfOverlap = abs(la0 - midY) >= half(0.06);
+        }
+        if (!lowStatic || allowStaticSelfOverlap) {
+        bool centerFwdFinite = previewHasForwardMotion && previewIsFiniteMotion(centerFwdRaw, centerFwdV, safeFinite);
+        float cfwdMag = centerFwdFinite ? length(centerFwdV) : 0.0f;
+        bool fastCenter = (centerMag > fastCenterThresh) || (cfwdMag > fastCenterThresh);
+        float2 localCands[6];
+        int localCount = 0;
+        bool hasSlowCenter = centerMag < 0.5f;
+        for (int p = 0; p < 6; ++p) {
+            half2 rV = (p == 0) ? centerRaw : motion.sample(previewNearestSampler, mvUV + probeOffsets[p] * gridStep).rg;
+            float2 fv = (p == 0) ? centerV : float2(rV);
+            if (!previewIsFiniteMotion(rV, fv, safeFinite)) continue;
+            float m = length(fv);
+            if (m < 0.5f || m > maxRescueMag) continue;
+            bool dup = false;
+            for (int q = 0; q < localCount; ++q) {
+                if (abs(fv.x - localCands[q].x) < 0.25f && abs(fv.y - localCands[q].y) < 0.25f) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) { localCands[localCount++] = fv; }
+        }
+        if (localCount > 0) {
+            // Multi-scale Laplacian Pyramid band energy on already-resident lowMid 5-tap stencil
+            // (Burt & Adelson, IEEE Trans. Comm. 1983): zero extra texture fetches.
+            half midY1 = saturate(previewNv12Luma(m1));
+            half midY2 = saturate(previewNv12Luma(m2));
+            half midY3 = saturate(previewNv12Luma(m3));
+            half midY4 = saturate(previewNv12Luma(m4));
+            half midCon = max(max(midY, max(midY1, midY2)), max(midY3, midY4))
+                - min(min(midY, min(midY1, midY2)), min(midY3, midY4));
+            half midLap = abs(fma(half(4.0), midY, -(midY1 + midY2 + midY3 + midY4)));
+            half cAY = saturate(previewNv12Luma(lowA.sample(previewSampler, uv).r));
+            half cBY = saturate(previewNv12Luma(lowB.sample(previewSampler, uv).r));
+            bool onStaticHUDStroke = abs(cAY - cBY) < half(0.015)
+                && previewHasStaticContrastAnchor(lowA, lowB, uv, lowStep);
+            half statErr = half(1.0), statBiY = half(0.0), statCon = half(0.0), statLap = half(0.0);
+            if (!onStaticHUDStroke) {
+                previewBilateralPatchEval(
+                    lowA, lowAChroma, lowB, lowBChroma, uv, float2(0.0f), t, lowStep, false,
+                    statErr, statBiY, statCon, statLap);
+            }
+            bool strictlyStatic = onStaticHUDStroke || ((statErr < half(0.012)) && hasSlowCenter);
+            if (!strictlyStatic) {
+                half statMidErr = abs(statBiY - midY);
+                half bestBiScore = half(1e4);
+                half bestBiErr = half(1.0);
+                half bestBiCon = half(0.0);
+                half bestBiLap = half(0.0);
+                half bestBiMidErr = half(0.0);
+                float2 bestBiV = float2(0.0f);
+                bool hasBiCand = false;
+                for (int p = 0; p < localCount; ++p) {
+                    float2 fv = localCands[p];
+                    float m = length(fv);
+                    if (fastCenter && m < minFastCenterMag) continue;
+                    float2 dUV = fv * motionScale.xy;
+                    float2 uvB = uv - (1.0f - t) * dUV;
+                    if (motionOOBGuard && !previewUVInBounds(uvB)) continue;
+                    half2 rawB = motion.sample(previewNearestSampler, uvB * mvUVScale).rg;
+                    float2 vAtB = float2(rawB);
+                    float consistencyTol = max(5.0f * scaleFactor, 0.35f * m);
+                    if (!previewIsFiniteMotion(rawB, vAtB, safeFinite)
+                        || length(vAtB - fv) > consistencyTol) {
+                        continue;
+                    }
+                    // Global forward-backward consistency (Sundaram ECCV 2010 / Meister AAAI 2018):
+                    // rejects contradictory occlusion macroblocks even against flat untextured skies.
+                    if (centerFwdFinite && cfwdMag <= fastCenterThresh) {
+                        float fbCenterTol = max(6.0f * scaleFactor, 0.45f * m);
+                        if (length(fv - centerFwdV) > fbCenterTol) {
+                            float2 uvA = uv + t * dUV;
+                            if (motionOOBGuard && !previewUVInBounds(uvA)) continue;
+                            half2 rawFA = forwardMotion.sample(previewNearestSampler, uvA * fwdMVUVScale).rg;
+                            float2 vFA = -float2(rawFA) * fwdScale;
+                            float fbATol = max(5.0f * scaleFactor, 0.35f * m);
+                            if (!previewIsFiniteMotion(rawFA, vFA, safeFinite)
+                                || length(vFA) > fastCenterThresh
+                                || length(fv - vFA) > fbATol) {
+                                continue;
+                            }
+                        }
+                    }
+                    half pErr = half(1.0), biY = half(0.0), pCon = half(0.0), pLap = half(0.0);
+                    if (!previewBilateralPatchEval(
+                        lowA, lowAChroma, lowB, lowBChroma, uv, dUV, t, lowStep, motionOOBGuard,
+                        pErr, biY, pCon, pLap)) {
+                        continue;
+                    }
+                    if (fastCenter && pCon < half(0.18)) continue;
+                    if (m > 18.0f * scaleFactor && pCon < half(0.14)) {
+                        float2 uvA = uv + t * dUV;
+                        if (motionOOBGuard && !previewUVInBounds(uvA)) continue;
+                        half2 rawA = motion.sample(previewNearestSampler, uvA * mvUVScale).rg;
+                        float2 vAtA = float2(rawA);
+                        if (!previewIsFiniteMotion(rawA, vAtA, safeFinite)
+                            || length(vAtA - fv) > consistencyTol) {
+                            continue;
+                        }
+                    }
+                    half biMidErr = abs(biY - midY);
+                    bool beatsStaticMid = biMidErr + half(0.06) < statMidErr;
+                    if (!beatsStaticMid && statErr < half(0.015) && statErr < pErr + half(0.005)) continue;
+                    half sc = pErr + half(0.12) * biMidErr;
+                    if (sc < bestBiScore) {
+                        bestBiScore = sc;
+                        bestBiErr = pErr;
+                        bestBiCon = pCon;
+                        bestBiLap = pLap;
+                        bestBiMidErr = biMidErr;
+                        bestBiV = fv;
+                        hasBiCand = true;
+                    }
+                }
+                if (hasBiCand && bestBiErr > half(0.008)) {
+                    const float diamondSteps[3] = { 2.0f, 1.0f, 0.5f };
+                    const float2 diamondDirs[4] = {
+                        float2(1.0f, 0.0f), float2(-1.0f, 0.0f), float2(0.0f, 1.0f), float2(0.0f, -1.0f)
+                    };
+                    for (int s = 0; s < 3; ++s) {
+                        float stepPx = diamondSteps[s] * scaleFactor;
+                        float2 baseV = bestBiV;
+                        for (int d = 0; d < 4; ++d) {
+                            float2 tv = baseV + diamondDirs[d] * stepPx;
+                            float tm = length(tv);
+                            if (tm < 0.25f * scaleFactor || tm > maxRescueMag) continue;
+                            if (fastCenter && tm < minFastCenterMag) continue;
+                            float2 dUV = tv * motionScale.xy;
+                            half pErr = half(1.0), biY = half(0.0), pCon = half(0.0), pLap = half(0.0);
+                            if (!previewBilateralPatchEval(
+                                lowA, lowAChroma, lowB, lowBChroma, uv, dUV, t, lowStep, motionOOBGuard,
+                                pErr, biY, pCon, pLap)) {
+                                continue;
+                            }
+                            if (fastCenter && pCon < half(0.18)) continue;
+                            half biMidErr = abs(biY - midY);
+                            bool beatsStaticMid = biMidErr + half(0.06) < statMidErr;
+                            if (!beatsStaticMid && statErr < half(0.015) && statErr < pErr + half(0.005)) continue;
+                            half sc = pErr + half(0.08) * biMidErr;
+                            if (sc < bestBiScore) {
+                                bestBiScore = sc;
+                                bestBiErr = pErr;
+                                bestBiCon = pCon;
+                                bestBiLap = pLap;
+                                bestBiMidErr = biMidErr;
+                                bestBiV = tv;
+                            }
+                        }
+                        if (bestBiErr <= half(0.008)) break;
+                    }
+                }
+                if (hasBiCand && length(bestBiV) >= 0.25f * scaleFactor && bestBiErr < half(0.036)) {
+                    // Smooth multi-scale sharpness-collapse weight (Burt & Adelson 1983):
+                    // only replaces 720p VT where high-frequency Laplacian/contrast (or vanished flat
+                    // rigid badge interior) genuinely collapsed, keeping smooth organic contours intact.
+                    half wLap = smoothstep(half(0.015), half(0.045), bestBiLap - midLap)
+                        * smoothstep(half(0.025), half(0.060), bestBiLap);
+                    half wCon = smoothstep(half(0.035), half(0.090), bestBiCon - midCon)
+                        * smoothstep(half(0.11), half(0.22), bestBiCon);
+                    half wInt = fastCenter ? half(0.0)
+                        : smoothstep(half(0.06), half(0.12), bestBiMidErr)
+                            * previewReverseSmoothstep(half(0.025), half(0.010), midCon)
+                            * previewReverseSmoothstep(half(0.012), half(0.005), bestBiErr);
+                    half wCollapse = max(max(wLap, wCon), wInt);
+                    half rescueW = previewReverseSmoothstep(half(0.036), half(0.014), bestBiErr) * wCollapse;
+                    if (rescueW > half(0.05)) {
+                        bilateralRescued = true;
+                        bestV = bestBiV;
+                        bestDUV = bestBiV * motionScale.xy;
+                        finalUVA = uv + t * bestDUV;
+                        finalUVB = uv - (1.0f - t) * bestDUV;
+                        wA = rescueW;
+                        wB = rescueW;
+                    }
+                }
+            }
+        }
+        }
+    }
     float2 clampedDUV = clamp(bestDUV, float2(-2.0f), float2(2.0f));
+    half packedW = bilateralRescued ? (wB + half(4.0)) : (hudDisoccluded ? (wB + half(2.0)) : wB);
     detailOut.write(
-        half4(half(clampedDUV.x), half(clampedDUV.y), lowStatic ? (wA + half(2.0)) : wA,
-              hudDisoccluded ? (wB + half(2.0)) : wB),
+        half4(half(clampedDUV.x), half(clampedDUV.y), lowStatic ? (wA + half(2.0)) : wA, packedW),
         gid);
 }
 // Fused single-pass hybrid midpoint decode directly to 10-bit/8-bit preview drawable,
@@ -1202,14 +1446,18 @@ fragment half4 previewHybridFragment(
     bool shaderGatherOpt = (qualityFlags & 512u) != 0u;
     bool staticContourGuard = (qualityFlags & 1024u) != 0u;
     bool haloSuppress = (qualityFlags & 2048u) != 0u;
+    bool bilateralFlowRescue = (qualityFlags & 4096u) != 0u;
     half4 md = half4(0.0);
     bool lowStatic = false;
+    bool bilateralRescue = false;
     bool hudDisocc = false;
     if (previewHasMotion) {
         md = motionDetail.sample(previewNearestSampler, uv);
         lowStatic = md.z >= half(1.5);
         if (lowStatic) md.z -= half(2.0);
-        hudDisocc = md.w >= half(1.5);
+        bilateralRescue = md.w >= half(3.5);
+        if (bilateralRescue) md.w -= half(4.0);
+        hudDisocc = !bilateralRescue && md.w >= half(1.5);
         if (hudDisocc) md.w -= half(2.0);
     } else if (u.weights.y > 0.5f) {
         half3 la = previewLowBlur(lowATex, lowAChroma, uv, hdrMode);
@@ -1258,7 +1506,7 @@ fragment half4 previewHybridFragment(
         if (staticContourGuard && hasLocalStaticMotion && staticW > half(0.001)) {
             staticW *= previewNativeStaticNeighborGate(aTex, bTex, uv, 2.0f * srcTexStep, src.clampRect);
         }
-        if (staticW >= half(0.999) && pairedConfidence == half(0.0)) {
+        if (staticW >= half(0.999) && pairedConfidence == half(0.0) && !bilateralRescue) {
             half debYA = yA;
             half debYB = yB;
             if (hdr10Deband && hdrMode >= 1u && !windowAA) {
@@ -1333,7 +1581,7 @@ fragment half4 previewHybridFragment(
     float2 motionUV = uv;
     bool motionRefIsB = false;
     if (previewHasMotion && detailScale > half(0.01)) {
-        if (edgeRefine && (!spatialMovingDetail || pairedConfidence == half(0.0))) {
+        if (edgeRefine && !bilateralRescue && (!spatialMovingDetail || pairedConfidence == half(0.0))) {
             float2 mdSize = float2(motionDetail.get_width(), motionDetail.get_height());
             float2 mdPos = uv * mdSize;
             float2 mdCenter = floor(mdPos - 0.5f) + 0.5f;
@@ -1359,7 +1607,9 @@ fragment half4 previewHybridFragment(
                 if (d11 < bestD) { bestUV = p11; }
                 md = motionDetail.sample(previewNearestSampler, bestUV);
                 if (md.z >= half(1.5)) md.z -= half(2.0);
-                hudDisocc = md.w >= half(1.5);
+                bilateralRescue = md.w >= half(3.5);
+                if (bilateralRescue) md.w -= half(4.0);
+                hudDisocc = !bilateralRescue && md.w >= half(1.5);
                 if (hudDisocc) md.w -= half(2.0);
             }
         }
@@ -1581,9 +1831,21 @@ fragment half4 previewHybridFragment(
                 half2 uvMax = max(midUV, max(wA > half(0.1) ? srcAUV : midUV, wB > half(0.1) ? srcBUV : midUV));
                 outChroma = clamp(baseUV + conf * singleSideBilateral * detailUV, uvMin, uvMax);
             }
+            if (bilateralFlowRescue && bilateralRescue && !rejectUncontaminatedDisocc
+                && wA > half(0.02) && wB > half(0.02)) {
+                half dY4k = abs(srcAY - srcBY);
+                half2 dC4k = abs(srcAUV - srcBUV) * half(255.0 / 224.0);
+                half err4k = max(dY4k, max(dC4k.x, dC4k.y));
+                half agree4k = previewReverseSmoothstep(half(0.085), half(0.030), err4k);
+                half biW = min(wA, wB) * agree4k * detailScale;
+                y = mix(y, mix(srcAY, srcBY, tHalf), biW);
+                outChroma = mix(outChroma, mix(srcAUV, srcBUV, tHalf), biW);
+                motionConf = max(motionConf, biW);
+            }
         }
     }
-    bool allowStrokeRecover = !appliedMotion || (staticContourGuard && !hasBilateralMotion);
+    bool allowStrokeRecover = !appliedMotion
+        || (staticContourGuard && (!hasBilateralMotion || bilateralRescue));
     if (hudDehalo && !lowStatic && allowStrokeRecover && u.weights.y > 0.5f) {
         half syA = aTex.sample(previewSampler, uv).r;
         half syB = bTex.sample(previewSampler, uv).r;

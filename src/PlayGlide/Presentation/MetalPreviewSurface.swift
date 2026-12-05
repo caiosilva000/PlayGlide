@@ -222,6 +222,7 @@ final class PreviewImageRenderer {
     var shaderGatherOptOverride: Bool?
     var staticContourGuardOverride: Bool?
     var haloSuppressOverride: Bool?
+    var bilateralFlowRescueOverride: Bool?
     private var resolvedReferencePQ: Bool { hdr10ReferencePQOverride ?? Self.hdr10ReferencePQEnabled }
     /// The frame whose MetalFX output is still in the upscaler's output texture.
     private var spatialKey: Key?
@@ -1024,6 +1025,9 @@ final class PreviewImageRenderer {
                     let motionOOBGuard = motionOOBGuardOverride ?? HybridInterpolator.motionOOBGuardEnabled
                     let staticContourGuard =
                         staticContourGuardOverride ?? HybridInterpolator.staticContourGuardEnabled
+                    let sampleMid = recipe.selectSize != recipe.lowSize
+                    let bilateralFlowRescue =
+                        sampleMid && (bilateralFlowRescueOverride ?? HybridInterpolator.bilateralFlowRescueEnabled)
                     let motionFlags =
                         hdrBits | (hudDehalo ? 8 : 0)
                         | (HybridInterpolator.shaderSafeFiniteEnabled ? 16 : 0)
@@ -1031,6 +1035,7 @@ final class PreviewImageRenderer {
                         | (mvGridAlign ? 64 : 0)
                         | (motionOOBGuard ? 256 : 0)
                         | (staticContourGuard ? 512 : 0)
+                        | (bilateralFlowRescue ? 1024 : 0)
                     var weights = SIMD4<Float>(
                         recipe.phase, recipe.restoresStaticPixels ? 1 : 0, recipe.sharpenStrength,
                         Float(recipe.motionSize.width))
@@ -1038,11 +1043,26 @@ final class PreviewImageRenderer {
                         1 / Float(recipe.motionSize.width), 1 / Float(recipe.motionSize.height),
                         Float(recipe.motionSize.width) / Float(recipe.forwardMotionSize.width),
                         Float(motionFlags))
+                    let selectLowA: (luma: any MTLTexture, chroma: any MTLTexture, views: [CVMetalTexture])
+                    let selectLowB: (luma: any MTLTexture, chroma: any MTLTexture, views: [CVMetalTexture])
+                    if let sp = recipe.selectPreviousLow, let sc = recipe.selectCurrentLow,
+                        let ss = recipe.selectLowSize,
+                        let mappedA = mapNV12Planes(sp, size: ss),
+                        let mappedB = mapNV12Planes(sc, size: ss)
+                    {
+                        selectLowA = mappedA
+                        selectLowB = mappedB
+                        retainedViews.append(contentsOf: mappedA.views)
+                        retainedViews.append(contentsOf: mappedB.views)
+                    } else {
+                        selectLowA = lowA
+                        selectLowB = lowB
+                    }
                     select.setComputePipelineState(selectPipeline)
-                    select.setTexture(lowA.luma, index: 0)
-                    select.setTexture(lowA.chroma, index: 1)
-                    select.setTexture(lowB.luma, index: 2)
-                    select.setTexture(lowB.chroma, index: 3)
+                    select.setTexture(selectLowA.luma, index: 0)
+                    select.setTexture(selectLowA.chroma, index: 1)
+                    select.setTexture(selectLowB.luma, index: 2)
+                    select.setTexture(selectLowB.chroma, index: 3)
                     select.setTexture(lowMid.luma, index: 4)
                     select.setTexture(motionTexture, index: 5)
                     select.setTexture(detailTex, index: 6)
@@ -1108,6 +1128,9 @@ final class PreviewImageRenderer {
         let motionOOBGuard = motionOOBGuardOverride ?? HybridInterpolator.motionOOBGuardEnabled
         let staticContourGuard = staticContourGuardOverride ?? HybridInterpolator.staticContourGuardEnabled
         let haloSuppress = haloSuppressOverride ?? HybridInterpolator.haloSuppressEnabled
+        let bilateralFlowRescue =
+            (recipe.selectSize != recipe.lowSize)
+            && (bilateralFlowRescueOverride ?? HybridInterpolator.bilateralFlowRescueEnabled)
         let identityLow =
             (identityHybridSitingFixOverride ?? HybridInterpolator.identityHybridSitingFixEnabled)
             && recipe.lowSize == recipe.inputSize
@@ -1116,6 +1139,7 @@ final class PreviewImageRenderer {
             | (stabilizesSpatialDetail ? 8 : 0) | (iconEnvelope ? 16 : 0) | (adaptiveCAS ? 32 : 0)
             | (identityLow ? 64 : 0) | (motionOOBGuard ? 256 : 0)
             | (shaderGatherOpt ? 512 : 0) | (staticContourGuard ? 1024 : 0) | (haloSuppress ? 2048 : 0)
+            | (bilateralFlowRescue ? 4096 : 0)
         var uniforms = HybridPreviewUniforms(
             primary: primaryUniforms,
             split: SIMD4<Float>(

@@ -422,6 +422,7 @@ actor FrameProcessor: VideoProcessingStage {
     private var fastPanGuard = FastPanGuard()
     private var fastPanGuardWasActive = false
     private var adaptiveFlowScale = AdaptiveFlowScaleController()
+    private var activePairUsedFastFlowScale = false
 
     private var isFastPanGuardEnabled: Bool {
         FastPanGuardPolicy.isEnabled(for: settings)
@@ -646,6 +647,7 @@ actor FrameProcessor: VideoProcessingStage {
             if !output.generated || output.timing?.pair.probe != true { downstream(output) }
         }
         activePair = nil
+        activePairUsedFastFlowScale = false
         var completed = false
         defer {
             if completed, let pair = activePair {
@@ -658,7 +660,8 @@ actor FrameProcessor: VideoProcessingStage {
                     pair, requiredDelay: pair.requiredDelay, execution: execution, now: now,
                     transportIntervalWhenDropping: inputDropped ? frame.duration.seconds : nil,
                     inputArrival: settings.presentationMode == .responsive ? frame.arrivalTime : nil,
-                    contentHitch: contentHitch)
+                    contentHitch: contentHitch,
+                    reducedLatencyScale: activePairUsedFastFlowScale)
                 mailbox.mutate(generation) {
                     $0.fgHeld = presentation.held
                     $0.fgProbePairs = presentation.probes
@@ -1049,6 +1052,7 @@ actor FrameProcessor: VideoProcessingStage {
                     at: $0.time, hdr10PQ: destinationIsHDR10, copyChromaLocationFrom: current.pixelBuffer)
             }
         }
+        activePairUsedFastFlowScale = useFastFlowScale
         var previousVT: VTFrameProcessorFrame?
         var currentVT: VTFrameProcessorFrame?
         activePreviousLow.withUnsafeBuffer {
@@ -1153,7 +1157,10 @@ actor FrameProcessor: VideoProcessingStage {
                             deferredRecipe = hybrid.makePreviewRecipe(
                                 previous: previous, current: current, previousLow: activePreviousLow,
                                 currentLow: activeCurrentLow, midpoint: next.frame, phase: phases[nextIndex],
-                                motionField: resolvedMotion, lowSize: activeLowSize)
+                                motionField: resolvedMotion, lowSize: activeLowSize,
+                                selectPreviousLow: useFastFlowScale ? previousLow1080 : nil,
+                                selectCurrentLow: useFastFlowScale ? currentLow1080 : nil,
+                                selectLowSize: useFastFlowScale ? hybrid.low : nil)
                         } else {
                             deferredRecipe = nil
                         }
@@ -1168,7 +1175,10 @@ actor FrameProcessor: VideoProcessingStage {
                                 motionField: resolvedMotion,
                                 stabilizesSpatialDetail: HybridInterpolator.spatialMovingDetailEnabled
                                     && plan.spatial && multiplier == 2 && plan.input == InputPreset.qhd1440.size,
-                                lowSize: activeLowSize)
+                                lowSize: activeLowSize,
+                                selectPreviousLow: useFastFlowScale ? previousLow1080 : nil,
+                                selectCurrentLow: useFastFlowScale ? currentLow1080 : nil,
+                                selectLowSize: useFastFlowScale ? hybrid.low : nil)
                         }
                     }
                     let composed = mediaHostTime()

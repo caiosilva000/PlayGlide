@@ -649,6 +649,12 @@ struct LivePresentationController: Sendable {
     static let adaptiveShrinkCooldownEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_ADAPTIVE_SHRINK_COOLDOWN"] != "0"
 
+    /// Prevent transient 720p Adaptive Flow Scale pairs (~3.5 ms VT) from shrinking `selectedDelay` below
+    /// the learned 1080p readiness floor (~11.7 ms VT), eliminating multi-pair deadline misses when camera pans
+    /// decelerate back to 1080p (`PLAYGLIDE_ADAPTIVE_DELAY_FLOOR=0` opts out for A/B rollback).
+    static let adaptiveDelayFloorEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_ADAPTIVE_DELAY_FLOOR"] != "0"
+
     private var samples: [Sample] = []
     private var resumeSampleWindow: (oldest: Double, expires: Double)?
     private var needsResumeSeed = false
@@ -656,6 +662,8 @@ struct LivePresentationController: Sendable {
     private var passthroughDelay: Double?
     private var passthroughFramesSinceStart = 0
     private var selectedDelay = 0.0
+    private var fullScaleSamples: [Double] = []
+    private var fullScaleRequiredFloor = 0.0
     private var shrinkNotBefore = 0.0
     private var shrinkCooldownSeconds = 0.25
     private var lastShrinkAt: Double?
@@ -663,6 +671,7 @@ struct LivePresentationController: Sendable {
     private var recurringReexpansions = 0
     private var settlingAfterBootstrap = false
     private let adaptiveShrinkCooldown: Bool
+    private let adaptiveDelayFloor: Bool
     private let preservesLongPassthroughHold: Bool
     private var overrunEndedAt: Double?
     private var previousInterval = 0.0
@@ -681,10 +690,12 @@ struct LivePresentationController: Sendable {
 
     init(
         adaptiveShrinkCooldown: Bool = LivePresentationController.adaptiveShrinkCooldownEnabled,
-        preservesLongPassthroughHold: Bool = ContentCadence.highRefresh120HzHysteresisEnabled
+        preservesLongPassthroughHold: Bool = ContentCadence.highRefresh120HzHysteresisEnabled,
+        adaptiveDelayFloor: Bool = LivePresentationController.adaptiveDelayFloorEnabled
     ) {
         self.adaptiveShrinkCooldown = adaptiveShrinkCooldown
         self.preservesLongPassthroughHold = preservesLongPassthroughHold
+        self.adaptiveDelayFloor = adaptiveDelayFloor
     }
 
     mutating func resetTiming(retainingReadinessAt now: Double? = nil, preservingClock: Bool = false) {
@@ -732,6 +743,8 @@ struct LivePresentationController: Sendable {
         passthroughDelay = nil
         passthroughFramesSinceStart = 0
         selectedDelay = 0
+        fullScaleSamples.removeAll(keepingCapacity: true)
+        fullScaleRequiredFloor = 0
         shrinkNotBefore = 0
         shrinkCooldownSeconds = 0.25
         lastShrinkAt = nil
@@ -915,7 +928,7 @@ struct LivePresentationController: Sendable {
     mutating func complete(
         _ pair: LivePairTiming, requiredDelay: Double, execution: Double, now: Double,
         transportIntervalWhenDropping: Double? = nil, inputArrival: Double? = nil,
-        contentHitch: Bool = false
+        contentHitch: Bool = false, reducedLatencyScale: Bool = false
     ) {
         guard pair.evaluate, execution.isFinite, execution >= 0 else { return }
         let previous = work.last
@@ -941,7 +954,26 @@ struct LivePresentationController: Sendable {
             } else {
                 queueDelay = 0
             }
-            samples.append(Sample(time: now, required: max(0, requiredDelay - queueDelay)))
+            let effectiveRequired = max(0, requiredDelay - queueDelay)
+            if !reducedLatencyScale {
+                fullScaleSamples.append(effectiveRequired)
+                if fullScaleSamples.count > 16 { fullScaleSamples.removeFirst(fullScaleSamples.count - 16) }
+                if fullScaleSamples.count >= Self.minimumReadinessSamples {
+                    let sortedFull = fullScaleSamples.sorted()
+                    // Use p75 of genuine full-scale pairs only (decoupled from synthetic reduced-scale
+                    // floor samples) so one-off ANE spikes never ratchet `selectedDelay` upward.
+                    fullScaleRequiredFloor =
+                        sortedFull[
+                            min(sortedFull.count - 1, Int(ceil(Double(sortedFull.count) * 0.75)) - 1)]
+                }
+            }
+            let recordedRequired: Double
+            if adaptiveDelayFloor, reducedLatencyScale, fullScaleRequiredFloor > 0 {
+                recordedRequired = max(effectiveRequired, fullScaleRequiredFloor)
+            } else {
+                recordedRequired = effectiveRequired
+            }
+            samples.append(Sample(time: now, required: recordedRequired))
             if samples.count > 64 { samples.removeFirst(samples.count - 64) }
             if pair.bootstrap { selectedDelay = pair.delay }
         }
