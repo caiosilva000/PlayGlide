@@ -836,7 +836,7 @@ private struct PreviewPanel: View {
     private func windowedUpdateBanner(for update: AvailableReleaseUpdate) -> some View {
         HStack(spacing: 10) {
             Image(systemName: "arrow.down.circle.fill")
-                .foregroundStyle(colorScheme.workspaceAccent)
+                .foregroundStyle(colorScheme.workspaceSuccess)
             Text(
                 language.text(
                     "发现新版本 \(update.tagName)（当前 \(model.appVersion.displayLabel)）",
@@ -850,7 +850,7 @@ private struct PreviewPanel: View {
                 model.openUpdateDownloadPage()
             }
             .buttonStyle(.borderedProminent)
-            .tint(colorScheme.workspaceAccent)
+            .tint(colorScheme.workspaceSuccess)
             .controlSize(.small)
             Button {
                 model.dismissAvailableUpdate()
@@ -866,7 +866,7 @@ private struct PreviewPanel: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
         .background(.ultraThinMaterial, in: Capsule())
-        .overlay(Capsule().strokeBorder(colorScheme.workspaceAccent.opacity(0.4), lineWidth: 1))
+        .overlay(Capsule().strokeBorder(colorScheme.workspaceSuccess.opacity(0.45), lineWidth: 1))
         .shadow(color: .black.opacity(0.3), radius: 10, y: 4)
         .padding(.top, 14)
         .padding(.horizontal, 20)
@@ -1003,6 +1003,11 @@ extension ColorScheme {
     /// High-contrast warning tint meeting W3C WCAG 2.1 AA (>= 4.5:1) on light studio surfaces.
     var workspaceWarning: Color {
         self == .light ? Color(red: 0.65, green: 0.31, blue: 0.0) : .orange
+    }
+
+    /// High-contrast green positive/update tint meeting W3C WCAG 2.1 AA (>= 4.5:1) on light and dark studio surfaces.
+    var workspaceSuccess: Color {
+        self == .light ? Color(red: 0.08, green: 0.45, blue: 0.18) : .green
     }
 }
 

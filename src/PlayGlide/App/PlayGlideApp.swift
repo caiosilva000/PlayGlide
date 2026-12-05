@@ -60,6 +60,9 @@ struct PlayGlideApp: App {
                     }
                 #endif
             }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                Task { await workspace.checkForUpdatesIfDue() }
+            }
         }
         .defaultSize(width: 1360, height: 860)
         .windowStyle(.titleBar)

@@ -120,6 +120,8 @@ final class WorkspaceModel {
     private(set) var displayEDRHeadroom: Double = 1.0
     private(set) var updateStatus: UpdateCheckStatus = .idle
     private(set) var dismissedUpdateTag: String?
+    private var automaticUpdateCheckInFlight = false
+    var fetchLatestReleaseForTesting: (@Sendable (AppVersionInfo) async -> UpdateCheckStatus)?
     let appVersion: AppVersionInfo
     var previewExpanded = false {
         didSet { if !previewExpanded { refreshStatistics() } }
@@ -173,6 +175,9 @@ final class WorkspaceModel {
     @ObservationIgnored nonisolated(unsafe) private var hotApplyTask: Task<Void, Never>?
     @ObservationIgnored private var hudPollTick = 0
     @ObservationIgnored private var generation = UUID()
+    @ObservationIgnored private var userStopGeneration: UInt64 = 0
+    @ObservationIgnored private var applyRequestGeneration: UInt64 = 0
+    @ObservationIgnored var reconfigureSessionForTesting: ((SessionDraft) async -> Bool)?
     @ObservationIgnored private var pressureMonitor = PipelinePressureMonitor()
     @ObservationIgnored private var stopRequested = false
     @ObservationIgnored private var rateWindow = FrameRateWindow()
@@ -370,24 +375,42 @@ final class WorkspaceModel {
         return dismissedUpdateTag == update.tagName ? nil : update
     }
 
-    func checkForUpdatesIfDue() async {
-        guard defaults === UserDefaults.standard else { return }
+    func checkForUpdatesIfDue(now: Date = Date()) async {
+        guard !automaticUpdateCheckInFlight, updateStatus != .checking, updateStatus.availableUpdate == nil else {
+            return
+        }
+        guard fetchLatestReleaseForTesting != nil || defaults === UserDefaults.standard else { return }
         let lastChecked = defaults?.object(forKey: ReleaseUpdateChecker.lastCheckKey) as? Date
-        guard ReleaseUpdateChecker.shouldRunAutomaticCheck(lastCheckedAt: lastChecked) else { return }
-        defaults?.set(Date(), forKey: ReleaseUpdateChecker.lastCheckKey)
-        let result = await ReleaseUpdateChecker.fetchLatestRelease(current: appVersion)
-        if case .available = result {
+        guard ReleaseUpdateChecker.shouldRunAutomaticCheck(lastCheckedAt: lastChecked, now: now) else { return }
+        automaticUpdateCheckInFlight = true
+        defer { automaticUpdateCheckInFlight = false }
+        let fetcher = fetchLatestReleaseForTesting ?? { await ReleaseUpdateChecker.fetchLatestRelease(current: $0) }
+        let result = await fetcher(appVersion)
+        switch result {
+        case .available:
+            defaults?.set(now, forKey: ReleaseUpdateChecker.lastCheckKey)
             updateStatus = result
+        case .upToDate:
+            defaults?.set(now, forKey: ReleaseUpdateChecker.lastCheckKey)
+        case .failed, .idle, .checking:
+            // Do not stamp lastCheckKey on transient network failure so the next activation/launch retries.
+            break
         }
     }
 
-    func checkForUpdatesManually() async {
+    func checkForUpdatesManually(now: Date = Date()) async {
         guard updateStatus != .checking else { return }
         updateStatus = .checking
         dismissedUpdateTag = nil
         defaults?.removeObject(forKey: ReleaseUpdateChecker.dismissedTagKey)
-        defaults?.set(Date(), forKey: ReleaseUpdateChecker.lastCheckKey)
-        updateStatus = await ReleaseUpdateChecker.fetchLatestRelease(current: appVersion)
+        let fetcher = fetchLatestReleaseForTesting ?? { await ReleaseUpdateChecker.fetchLatestRelease(current: $0) }
+        let result = await fetcher(appVersion)
+        if case .available = result {
+            defaults?.set(now, forKey: ReleaseUpdateChecker.lastCheckKey)
+        } else if case .upToDate = result {
+            defaults?.set(now, forKey: ReleaseUpdateChecker.lastCheckKey)
+        }
+        updateStatus = result
     }
 
     func dismissAvailableUpdate() {
@@ -904,9 +927,16 @@ final class WorkspaceModel {
         refreshDisplayEDRHeadroom()
     }
     func stop() {
-        guard active, !stopRequested else { return }
+        // Increment stop intent unconditionally (even when already stopping during a restart) so
+        // suspended applyConfiguration()/restart() tasks never resurrect a user-stopped session (SE-0306).
+        userStopGeneration &+= 1
+        applyRequestGeneration &+= 1
+        stopInternal()
+    }
+    private func stopInternal() {
         hotApplyTask?.cancel()
         hotApplyTask = nil
+        guard active, !stopRequested else { return }
         stopRequested = true
         state = .stopping
         syncSystemHDRMode()
@@ -926,6 +956,9 @@ final class WorkspaceModel {
         let targetDraft = draft
         let targetSession = session
         let targetToken = generation
+        let stopEpoch = userStopGeneration
+        applyRequestGeneration &+= 1
+        let requestID = applyRequestGeneration
         if canHotApplyConfiguration, let targetSession {
             if let inputSize = statistics.inputSize {
                 do {
@@ -935,8 +968,17 @@ final class WorkspaceModel {
                     return
                 }
             }
-            if await targetSession.reconfigure(to: targetDraft) {
-                guard active, !stopRequested, generation == targetToken, session === targetSession else { return }
+            let reconfigured: Bool
+            if let override = reconfigureSessionForTesting {
+                reconfigured = await override(targetDraft)
+            } else {
+                reconfigured = await targetSession.reconfigure(to: targetDraft)
+            }
+            // Re-verify all actor invariants on BOTH success and fallback branches after `await` (SE-0306).
+            guard active, !stopRequested, userStopGeneration == stopEpoch,
+                generation == targetToken, session === targetSession
+            else { return }
+            if reconfigured {
                 errorMessage = nil
                 applied = targetDraft
                 syncSystemHDRMode()
@@ -946,8 +988,10 @@ final class WorkspaceModel {
                 }
                 return
             }
+            guard applyRequestGeneration == requestID else { return }
         }
-        await restart()
+        guard active, !stopRequested, userStopGeneration == stopEpoch, generation == targetToken else { return }
+        await restartIfUnstopped(expectedStopEpoch: stopEpoch)
     }
     func selectQuickProfile(interpolation: InterpolationStrategy, hybridQuality: HybridQuality? = nil) {
         var next = draft
@@ -959,7 +1003,14 @@ final class WorkspaceModel {
         draft = next
     }
     func restart() async {
-        await stopAndWait()
+        let stopEpoch = userStopGeneration
+        await restartIfUnstopped(expectedStopEpoch: stopEpoch)
+    }
+    private func restartIfUnstopped(expectedStopEpoch: UInt64) async {
+        stopInternal()
+        let running = runTask
+        await running?.value
+        guard userStopGeneration == expectedStopEpoch, !Task.isCancelled, !active else { return }
         start()
     }
     private func refreshStatistics() {

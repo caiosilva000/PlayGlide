@@ -470,8 +470,8 @@ actor AVFoundationCaptureSource: VideoCaptureSource {
         let sink = CaptureDelegate(
             continuation: pair.continuation, format: format, mailbox: mailbox, generation: generation,
             colorMode: colorMode, synchronizationClock: session.synchronizationClock,
-            onHealthyFrame: { [weak self] arrival in
-                Task { await self?.noteHealthyFrame(at: arrival) }
+            onHealthyFrame: { [weak self] signal in
+                Task { await self?.noteHealthyFrame(signal) }
             })
         delegate = sink
         try device.lockForConfiguration()
@@ -632,12 +632,26 @@ actor AVFoundationCaptureSource: VideoCaptureSource {
         }
     }
 
-    private func noteHealthyFrame(at arrival: Double) {
-        lastFrameReceivedAt = arrival
-        if needsRecoveryPolicyReset {
-            needsRecoveryPolicyReset = false
-            recoveryPolicy.reset()
+    private func noteHealthyFrame(_ signal: CaptureHealthSignal) {
+        switch signal {
+        case .accepted(let arrival):
+            lastFrameReceivedAt = arrival
+            if needsRecoveryPolicyReset {
+                needsRecoveryPolicyReset = false
+                recoveryPolicy.reset()
+            }
+        case .policyFiltered(let arrival):
+            // Valid advancing HDR frames filtered only by SDR policy keep the no-frame watchdog
+            // alive without prematurely resetting runtime-error recovery backoff.
+            lastFrameReceivedAt = arrival
         }
+    }
+
+    static func shouldTriggerWatchdog(
+        now: Double, lastFrameReceivedAt: Double, lastWatchdogRecoveryAt: Double
+    ) -> Bool {
+        now.isFinite && lastFrameReceivedAt.isFinite
+            && now - lastFrameReceivedAt > 4.0 && now - lastWatchdogRecoveryAt >= 10.0
     }
 
     private func startNoFrameWatchdog() {
@@ -656,7 +670,10 @@ actor AVFoundationCaptureSource: VideoCaptureSource {
         guard activeDevice?.isConnected == true else { return }
         let now = mediaHostTime()
         // Trigger at most one gentle format-preserving re-handshake every 10 s if stalled > 4 s.
-        guard now - lastFrameReceivedAt > 4.0, now - lastWatchdogRecoveryAt >= 10.0 else { return }
+        guard
+            Self.shouldTriggerWatchdog(
+                now: now, lastFrameReceivedAt: lastFrameReceivedAt, lastWatchdogRecoveryAt: lastWatchdogRecoveryAt)
+        else { return }
         lastWatchdogRecoveryAt = now
         reapplyFormatAndRestartSession()
     }
@@ -666,6 +683,8 @@ actor AVFoundationCaptureSource: VideoCaptureSource {
         if session.isRunning {
             session.stopRunning()
         }
+        // Clear any stale pre-restart clock domain before restarting the capture graph (AVCaptureSession.h:617).
+        delegate?.setSynchronizationClock(nil)
         if let selected = selectedDeviceFormat {
             do {
                 try device.lockForConfiguration()
@@ -676,6 +695,8 @@ actor AVFoundationCaptureSource: VideoCaptureSource {
                 if Self.prefersSRGBActiveColorSpace(for: colorMode), selected.supportedColorSpaces.contains(.sRGB) {
                     device.activeColorSpace = .sRGB
                 }
+                // Keep device configuration lock through startRunning on macOS so sessionPreset does not
+                // reset activeFormat/frame duration (AVCaptureDevice.h:369-380 applies auto inputPriority on iOS).
                 session.startRunning()
                 delegate?.setSynchronizationClock(session.synchronizationClock)
                 return
@@ -745,6 +766,11 @@ actor AVFoundationCaptureSource: VideoCaptureSource {
     }
 }
 
+enum CaptureHealthSignal: Sendable, Equatable {
+    case accepted(Double)
+    case policyFiltered(Double)
+}
+
 /// AVFoundation invokes these methods on exactly one configured serial queue.
 final class CaptureDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     let continuation: AsyncThrowingStream<VideoFrame, Error>.Continuation
@@ -753,17 +779,18 @@ final class CaptureDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferDeleg
     let generation: UUID
     let colorMode: InputColorMode
     private let synchronizationClock = Mutex<CMClock?>(nil)
-    private let onHealthyFrame: (@Sendable (Double) -> Void)?
+    private let onHealthyFrame: (@Sendable (CaptureHealthSignal) -> Void)?
     private let ingest: CaptureFrameIngest
     private var gate = CaptureSampleGate()
     private var sequence: Int64 = 0
     private var activeWarning: AppText?
     private var lastHealthyNotificationAt: Double = -Double.infinity
+    private var lastPolicyFilteredPTS: CMTime?
 
     init(
         continuation: AsyncThrowingStream<VideoFrame, Error>.Continuation, format: CaptureFormatDescriptor,
         mailbox: FrameMailbox, generation: UUID, colorMode: InputColorMode = .sdrRec709,
-        synchronizationClock: CMClock? = nil, onHealthyFrame: (@Sendable (Double) -> Void)? = nil
+        synchronizationClock: CMClock? = nil, onHealthyFrame: (@Sendable (CaptureHealthSignal) -> Void)? = nil
     ) {
         self.continuation = continuation
         self.format = format
@@ -775,8 +802,11 @@ final class CaptureDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferDeleg
         self.ingest = CaptureFrameIngest(colorMode: colorMode)
     }
 
+    var currentSynchronizationClock: CMClock? {
+        synchronizationClock.withLock { $0 }
+    }
+
     func setSynchronizationClock(_ clock: CMClock?) {
-        guard let clock else { return }
         synchronizationClock.withLock { $0 = clock }
     }
 
@@ -824,15 +854,22 @@ final class CaptureDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferDeleg
                         if hdr { $0.hdrFramesSkipped += 1 }
                         if warningChanged { $0.signalWarning = warning }
                     }
-                    // Frames are still arriving from the capture card (e.g. HDR-in-SDR color mismatch),
-                    // so refresh the no-frame watchdog clock to avoid pointless 10 s session restart loops.
-                    if let onHealthyFrame, arrival - lastHealthyNotificationAt >= 0.5 {
-                        lastHealthyNotificationAt = arrival
-                        onHealthyFrame(arrival)
+                    // Only a valid, timestamp-advancing stream filtered explicitly by the user's SDR color policy
+                    // keeps the no-frame watchdog alive; corrupt/empty/frozen samples must still trigger recovery.
+                    let validPolicyFilteredStream =
+                        hdr && buffer != nil && time.isNumeric
+                        && (lastPolicyFilteredPTS.map { CMTimeCompare(time, $0) > 0 } ?? true)
+                    if validPolicyFilteredStream {
+                        lastPolicyFilteredPTS = time
+                        if let onHealthyFrame, arrival - lastHealthyNotificationAt >= 0.5 {
+                            lastHealthyNotificationAt = arrival
+                            onHealthyFrame(.policyFiltered(arrival))
+                        }
                     }
                     return
                 case .accept(let rehandshaked, let warning):
                     guard let buffer else { return }
+                    lastPolicyFilteredPTS = nil
                     let rawDuration = CMSampleBufferGetDuration(sampleBuffer)
                     let duration = rawDuration.isNumeric && rawDuration.seconds > 0 ? rawDuration : format.duration
                     // Establish an owned immutable boundary; capture-pool aliases never cross executors.
@@ -854,7 +891,7 @@ final class CaptureDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferDeleg
                     mailbox.capture(frame, generation: generation)
                     if let onHealthyFrame, arrival - lastHealthyNotificationAt >= 0.5 {
                         lastHealthyNotificationAt = arrival
-                        onHealthyFrame(arrival)
+                        onHealthyFrame(.accepted(arrival))
                     }
                     switch continuation.yield(frame) {
                     case .dropped(let dropped): mailbox.recordInputOverwrite(dropped, generation: generation)
@@ -998,6 +1035,8 @@ final class CaptureAudioMonitor: Sendable {
         var appliedOutputUID: String?
         var appliedOutputIdentity: AudioOutputDeviceIdentity?
         var failedOutputDevices: [String: Double] = [:]
+        var defaultOutputFailureCount = 0
+        var defaultOutputRetryAfter: Double = 0
         var lastOutputRouteCheck: Double = 0
         var hasPumpQueue = false
         var routeCheckInFlight = false
@@ -1007,6 +1046,7 @@ final class CaptureAudioMonitor: Sendable {
         var trace = TraceWindow()
     }
     private static let failedDeviceCooldownSeconds = 30.0
+    static let defaultOutputRetryBackoffSeconds: [Double] = [0.25, 0.5, 1.0, 2.0]
     private let state = Mutex(State())
     private let routeCheckQueue = DispatchQueue(label: "com.eliosxie.PlayGlide.audio.routeCheck", qos: .userInitiated)
     private let mailbox: FrameMailbox
@@ -1019,6 +1059,7 @@ final class CaptureAudioMonitor: Sendable {
     private let smoothSync: Bool
     private let trace: Bool
     private let installSystemObserver: Bool
+    private let recoverDefaultOutputContinuously: Bool
     private let routeObserver = Mutex<CoreAudioOutputObserver?>(nil)
 
     init(
@@ -1031,6 +1072,7 @@ final class CaptureAudioMonitor: Sendable {
         smoothSync: Bool = CaptureAudioMonitor.smoothSyncEnabled,
         trace: Bool = CaptureAudioMonitor.traceEnabled,
         installSystemObserver: Bool = false,
+        recoverDefaultOutputContinuously: Bool? = nil,
         failure: @escaping @Sendable (AppText) -> Void
     ) {
         self.mailbox = mailbox
@@ -1062,6 +1104,7 @@ final class CaptureAudioMonitor: Sendable {
         self.smoothSync = smoothSync
         self.trace = trace
         self.installSystemObserver = installSystemObserver
+        self.recoverDefaultOutputContinuously = recoverDefaultOutputContinuously ?? installSystemObserver
     }
 
     func start(on queue: DispatchQueue? = nil) {
@@ -1132,15 +1175,26 @@ final class CaptureAudioMonitor: Sendable {
         }
         guard let queryOutput else { return }
         let resolution = resolveOutputRoute(queryOutput)
-        let observedDeviceID = state.withLock { state -> AudioObjectID? in
-            guard state.active, let output = state.playback else { return nil }
-            applyResolvedOutput(
-                resolution, requestedOutput: requestedOutput, now: now, flushed: false,
-                output: output, state: &state)
-            return state.appliedOutputIdentity?.deviceID
+        let (observedDeviceID, shouldWakeRetry): (AudioObjectID?, Bool) = state.withLock { state in
+            guard state.active else { return (nil, false) }
+            if let output = state.playback {
+                applyResolvedOutput(
+                    resolution, requestedOutput: requestedOutput, now: now, flushed: false,
+                    output: output, state: &state)
+                return (state.appliedOutputIdentity?.deviceID, false)
+            }
+            // System audio route changed while awaiting default-output recovery backoff: wake immediately.
+            if recoverDefaultOutputContinuously, state.defaultOutputRetryAfter > 0 {
+                state.defaultOutputRetryAfter = 0
+                return (resolution.physical?.deviceID, true)
+            }
+            return (nil, false)
         }
         if let observer = routeObserver.withLock({ $0 }) {
             observer.observeDevice(observedDeviceID)
+        }
+        if shouldWakeRetry {
+            pump()
         }
     }
 
@@ -1256,7 +1310,11 @@ final class CaptureAudioMonitor: Sendable {
         let requestedOutput = controls.normalizedOutputDeviceID
         let now = hostTime()
         let check: (neededSync: Bool, scheduleAsyncRetry: Bool, flushed: Bool) = state.withLock { state in
-            guard state.active, let output = state.playback else { return (false, false, false) }
+            guard state.active else { return (false, false, false) }
+            guard let output = state.playback else {
+                let dueRetry = recoverDefaultOutputContinuously && now >= state.defaultOutputRetryAfter
+                return (dueRetry, false, false)
+            }
             let flushed = output.consumeAutomaticFlush()
             if state.appliedOutputRequested != requestedOutput {
                 state.failedOutputDevices.removeValue(forKey: requestedOutput)
@@ -1349,9 +1407,42 @@ final class CaptureAudioMonitor: Sendable {
         _ state: inout State, controls: AudioPlaybackControls,
         preResolvedRoute: AudioOutputRouteResolution? = nil, preFlushed: Bool = false
     ) -> (fellBackToDefault: Bool, failed: FailPayload?) {
-        guard state.active, var output = state.playback else { return (false, nil) }
+        guard state.active else { return (false, nil) }
         let now = hostTime()
         let gain = (volume: controls.clampedVolume, muted: controls.muted)
+        var fellBackToDefault = false
+        var output: any CaptureAudioPlayback
+        if let existing = state.playback {
+            output = existing
+        } else {
+            guard recoverDefaultOutputContinuously, now >= state.defaultOutputRetryAfter else {
+                return (false, nil)
+            }
+            let replacement = makePlayback()
+            if replacement.failure != nil {
+                state.defaultOutputFailureCount += 1
+                let backoffIndex = min(
+                    Self.defaultOutputRetryBackoffSeconds.count - 1,
+                    max(0, state.defaultOutputFailureCount - 1))
+                state.defaultOutputRetryAfter = now + Self.defaultOutputRetryBackoffSeconds[backoffIndex]
+                publishRecoveryWaitingStatus(state: &state, controls: controls, now: now)
+                return (false, nil)
+            }
+            replacement.setOutputDevice(uniqueID: preResolvedRoute?.targetUID)
+            if let latency = preResolvedRoute?.physical?.outputLatencySeconds {
+                replacement.updateOutputLatency(latency)
+            }
+            replacement.setGain(volume: gain.volume, muted: gain.muted)
+            state.appliedGain = gain
+            state.playback = replacement
+            state.appliedOutputRequested = controls.normalizedOutputDeviceID
+            state.appliedOutputUID = preResolvedRoute?.targetUID
+            state.appliedOutputIdentity = preResolvedRoute?.physical
+            state.lastOutputRouteCheck = now
+            state.defaultOutputRetryAfter = 0
+            output = replacement
+            fellBackToDefault = preResolvedRoute == nil
+        }
         if state.appliedGain?.volume != gain.volume || state.appliedGain?.muted != gain.muted {
             output.setGain(volume: gain.volume, muted: gain.muted)
             state.appliedGain = gain
@@ -1371,7 +1462,6 @@ final class CaptureAudioMonitor: Sendable {
             }
             resetPlayback(&state, clearBuffers: false)
         }
-        var fellBackToDefault = false
         if let error = output.failure {
             if let failedUID = state.appliedOutputUID {
                 // Dedicated output device failed or unplugged: blacklist it during cooldown so 1 Hz checks
@@ -1387,9 +1477,47 @@ final class CaptureAudioMonitor: Sendable {
                 state.lastOutputRouteCheck = now
                 output = fallback
                 fellBackToDefault = true
+            } else if recoverDefaultOutputContinuously {
+                // Default output failed: attempt one immediate swap for single route handoffs, then apply
+                // bounded exponential backoff (0.25..2.0 s) so sustained no-output states never kill video
+                // or rebuild AVSampleBufferAudioRenderer on every PCM packet (AVSampleBufferAudioRenderer.h:31-35).
+                let previousFailures = state.defaultOutputFailureCount
+                state.defaultOutputFailureCount += 1
+                resetPlayback(&state, clearBuffers: false)
+                if previousFailures == 0 {
+                    let replacement = makePlayback()
+                    if replacement.failure == nil {
+                        replacement.setOutputDevice(uniqueID: nil)
+                        replacement.setGain(volume: gain.volume, muted: gain.muted)
+                        state.playback = replacement
+                        state.appliedOutputIdentity = nil
+                        state.lastOutputRouteCheck = now
+                        state.defaultOutputRetryAfter = 0
+                        output = replacement
+                        fellBackToDefault = true
+                        mailbox.mutate(generation) {
+                            $0.audioStatus = AppText("音频输出已切换，正在恢复…", "Audio output changed; recovering…")
+                        }
+                    } else {
+                        state.playback = nil
+                        state.appliedOutputIdentity = nil
+                        state.defaultOutputRetryAfter = now + Self.defaultOutputRetryBackoffSeconds[0]
+                        publishRecoveryWaitingStatus(state: &state, controls: controls, now: now)
+                        return (false, nil)
+                    }
+                } else {
+                    state.playback = nil
+                    state.appliedOutputIdentity = nil
+                    let backoffIndex = min(
+                        Self.defaultOutputRetryBackoffSeconds.count - 1,
+                        max(0, state.defaultOutputFailureCount - 2))
+                    state.defaultOutputRetryAfter = now + Self.defaultOutputRetryBackoffSeconds[backoffIndex]
+                    publishRecoveryWaitingStatus(state: &state, controls: controls, now: now)
+                    return (false, nil)
+                }
             } else {
-                // Default system output (e.g. Bluetooth headphones or USB DAC) transiently disconnected:
-                // recreate playback on the new default route instead of killing the video capture stream.
+                // Default system output transiently disconnected in non-continuous mode: recover once if
+                // replacement starts healthy, otherwise surface fatal failure once.
                 let replacement = makePlayback()
                 if replacement.failure == nil {
                     resetPlayback(&state, clearBuffers: false)
@@ -1544,7 +1672,14 @@ final class CaptureAudioMonitor: Sendable {
             return (fellBackToDefault, nil)
         }
         let start = alignment?.0 ?? playback
-        let horizon = CMTimeSubtract(anchor.mediaTime(at: max(playbackNow, hostTime()) + 0.08), offsetTime)
+        // Keep the renderer fed relative to both the target video anchor and the active audio playback cursor:
+        // when video latency temporarily spikes (+30..+70 ms) while audio stays smoothly at 1.0x, computing
+        // horizon solely from `anchor` shrinks enqueued headroom to `80 ms - err` and starves FigAudioQueue
+        // below hardware output latency. Each sample still plays strictly at its own PTS on the timebase.
+        let anchorHorizon = CMTimeSubtract(anchor.mediaTime(at: max(playbackNow, hostTime()) + 0.08), offsetTime)
+        let playbackHorizon = CMTimeAdd(playback, CMTime(seconds: 0.08, preferredTimescale: 1_000_000_000))
+        let horizon =
+            alignment == nil && playback.isNumeric ? CMTimeMaximum(anchorHorizon, playbackHorizon) : anchorHorizon
         var enqueuedCount = 0
         for entry in state.buffers.entries where entry.sequence >= state.nextSequence {
             if CMTimeCompare(entry.end, start) <= 0 {
@@ -1628,6 +1763,18 @@ final class CaptureAudioMonitor: Sendable {
                 return (fellBackToDefault, nil)
             }
             if let error = output.failure {
+                if recoverDefaultOutputContinuously, state.appliedOutputUID == nil {
+                    state.defaultOutputFailureCount += 1
+                    resetPlayback(&state, clearBuffers: false)
+                    state.playback = nil
+                    state.appliedOutputIdentity = nil
+                    let backoffIndex = min(
+                        Self.defaultOutputRetryBackoffSeconds.count - 1,
+                        max(0, state.defaultOutputFailureCount - 1))
+                    state.defaultOutputRetryAfter = now + Self.defaultOutputRetryBackoffSeconds[backoffIndex]
+                    publishRecoveryWaitingStatus(state: &state, controls: controls, now: now)
+                    return (false, nil)
+                }
                 let payload = failLocked(
                     AppText("音频播放失败：\(error.chinese)", "Audio playback failed: \(error.english)"),
                     state: &state, aligning: true)
@@ -1637,6 +1784,10 @@ final class CaptureAudioMonitor: Sendable {
             finishAlignmentWait(&state, at: now)
         }
         state.controller = controller
+        if controller.rate > 0, output.failure == nil {
+            state.defaultOutputFailureCount = 0
+            state.defaultOutputRetryAfter = 0
+        }
         let status =
             controls.muted
             ? AppText("按视频呈现同步播放（已静音）", "Synced to video (muted)") : AppText("按视频呈现同步播放", "Synced to video")
@@ -1667,6 +1818,28 @@ final class CaptureAudioMonitor: Sendable {
             }
         }
         return (fellBackToDefault, nil)
+    }
+
+    private func publishRecoveryWaitingStatus(
+        state: inout State, controls: AudioPlaybackControls, now: Double
+    ) {
+        let status = AppText("等待系统音频输出恢复…", "Waiting for audio output to recover…")
+        let telemetry = PublishedAudioTelemetry(
+            status: status, rate: 0, muted: controls.muted,
+            volume: controls.clampedVolume, offsetMilliseconds: controls.clampedOffsetMilliseconds)
+        if state.lastTelemetry != telemetry || state.lastTelemetryError != nil {
+            state.lastTelemetry = telemetry
+            state.lastTelemetryError = nil
+            state.lastTelemetryTime = now
+            mailbox.mutate(generation) {
+                $0.audioStatus = status
+                $0.audioRate = 0
+                $0.audioSyncErrorMilliseconds = nil
+                $0.audioMuted = telemetry.muted
+                $0.audioVolume = telemetry.volume
+                $0.audioOffsetMilliseconds = telemetry.offsetMilliseconds
+            }
+        }
     }
 
     private func finishAlignmentWait(_ value: inout State, at now: Double, failed: Bool = false) {
@@ -1738,6 +1911,8 @@ final class CaptureAudioMonitor: Sendable {
             state.active = false
             state.hasPumpQueue = false
             state.routeCheckInFlight = false
+            state.defaultOutputFailureCount = 0
+            state.defaultOutputRetryAfter = 0
             let existingTimer = state.timer
             state.timer = nil
             let existingPlayback = state.playback

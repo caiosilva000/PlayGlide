@@ -705,13 +705,16 @@ struct SessionInspector: View {
                 } label: {
                     HStack(spacing: 3) {
                         Image(systemName: "arrow.up.circle.fill")
-                        Text(language.text("可升级 \(update.tagName)", "Update \(update.tagName)"))
+                        Text(language.text("可升级", "Update Available"))
                     }
                     .font(.caption2.weight(.semibold))
-                    .foregroundStyle(colorScheme.workspaceAccent)
+                    .foregroundStyle(colorScheme.workspaceSuccess)
                 }
                 .buttonStyle(.plain)
-                .help(language.text("打开 GitHub Release 下载页", "Open GitHub Release download page"))
+                .help(
+                    language.text(
+                        "发现新版本 \(update.tagName)，点击打开 GitHub Release 下载页",
+                        "New version \(update.tagName) available — open GitHub Release download page"))
             case .upToDate:
                 Button {
                     Task { await model.checkForUpdatesManually() }
