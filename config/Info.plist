@@ -30,5 +30,7 @@
 	<true/>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>PlayGlide uses audio from your selected capture card for local playback and video sync.</string>
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>PlayGlide captures your selected application window for local preview and frame interpolation.</string>
 </dict>
 </plist>

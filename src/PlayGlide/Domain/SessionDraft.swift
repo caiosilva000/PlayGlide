@@ -136,10 +136,10 @@ struct AudioPlaybackControls: Sendable, Equatable, Codable {
 
     init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        volume = try container.decodeIfPresent(Float.self, forKey: .volume) ?? 1.0
-        muted = try container.decodeIfPresent(Bool.self, forKey: .muted) ?? false
-        offsetMilliseconds = try container.decodeIfPresent(Double.self, forKey: .offsetMilliseconds) ?? 0.0
-        outputDeviceID = try container.decodeIfPresent(String.self, forKey: .outputDeviceID) ?? ""
+        volume = (try? container.decodeIfPresent(Float.self, forKey: .volume)) ?? 1.0
+        muted = (try? container.decodeIfPresent(Bool.self, forKey: .muted)) ?? false
+        offsetMilliseconds = (try? container.decodeIfPresent(Double.self, forKey: .offsetMilliseconds)) ?? 0.0
+        outputDeviceID = (try? container.decodeIfPresent(String.self, forKey: .outputDeviceID)) ?? ""
     }
 
     var clampedVolume: Float {
@@ -216,36 +216,36 @@ struct SessionPreferences: Sendable, Equatable, Codable {
 
     init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        source = try container.decodeIfPresent(InputSource.self, forKey: .source) ?? .captureCard
-        deviceID = try container.decodeIfPresent(String.self, forKey: .deviceID) ?? ""
-        formatID = try container.decodeIfPresent(String.self, forKey: .formatID) ?? ""
+        source = (try? container.decodeIfPresent(InputSource.self, forKey: .source)) ?? .captureCard
+        deviceID = (try? container.decodeIfPresent(String.self, forKey: .deviceID)) ?? ""
+        formatID = (try? container.decodeIfPresent(String.self, forKey: .formatID)) ?? ""
         preferredFormatByDeviceID =
-            try container.decodeIfPresent([String: String].self, forKey: .preferredFormatByDeviceID) ?? [:]
+            (try? container.decodeIfPresent([String: String].self, forKey: .preferredFormatByDeviceID)) ?? [:]
         if !deviceID.isEmpty, !formatID.isEmpty, preferredFormatByDeviceID[deviceID] == nil {
             preferredFormatByDeviceID[deviceID] = formatID
         }
-        colorMode = try container.decodeIfPresent(InputColorMode.self, forKey: .colorMode) ?? .sdrRec709
+        colorMode = (try? container.decodeIfPresent(InputColorMode.self, forKey: .colorMode)) ?? .sdrRec709
         hdrDisplayStyle =
-            try container.decodeIfPresent(HDRDisplayStyle.self, forKey: .hdrDisplayStyle)
+            (try? container.decodeIfPresent(HDRDisplayStyle.self, forKey: .hdrDisplayStyle))
             ?? HDRDisplayStyle.defaultStyle
         systemHDRPolicy =
-            try container.decodeIfPresent(SystemHDRPolicy.self, forKey: .systemHDRPolicy) ?? .fullscreen
-        audioEnabled = try container.decodeIfPresent(Bool.self, forKey: .audioEnabled) ?? false
-        audioDeviceID = try container.decodeIfPresent(String.self, forKey: .audioDeviceID) ?? ""
-        contentMode = try container.decodeIfPresent(ContentMode.self, forKey: .contentMode) ?? .automatic
-        interpolation = try container.decodeIfPresent(InterpolationStrategy.self, forKey: .interpolation) ?? .double
-        backend = try container.decodeIfPresent(ProcessingBackend.self, forKey: .backend) ?? .automatic
-        hybridQuality = try container.decodeIfPresent(HybridQuality.self, forKey: .hybridQuality) ?? .hd1080
-        upscaling = try container.decodeIfPresent(UpscalingStrategy.self, forKey: .upscaling) ?? .off
-        outputPreset = try container.decodeIfPresent(OutputPreset.self, forKey: .outputPreset) ?? .double
+            (try? container.decodeIfPresent(SystemHDRPolicy.self, forKey: .systemHDRPolicy)) ?? .fullscreen
+        audioEnabled = (try? container.decodeIfPresent(Bool.self, forKey: .audioEnabled)) ?? false
+        audioDeviceID = (try? container.decodeIfPresent(String.self, forKey: .audioDeviceID)) ?? ""
+        contentMode = (try? container.decodeIfPresent(ContentMode.self, forKey: .contentMode)) ?? .automatic
+        interpolation = (try? container.decodeIfPresent(InterpolationStrategy.self, forKey: .interpolation)) ?? .double
+        backend = (try? container.decodeIfPresent(ProcessingBackend.self, forKey: .backend)) ?? .automatic
+        hybridQuality = (try? container.decodeIfPresent(HybridQuality.self, forKey: .hybridQuality)) ?? .hd1080
+        upscaling = (try? container.decodeIfPresent(UpscalingStrategy.self, forKey: .upscaling)) ?? .off
+        outputPreset = (try? container.decodeIfPresent(OutputPreset.self, forKey: .outputPreset)) ?? .double
         presentationMode =
-            try container.decodeIfPresent(PresentationMode.self, forKey: .presentationMode) ?? .responsive
+            (try? container.decodeIfPresent(PresentationMode.self, forKey: .presentationMode)) ?? .responsive
         powerPreference =
-            try container.decodeIfPresent(InterpolationPowerPreference.self, forKey: .powerPreference) ?? .lowLatency
+            (try? container.decodeIfPresent(InterpolationPowerPreference.self, forKey: .powerPreference)) ?? .lowLatency
         fastPanGuardEnabled =
-            try container.decodeIfPresent(Bool.self, forKey: .fastPanGuardEnabled) ?? false
+            (try? container.decodeIfPresent(Bool.self, forKey: .fastPanGuardEnabled)) ?? false
         audioControls =
-            try container.decodeIfPresent(AudioPlaybackControls.self, forKey: .audioControls)
+            (try? container.decodeIfPresent(AudioPlaybackControls.self, forKey: .audioControls))
             ?? AudioPlaybackControls()
     }
 

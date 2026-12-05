@@ -272,6 +272,23 @@ final class WindowSharingPicker: NSObject, SCContentSharingPickerObserver {
     private var choosing = false
     private var observing = false
 
+    deinit {
+        if observing {
+            let picker = SCContentSharingPicker.shared
+            picker.remove(self)
+            picker.isActive = false
+        }
+    }
+
+    private func endObservation() {
+        let picker = SCContentSharingPicker.shared
+        if observing {
+            picker.remove(self)
+            observing = false
+        }
+        picker.isActive = false
+    }
+
     func present() {
         let picker = SCContentSharingPicker.shared
         #if compiler(>=6.4)
@@ -306,6 +323,7 @@ final class WindowSharingPicker: NSObject, SCContentSharingPickerObserver {
         Task { @MainActor [weak self] in
             guard let self, self.choosing else { return }
             self.choosing = false
+            self.endObservation()
             self.onSelection?(source)
         }
     }
@@ -314,6 +332,7 @@ final class WindowSharingPicker: NSObject, SCContentSharingPickerObserver {
         Task { @MainActor [weak self] in
             guard let self, self.choosing else { return }
             self.choosing = false
+            self.endObservation()
             self.onDismiss?(nil)
         }
     }
@@ -321,8 +340,10 @@ final class WindowSharingPicker: NSObject, SCContentSharingPickerObserver {
     nonisolated func contentSharingPickerStartDidFailWithError(_ error: any Error) {
         let message = error.localizedDescription
         Task { @MainActor [weak self] in
-            self?.choosing = false
-            self?.onDismiss?(AppText("无法打开窗口选择器：\(message)", "Could not open the window picker: \(message)"))
+            guard let self else { return }
+            self.choosing = false
+            self.endObservation()
+            self.onDismiss?(AppText("无法打开窗口选择器：\(message)", "Could not open the window picker: \(message)"))
         }
     }
 }
@@ -342,6 +363,7 @@ actor WindowCaptureSource: VideoCaptureSource {
     private var stream: SCStream?
     private var sink: WindowFrameReceiver?
     private var continuation: AsyncThrowingStream<VideoFrame, Error>.Continuation?
+    private var activeStartToken: UUID?
     private var starting: Task<Void, Error>?
     private var stopping: Task<Void, Never>?
     private var producer: Task<Void, Never>?
@@ -387,6 +409,8 @@ actor WindowCaptureSource: VideoCaptureSource {
         }
         try Task.checkCancellation()
         let pair = AsyncThrowingStream<VideoFrame, Error>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let startToken = UUID()
+        activeStartToken = startToken
         continuation = pair.continuation
         let sampler = sampling.duration.map { WindowFrameSampler(duration: $0) }
         let receiver = WindowFrameReceiver(
@@ -404,16 +428,18 @@ actor WindowCaptureSource: VideoCaptureSource {
         starting = request
         do {
             try await request.value
-            starting = nil
+            if activeStartToken == startToken { starting = nil }
             try Task.checkCancellation()
-            guard stopping == nil else { throw CancellationError() }
+            guard stopping == nil, activeStartToken == startToken, stream === native else {
+                throw CancellationError()
+            }
             if let sampler {
                 producer = Task { await self.produce(sampler, to: pair.continuation) }
             }
             if resolution != .fixed { resolutionTask = Task { await self.followPreview() } }
             return pair.stream
         } catch {
-            starting = nil
+            if activeStartToken == startToken { starting = nil }
             throw error
         }
     }
@@ -523,17 +549,21 @@ actor WindowCaptureSource: VideoCaptureSource {
                     try await clock.sleep(for: .milliseconds(4), tolerance: .microseconds(500))
                     continue
                 }
-                if let frame = try sampler.sample(sequence: sequence, convert: convertPending) {
-                    if let capture = frame.windowStamp {
-                        mailbox?.recordWindowSample(
-                            frame, generation: generation, newSurface: capture.sequence != lastSampled)
-                        lastSampled = capture.sequence
+                do {
+                    if let frame = try sampler.sample(sequence: sequence, convert: convertPending) {
+                        if let capture = frame.windowStamp {
+                            mailbox?.recordWindowSample(
+                                frame, generation: generation, newSurface: capture.sequence != lastSampled)
+                            lastSampled = capture.sequence
+                        }
+                        switch continuation.yield(frame) {
+                        case .terminated: return
+                        case .dropped(let dropped): mailbox?.recordInputOverwrite(dropped, generation: generation)
+                        default: break
+                        }
                     }
-                    switch continuation.yield(frame) {
-                    case .terminated: return
-                    case .dropped(let dropped): mailbox?.recordInputOverwrite(dropped, generation: generation)
-                    default: break
-                    }
+                } catch let error as CVError where error == .wouldExceedAllocationThreshold {
+                    mailbox?.mutate(generation) { $0.ingressDropped += 1 }
                 }
                 sequence += 1
                 if sampler.phaseLockActive {
@@ -567,6 +597,7 @@ actor WindowCaptureSource: VideoCaptureSource {
     }
 
     private func drain() async {
+        activeStartToken = nil
         continuation?.finish()
         resolutionTask?.cancel()
         await resolutionTask?.value

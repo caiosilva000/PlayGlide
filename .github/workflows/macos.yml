@@ -30,12 +30,14 @@ jobs:
           build_settings=(CODE_SIGNING_ALLOWED=NO SWIFT_ACTIVE_COMPILATION_CONDITIONS=
             "CURRENT_PROJECT_VERSION=$GITHUB_RUN_NUMBER")
           package=PlayGlide-macOS-arm64
+          semantic_version=""
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
             if [[ ! "$GITHUB_REF_NAME" =~ ^v((0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*))(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
               echo "::error::Use a version tag such as v0.1.0 or v0.1.0-beta.1."
               exit 1
             fi
             build_settings+=("MARKETING_VERSION=${BASH_REMATCH[1]}")
+            semantic_version="${GITHUB_REF_NAME#v}"
             package="PlayGlide-${GITHUB_REF_NAME}-macOS-arm64"
           fi
 
@@ -45,21 +47,19 @@ jobs:
             "${build_settings[@]}" build
 
           app="$RUNNER_TEMP/PlayGlide/Build/Products/Release/PlayGlide.app"
+          if [[ -n "$semantic_version" && "$semantic_version" == *-* ]]; then
+            /usr/libexec/PlistBuddy -c 'Delete :PlayGlideSemanticVersion' "$app/Contents/Info.plist" >/dev/null 2>&1 || true
+            /usr/libexec/PlistBuddy -c "Add :PlayGlideSemanticVersion string $semantic_version" "$app/Contents/Info.plist"
+          fi
           xcrun lipo -verify_arch arm64 "$app/Contents/MacOS/PlayGlide"
           min_os="$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$app/Contents/Info.plist")"
           test "$min_os" = "26.0"
+          /usr/libexec/PlistBuddy -c 'Print :NSScreenCaptureUsageDescription' "$app/Contents/Info.plist" >/dev/null
           xcrun vtool -show-build "$app/Contents/MacOS/PlayGlide" | grep -q 'minos 26.0'
           test -f "$app/Contents/Resources/zh-Hans.lproj/InfoPlist.strings"
           test -f "$app/Contents/Resources/AppIcon.icns"
           if xcrun --sdk macosx metal --version >/dev/null 2>&1; then
-            metal_sources=()
-            while IFS= read -r -d '' shader_path; do
-              metal_sources+=("$shader_path")
-            done < <(find src/PlayGlide/Shaders -type f -name '*.metal' -print0)
-            if [[ ${#metal_sources[@]} -gt 0 ]]; then
-              xcrun --sdk macosx metal -std=metal3.1 -mmacosx-version-min=15.0 -O2 \
-                -o "$app/Contents/Resources/default.metallib" "${metal_sources[@]}"
-            fi
+            test -f "$app/Contents/Resources/default.metallib"
           fi
           codesign --force --sign - --options runtime --entitlements config/PlayGlide.entitlements "$app"
           codesign --verify --strict "$app"

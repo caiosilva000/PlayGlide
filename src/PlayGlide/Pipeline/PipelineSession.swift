@@ -1,6 +1,7 @@
 import CoreMedia
 import Dispatch
 import Foundation
+import Synchronization
 
 actor PipelineSession {
     /// Run `PipelineSession` and `FrameProcessor` actors on dedicated `.userInteractive` serial queues
@@ -169,6 +170,7 @@ actor PipelineSession {
         var previousHDR10: Bool?
         var duplicateWork = 0.0
         var lastContentArrival: Double?
+        var preserveAudioAnchorOnNextStartupReset = false
         var hold = PerformanceHold.applies(to: activeSettings) ? PerformanceHold() : nil
         performanceHold = hold
         defer { performanceHold?.stop() }
@@ -208,6 +210,7 @@ actor PipelineSession {
                                 for: next, adaptiveHarmonicRate: adaptiveHarmonicRate,
                                 highRefresh120Hz: allow120HzCapture)
                             duplicateWork = 0
+                            preserveAudioAnchorOnNextStartupReset = CaptureAudioMonitor.smoothSyncEnabled
                             mailbox.flush(
                                 generation, fromSequence: frame.sequence,
                                 preserveAudioAnchor: CaptureAudioMonitor.smoothSyncEnabled)
@@ -284,10 +287,27 @@ actor PipelineSession {
                     if let reason = inputResetReason ?? cadence.resetReason ?? (sceneCut ? .sceneCut : nil) {
                         mailbox.recordHistoryReset(frame, reason: reason, generation: generation)
                         // A scene/cadence reset invalidates interpolation references, not already-ready earlier images.
-                        if cadence.timelineDiscontinuity { mailbox.flush(generation, fromSequence: frame.sequence) }
+                        if cadence.timelineDiscontinuity {
+                            let preserveAnchor =
+                                preserveAudioAnchorOnNextStartupReset
+                                && inputResetReason == nil && cadence.resetReason == .startup
+                            mailbox.flush(
+                                generation, fromSequence: frame.sequence, preserveAudioAnchor: preserveAnchor)
+                        }
                     }
-                    mailbox.noteContent(frame, duplicate: false, generation: generation)
+                    preserveAudioAnchorOnNextStartupReset = false
                     hold?.release()
+                    let contentNoted = Mutex(false)
+                    let noteContentOnce: @Sendable () -> Void = { [mailbox, generation] in
+                        let shouldNote = contentNoted.withLock { noted -> Bool in
+                            guard !noted else { return false }
+                            noted = true
+                            return true
+                        }
+                        if shouldNote {
+                            mailbox.noteContent(frame, duplicate: false, generation: generation)
+                        }
+                    }
                     try await processor.process(
                         frame, resetHistory: resetHistory, contentDuration: interval,
                         schedulingInterval: cadence.schedulingInterval,
@@ -296,7 +316,9 @@ actor PipelineSession {
                     ) {
                         [mailbox] output in
                         mailbox.enqueue(output, countGenerated: true)
+                        noteContentOnce()
                     }
+                    noteContentOnce()
                     let transportInterval = frame.duration.seconds
                     let contentInterval = interval.seconds
                     let schedulingInterval = cadence.schedulingInterval?.seconds

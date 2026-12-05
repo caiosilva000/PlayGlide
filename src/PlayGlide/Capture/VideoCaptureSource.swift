@@ -142,8 +142,8 @@ struct CaptureAudioDeviceDescriptor: Identifiable, Sendable, Equatable {
         return best?.device
     }
 
-    private static func normalizedName(_ name: String) -> String {
-        allTokens(from: name).joined(separator: " ")
+    static func normalizedName(_ name: String) -> String {
+        allTokens(from: name).sorted().joined(separator: " ")
     }
 
     private static func allTokens(from name: String) -> Set<String> {

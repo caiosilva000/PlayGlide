@@ -26,7 +26,7 @@ targets:
         buildPhase: resources
     postBuildScripts:
       - name: Compile Precompiled Metal Library
-        basedOnDependencyAnalysis: false
+        basedOnDependencyAnalysis: true
         inputFiles:
           - $(SRCROOT)/src/PlayGlide/Shaders/FlowShaders.metal
           - $(SRCROOT)/src/PlayGlide/Shaders/HybridShaders.metal
@@ -57,6 +57,7 @@ targets:
         LSMultipleInstancesProhibited: true
         NSCameraUsageDescription: PlayGlide uses video from your selected capture card for local preview and frame interpolation.
         NSMicrophoneUsageDescription: PlayGlide uses audio from your selected capture card for local playback and video sync.
+        NSScreenCaptureUsageDescription: PlayGlide captures your selected application window for local preview and frame interpolation.
         NSHighResolutionCapable: true
     entitlements:
       path: config/PlayGlide.entitlements

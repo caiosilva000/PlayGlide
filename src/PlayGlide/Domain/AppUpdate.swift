@@ -86,21 +86,32 @@ struct AppVersionInfo: Sendable, Equatable {
     let buildNumber: String
     let semanticVersion: SemanticVersion?
 
+    static let semanticVersionInfoKey = "PlayGlideSemanticVersion"
+
     static var current: Self {
-        let info = Bundle.main.infoDictionary
+        from(infoDictionary: Bundle.main.infoDictionary)
+    }
+
+    static func from(infoDictionary info: [String: Any]?) -> Self {
         let marketing = (info?["CFBundleShortVersionString"] as? String)?.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        let semanticRaw = (info?[semanticVersionInfoKey] as? String)?.trimmingCharacters(
             in: .whitespacesAndNewlines)
         let build = (info?["CFBundleVersion"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedMarketing = (marketing?.isEmpty == false ? marketing! : "1.5.1")
         let resolvedBuild = (build?.isEmpty == false ? build! : "1")
+        let parsedSemantic =
+            semanticRaw.flatMap { $0.isEmpty ? nil : SemanticVersion(parsing: $0) }
+            ?? SemanticVersion(parsing: resolvedMarketing)
         return Self(
             marketingVersion: resolvedMarketing,
             buildNumber: resolvedBuild,
-            semanticVersion: SemanticVersion(parsing: resolvedMarketing))
+            semanticVersion: parsedSemantic)
     }
 
     var displayLabel: String {
-        let prefix = marketingVersion.hasPrefix("v") ? marketingVersion : "v\(marketingVersion)"
+        let raw = semanticVersion?.description ?? marketingVersion
+        let prefix = raw.hasPrefix("v") ? raw : "v\(raw)"
         return BuildFeatures.developmentTools ? "\(prefix) (dev)" : prefix
     }
 }
@@ -187,8 +198,15 @@ struct ReleaseUpdateChecker: Sendable {
         guard let raw, let url = URL(string: raw),
             url.scheme?.lowercased() == "https",
             url.host?.lowercased() == "github.com",
-            url.path.hasPrefix("/\(repositoryPath)/releases")
+            url.user == nil, url.password == nil
         else { return nil }
+        let components = url.pathComponents
+        guard !components.contains(".."), !components.contains(".") else { return nil }
+        let normalizedPath = url.standardized.path
+        let releasesPrefix = "/\(repositoryPath)/releases"
+        guard normalizedPath == releasesPrefix || normalizedPath.hasPrefix("\(releasesPrefix)/") else {
+            return nil
+        }
         return url
     }
 

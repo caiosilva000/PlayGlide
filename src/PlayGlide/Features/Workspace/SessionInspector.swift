@@ -125,6 +125,7 @@ struct SessionInspector: View {
                                 )
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel(language.text("刷新设备与格式", "Refresh Devices and Formats"))
                         .help(language.text("刷新设备与格式", "Refresh Devices and Formats"))
                     }
                 }
@@ -320,7 +321,9 @@ struct SessionInspector: View {
                         isOn: Binding(
                             get: { model.draft.upscaling == .metalFXSpatial },
                             set: { model.draft.upscaling = $0 ? .metalFXSpatial : .off }
-                        ))
+                        ),
+                        label: language.text("MetalFX 超分", "MetalFX Upscaling")
+                    )
                 }
                 if model.draft.upscaling != .off {
                     InspectorField(language.text("输出目标", "Target Size")) {
@@ -420,7 +423,7 @@ struct SessionInspector: View {
                     )
                 )
                 .font(.caption)
-                .foregroundStyle(.orange)
+                .foregroundStyle(colorScheme.workspaceWarning)
             }
             if model.draft.audioEnabled {
                 if model.active && model.applied?.audioEnabled == true {
@@ -438,8 +441,14 @@ struct SessionInspector: View {
                             .frame(width: 20)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(
+                        model.audioControls.muted
+                            ? language.text("取消静音", "Unmute Audio")
+                            : language.text("静音", "Mute Audio")
+                    )
                     Slider(value: $model.audioControls.volume, in: 0...1)
                         .disabled(model.audioControls.muted)
+                        .accessibilityLabel(language.text("音频音量", "Audio Volume"))
                     Text("\(Int((model.audioControls.clampedVolume * 100).rounded()))%")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
@@ -548,7 +557,10 @@ struct SessionInspector: View {
                             Text(language.text("快速转镜防撕裂", "Fast-Pan Guard"))
                                 .font(.callout)
                             Spacer()
-                            StudioSwitch(isOn: $model.draft.fastPanGuardEnabled)
+                            StudioSwitch(
+                                isOn: $model.draft.fastPanGuardEnabled,
+                                label: language.text("快速转镜防撕裂", "Fast-Pan Guard")
+                            )
                         }
                         .help(
                             language.text(
@@ -561,7 +573,10 @@ struct SessionInspector: View {
                         Text(language.text("全屏帧率角标", "Fullscreen FPS Badge"))
                             .font(.callout)
                         Spacer()
-                        StudioSwitch(isOn: $model.fullscreenHUDVisible)
+                        StudioSwitch(
+                            isOn: $model.fullscreenHUDVisible,
+                            label: language.text("全屏帧率角标", "Fullscreen FPS Badge")
+                        )
                     }
                     .help(
                         language.text(
@@ -712,7 +727,7 @@ struct SessionInspector: View {
                 } label: {
                     Text(language.text("重试检查", "Retry"))
                         .font(.caption2)
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(colorScheme.workspaceWarning)
                 }
                 .buttonStyle(.plain)
                 .help(message.localized(in: language))

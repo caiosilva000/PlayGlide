@@ -490,6 +490,8 @@ actor FrameProcessor: VideoProcessingStage {
         flowInterpolator = nil
         hybrid = nil
         sourcePool = nil
+        destinationPool = nil
+        readOnlyOutputPool = nil
         let windowHybrid2x = Self.supportsWindowHybrid(
             size: size, settings: settings, windowHybridAllowed: windowHybridAllowed)
         let lowLatencyHybrid2x =
@@ -977,6 +979,7 @@ actor FrameProcessor: VideoProcessingStage {
                 guard !(error is CancellationError), consecutiveTransientVTErrors < 2 else { throw error }
                 consecutiveTransientVTErrors += 1
                 self.plan = nil
+                self.processor?.endSession()
                 self.processor = nil
                 submittedPair = false
                 emitPassthrough(

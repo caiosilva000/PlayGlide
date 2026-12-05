@@ -650,13 +650,20 @@ final class CaptureFrameIngest {
         case .hdr10PQ: frameIsHDR10 = true
         case .automatic: frameIsHDR10 = PixelConverter.isHDR10PQ(buffer)
         }
-        if pool?.size != description.size || pool?.format != description.format {
-            pool = try PixelBufferPool(size: description.size, format: description.format)
+        let directCopy = mode == .automatic && description.canCopyDirectly(hdr10PQ: frameIsHDR10)
+        // Core Image fallback must target a CI-renderable destination format (420v or 32BGRA)
+        // rather than trying to render into non-renderable source formats like 2vuy/yuvs.
+        let targetFormat: OSType =
+            directCopy
+            ? description.format
+            : (description.format == kCVPixelFormatType_32BGRA
+                ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
+        if pool?.size != description.size || pool?.format != targetFormat {
+            pool = try PixelBufferPool(size: description.size, format: targetFormat)
             lastOutput = nil
         }
         guard let pool else { throw PipelineError(AppText("无法分配采集缓冲", "Could not allocate a capture buffer.")) }
         let changed: CaptureSurfaceDescription?
-        let directCopy = mode == .automatic && description.canCopyDirectly(hdr10PQ: frameIsHDR10)
         if directCopy {
             let signature = deduplicatesIdenticalBuffers ? ContentDetector.sampleRaw(buffer) : nil
             if deduplicatesIdenticalBuffers, let previous = lastOutput,
@@ -801,6 +808,10 @@ final class ContentDetector {
             CVPixelBufferGetWidth(currentBuffer) == CVPixelBufferGetWidth(previousBuffer),
             CVPixelBufferGetHeight(currentBuffer) == CVPixelBufferGetHeight(previousBuffer)
         else { return false }
+        let pixelFormat = CVPixelBufferGetPixelFormatType(currentBuffer)
+        let isTenBitPlanar =
+            pixelFormat == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+            || pixelFormat == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
         let planes = planar ? CVPixelBufferGetPlaneCount(currentBuffer) : 1
         guard !planar || planes == CVPixelBufferGetPlaneCount(previousBuffer) else { return false }
         let tolerance = SIMD16<UInt8>(repeating: UInt8(PictureSignature.duplicateByteTolerance))
@@ -831,7 +842,9 @@ final class ContentDetector {
                 planar
                 ? CVPixelBufferGetWidthOfPlane(previousBuffer, plane) : CVPixelBufferGetWidth(previousBuffer)
             guard height == oldHeight, planeWidth == oldPlaneWidth else { return false }
-            let width = planar ? planeWidth * (plane == 0 ? 1 : 2) : planeWidth * 4
+            let bytesPerUnit =
+                planar ? (plane == 0 ? (isTenBitPlanar ? 2 : 1) : (isTenBitPlanar ? 4 : 2)) : 4
+            let width = planeWidth * bytesPerUnit
             guard row >= width, oldRow >= width,
                 let base = planar
                     ? CVPixelBufferGetBaseAddressOfPlane(currentBuffer, plane)

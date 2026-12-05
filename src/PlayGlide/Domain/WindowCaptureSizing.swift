@@ -25,8 +25,8 @@ struct WindowCaptureSizing {
                 1, 3840 / Double(native.width), 3840 / Double(native.height),
                 (Double(InputPreset.uhd4K.size.pixels) / pixels).squareRoot())
             return VideoSize(
-                width: max(2, Int(Double(native.width) * scale / 2) * 2),
-                height: max(2, Int(Double(native.height) * scale / 2) * 2))
+                width: max(64, Int(Double(native.width) * scale / 2) * 2),
+                height: max(64, Int(Double(native.height) * scale / 2) * 2))
         }
         let destination = preview ?? fallback
         let maximum =
@@ -34,11 +34,11 @@ struct WindowCaptureSizing {
             ? VideoSize(width: 3840, height: 2160) : VideoSize(width: 2160, height: 3840)
         let scale = min(
             1, Double(maximum.width) / Double(native.width), Double(maximum.height) / Double(native.height),
-            Double(max(2, destination.width)) / Double(native.width),
-            Double(max(2, destination.height)) / Double(native.height))
+            Double(max(64, destination.width)) / Double(native.width),
+            Double(max(64, destination.height)) / Double(native.height))
         return VideoSize(
-            width: max(2, Int(Double(native.width) * scale / 2) * 2),
-            height: max(2, Int(Double(native.height) * scale / 2) * 2))
+            width: max(64, Int(Double(native.width) * scale / 2) * 2),
+            height: max(64, Int(Double(native.height) * scale / 2) * 2))
     }
 }
 

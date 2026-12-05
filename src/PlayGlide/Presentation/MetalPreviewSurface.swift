@@ -1410,7 +1410,7 @@ struct MetalPreviewSurface: NSViewRepresentable {
     var roundedCorners = false
     var hdr10Active = false
     var hdrDisplayStyle: HDRDisplayStyle = .defaultStyle
-    var onPointerMove: (@MainActor (Bool) -> Void)?
+    var onPointerMove: (@MainActor (Bool, Bool) -> Void)?
     var onDisplayIDChange: (@MainActor (Int?) -> Void)?
     var onDisplayEDRHeadroomChange: (@MainActor (Double) -> Void)?
     func makeCoordinator() -> PreviewCoordinator { PreviewCoordinator(mailbox: mailbox) }
@@ -1761,7 +1761,7 @@ final class MetalPreviewView: NSView {
     var onScreenChange: (@MainActor (Float) -> Void)?
     var onDisplayEDRChange: (@MainActor (CGFloat, CGFloat) -> Void)?
     var onDisplayIDChange: (@MainActor (Int?) -> Void)?
-    var onPointerMove: (@MainActor (Bool) -> Void)?
+    var onPointerMove: (@MainActor (Bool, Bool) -> Void)?
     var displayID: Int? {
         (window?.screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.intValue
     }
@@ -1886,19 +1886,21 @@ final class MetalPreviewView: NSView {
         guard immersive else { return }
         let location = event.locationInWindow
         if let last = lastPointerLocation, hypot(location.x - last.x, location.y - last.y) < 3.0 {
+            // macOS unhides the cursor on any micro-movement; reschedule auto-hide without flashing chrome.
+            onPointerMove?(false, false)
             return
         }
         lastPointerLocation = location
         let localPoint = convert(location, from: nil)
         let nearTopChrome = localPoint.y >= bounds.height - 88
-        onPointerMove?(nearTopChrome)
+        onPointerMove?(nearTopChrome, true)
     }
     override func mouseDown(with event: NSEvent) {
         super.mouseDown(with: event)
         guard immersive else { return }
         let localPoint = convert(event.locationInWindow, from: nil)
         let nearTopChrome = localPoint.y >= bounds.height - 88
-        onPointerMove?(nearTopChrome)
+        onPointerMove?(nearTopChrome, true)
     }
     override func layout() {
         super.layout()

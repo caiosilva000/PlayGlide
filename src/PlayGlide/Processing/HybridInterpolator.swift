@@ -548,12 +548,12 @@ final class HybridInterpolator {
     ) throws {
         let clampedMultiplier = (multiplier == 3 || multiplier == 4) ? multiplier : 2
         let motionEnabled = enablesMotionEstimation ?? detailMode.usesMotion
+        let format = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         guard let low = requested ?? Self.lowSize(for: size),
             let configuration = VTLowLatencyFrameInterpolationConfiguration(
                 frameWidth: low.width, frameHeight: low.height,
                 numberOfInterpolatedFrames: clampedMultiplier > 2 ? 2 : 1),
-            let format = configuration.supportedPixelFormats.first,
-            format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            configuration.supportedPixelFormats.contains(format)
         else {
             throw PipelineError(
                 AppText(
@@ -657,7 +657,7 @@ final class HybridInterpolator {
                 frameWidth: Self.adaptiveFlowScaleSize.width,
                 frameHeight: Self.adaptiveFlowScaleSize.height,
                 numberOfInterpolatedFrames: 1),
-            fastConfig.supportedPixelFormats.first == format,
+            fastConfig.supportedPixelFormats.contains(format),
             let auxSourcePool = try? PixelBufferPool(
                 size: Self.adaptiveFlowScaleSize, format: format,
                 requirements: fastConfig.sourcePixelBufferAttributes),

@@ -165,11 +165,12 @@ final class WorkspaceModel {
     @ObservationIgnored private var preferredFormatByDeviceID: [String: String] = [:]
     @ObservationIgnored private var sessionStartedAt: Double = 0
     @ObservationIgnored nonisolated(unsafe) private var audioOutputObserver: (any NSObjectProtocol)?
+    @ObservationIgnored nonisolated(unsafe) private var idleAudioOutputObserver: CoreAudioOutputObserver?
     @ObservationIgnored private var session: PipelineSession?
-    @ObservationIgnored private var runTask: Task<Void, Never>?
-    @ObservationIgnored private var pollTask: Task<Void, Never>?
-    @ObservationIgnored private var hideControlsTask: Task<Void, Never>?
-    @ObservationIgnored private var hotApplyTask: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) private var runTask: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) private var pollTask: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) private var hideControlsTask: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) private var hotApplyTask: Task<Void, Never>?
     @ObservationIgnored private var hudPollTick = 0
     @ObservationIgnored private var generation = UUID()
     @ObservationIgnored private var pressureMonitor = PipelinePressureMonitor()
@@ -232,9 +233,18 @@ final class WorkspaceModel {
                 await self?.refreshAudioOutputDevices()
             }
         }
+        if defaults === UserDefaults.standard {
+            let observer = CoreAudioOutputObserver { _ in }
+            observer.start(observingDeviceID: nil)
+            idleAudioOutputObserver = observer
+        }
     }
 
     deinit {
+        pollTask?.cancel()
+        hideControlsTask?.cancel()
+        hotApplyTask?.cancel()
+        idleAudioOutputObserver?.stop()
         if let audioOutputObserver {
             NotificationCenter.default.removeObserver(audioOutputObserver)
         }
@@ -336,6 +346,15 @@ final class WorkspaceModel {
 
     var isColorModeMismatchWarning: Bool {
         signalWarning == CaptureSampleGate.hdrWarning || signalWarning == CaptureSampleGate.sdrInHDRWarning
+    }
+
+    var permissionErrorPane: PrivacySettingsPane? {
+        guard let message = errorMessage else { return nil }
+        return PrivacySettingsPane.match(errorMessage: message)
+    }
+
+    func openPrivacySettings(for pane: PrivacySettingsPane) {
+        NSWorkspace.shared.open(pane.settingsURL)
     }
 
     func switchColorModeToAutomatic() {
@@ -753,8 +772,8 @@ final class WorkspaceModel {
             pollTask = Task { [weak self] in
                 while !Task.isCancelled {
                     try? await Task.sleep(for: .milliseconds(500))
-                    guard !Task.isCancelled else { return }
-                    self?.poll(token)
+                    guard !Task.isCancelled, let self else { break }
+                    self.poll(token)
                 }
             }
             runTask = Task { [weak self] in
@@ -815,6 +834,7 @@ final class WorkspaceModel {
                 self.pollTask = nil
                 self.session = nil
                 self.runTask = nil
+                self.applied = nil
                 self.endActivity()
                 self.waitingForInput = false
                 self.state = .idle
@@ -823,6 +843,7 @@ final class WorkspaceModel {
             }
         } catch {
             mailbox.finish(token)
+            applied = nil
             endActivity()
             waitingForInput = false
             state = .idle
@@ -902,20 +923,27 @@ final class WorkspaceModel {
         guard active, !stopRequested else { return }
         updateUpscalingTarget()
         guard configurationChanged else { return }
-        if canHotApplyConfiguration, let session {
+        let targetDraft = draft
+        let targetSession = session
+        let targetToken = generation
+        if canHotApplyConfiguration, let targetSession {
             if let inputSize = statistics.inputSize {
                 do {
-                    _ = try ProcessingPlan.make(size: inputSize, settings: draft)
+                    _ = try ProcessingPlan.make(size: inputSize, settings: targetDraft)
                 } catch {
                     errorMessage = AppText(error: error)
                     return
                 }
             }
-            if await session.reconfigure(to: draft) {
+            if await targetSession.reconfigure(to: targetDraft) {
+                guard active, !stopRequested, generation == targetToken, session === targetSession else { return }
                 errorMessage = nil
-                applied = draft
+                applied = targetDraft
                 syncSystemHDRMode()
                 refreshStatistics()
+                if configurationChanged {
+                    scheduleHotApplyIfPossible()
+                }
                 return
             }
         }
@@ -1102,6 +1130,11 @@ final class WorkspaceModel {
         if !fullscreenControlsVisible { fullscreenControlsVisible = true }
         scheduleFullscreenIdleHide()
     }
+    func noteFullscreenPointerMicroMove() {
+        guard immersive, isApplicationActive() else { return }
+        setCursorHidden(false)
+        scheduleFullscreenIdleHide()
+    }
     func setFullscreenChromeHovering(_ hovering: Bool) {
         let effective = hovering && immersive && fullscreenControlsVisible
         guard fullscreenChromeHovering != effective else { return }
@@ -1174,6 +1207,42 @@ final class WorkspaceModel {
     func toggleFullScreen() {
         let window = NSApp.keyWindow ?? NSApp.mainWindow ?? NSApp.windows.first(where: { $0.isVisible })
         window?.toggleFullScreen(nil)
+    }
+}
+
+enum PrivacySettingsPane: String, Equatable, Sendable {
+    case camera
+    case microphone
+    case screenRecording
+
+    var settingsURL: URL {
+        switch self {
+        case .camera:
+            URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera")!
+        case .microphone:
+            URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")!
+        case .screenRecording:
+            URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!
+        }
+    }
+
+    static func match(errorMessage: AppText) -> Self? {
+        let english = errorMessage.english.lowercased()
+        let chinese = errorMessage.chinese
+        if english.contains("privacy & security → camera") || chinese.contains("相机权限") {
+            return .camera
+        }
+        if english.contains("privacy & security → microphone") || chinese.contains("音频权限")
+            || chinese.contains("麦克风")
+        {
+            return .microphone
+        }
+        if english.contains("screen capture") || english.contains("screen recording")
+            || chinese.contains("窗口采集") || chinese.contains("屏幕录制")
+        {
+            return .screenRecording
+        }
+        return nil
     }
 }
 

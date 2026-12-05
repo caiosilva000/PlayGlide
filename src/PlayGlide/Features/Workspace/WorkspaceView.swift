@@ -65,7 +65,11 @@ struct WorkspaceView: View {
         }
         .toolbarVisibility(model.immersive ? .hidden : .visible, for: .windowToolbar)
         .onExitCommand {
-            if model.previewExpanded { model.previewExpanded = false }
+            if model.immersive {
+                model.toggleFullScreen()
+            } else if model.previewExpanded {
+                model.previewExpanded = false
+            }
         }
         .task { await model.refreshDevices() }
         .onReceive(NotificationCenter.default.publisher(for: AVCaptureDevice.wasConnectedNotification)) { _ in
@@ -141,6 +145,12 @@ struct WorkspaceView: View {
                             .foregroundStyle(model.originalComparison ? colorScheme.workspaceAccent : Color.primary)
                     }
                     .disabled(!model.active || !model.hasOutput)
+                    .accessibilityLabel(
+                        language.text(
+                            "分屏对照原画与处理后画面",
+                            "Compare Original and Processed"
+                        )
+                    )
                     .help(
                         language.text(
                             "左右分屏对照原画与处理后画面",
@@ -153,6 +163,7 @@ struct WorkspaceView: View {
                         Image(systemName: "arrow.up.left.and.arrow.down.right")
                     }
                     .keyboardShortcut("f", modifiers: [.command, .control])
+                    .accessibilityLabel(language.text("全屏预览", "Enter Fullscreen"))
                     .help(language.text("全屏预览（⌃⌘F）", "Enter Fullscreen (⌃⌘F)"))
                 }
             }
@@ -178,6 +189,7 @@ struct WorkspaceView: View {
                         }
                     }
                     .menuIndicator(.hidden)
+                    .accessibilityLabel(language.text("切换界面语言", "Switch Interface Language"))
                     .help(language.text("切换界面语言", "Switch Interface Language"))
                 }
             }
@@ -197,6 +209,11 @@ struct WorkspaceView: View {
                         Image(systemName: "sidebar.right")
                             .foregroundStyle(model.inspectorVisible ? colorScheme.workspaceAccent : Color.primary)
                     }
+                    .accessibilityLabel(
+                        model.inspectorVisible
+                            ? language.text("收起设置栏", "Hide Inspector")
+                            : language.text("展开设置栏", "Show Inspector")
+                    )
                     .help(
                         model.inspectorVisible
                             ? language.text("收起设置栏（⌥⌘I）", "Hide Inspector (⌥⌘I)")
@@ -252,29 +269,10 @@ struct WorkspaceView: View {
 
     private var videoStage: some View {
         VStack(spacing: 10) {
-            ZStack(alignment: .top) {
-                Color.clear
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .frame(minHeight: 320)
-                    .anchorPreference(key: PreviewBoundsKey.self, value: .bounds) { $0 }
-
-                if let message = model.errorMessage {
-                    floatingBanner(
-                        text: message.localized(in: language),
-                        icon: "exclamationmark.triangle.fill",
-                        dismiss: { model.errorMessage = nil })
-                } else if let warning = model.signalWarning {
-                    floatingBanner(
-                        text: warning.localized(in: language),
-                        icon: "antenna.radiowaves.left.and.right.slash",
-                        actionTitle: model.isColorModeMismatchWarning
-                            ? language.text("切换为自动", "Switch to Auto") : nil,
-                        action: model.isColorModeMismatchWarning ? { model.switchColorModeToAutomatic() } : nil,
-                        dismiss: nil)
-                } else if let update = model.visibleAvailableUpdate {
-                    updateBanner(for: update)
-                }
-            }
+            Color.clear
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .frame(minHeight: 320)
+                .anchorPreference(key: PreviewBoundsKey.self, value: .bounds) { $0 }
 
             if model.active && model.hasOutput {
                 liveBottomStrip
@@ -283,82 +281,6 @@ struct WorkspaceView: View {
         .padding(.horizontal, 12)
         .padding(.top, 10)
         .padding(.bottom, 12)
-    }
-
-    private func floatingBanner(
-        text: String, icon: String, actionTitle: String? = nil, action: (() -> Void)? = nil,
-        dismiss: (() -> Void)?
-    ) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: icon)
-                .foregroundStyle(.orange)
-            Text(text)
-                .font(.callout)
-                .foregroundStyle(.primary)
-                .lineLimit(2)
-                .textSelection(.enabled)
-            if let actionTitle, let action {
-                Button(actionTitle, action: action)
-                    .buttonStyle(.borderedProminent)
-                    .tint(colorScheme.workspaceAccent)
-                    .controlSize(.small)
-            }
-            if let dismiss {
-                Button {
-                    dismiss()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 9)
-        .background(.ultraThinMaterial, in: Capsule())
-        .overlay(Capsule().strokeBorder(Color.orange.opacity(0.4), lineWidth: 1))
-        .shadow(color: .black.opacity(0.35), radius: 12, y: 4)
-        .padding(.top, 14)
-        .padding(.horizontal, 20)
-    }
-
-    private func updateBanner(for update: AvailableReleaseUpdate) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: "arrow.down.circle.fill")
-                .foregroundStyle(colorScheme.workspaceAccent)
-            Text(
-                language.text(
-                    "发现新版本 \(update.tagName)（当前 \(model.appVersion.displayLabel)）",
-                    "Update available: \(update.tagName) (current \(model.appVersion.displayLabel))"
-                )
-            )
-            .font(.callout.weight(.medium))
-            .foregroundStyle(.primary)
-            .lineLimit(1)
-            Button(language.text("前往下载", "Download")) {
-                model.openUpdateDownloadPage()
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(colorScheme.workspaceAccent)
-            .controlSize(.small)
-            Button {
-                model.dismissAvailableUpdate()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-            }
-            .buttonStyle(.plain)
-            .help(language.text("忽略此版本提示", "Dismiss this update"))
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .background(.ultraThinMaterial, in: Capsule())
-        .overlay(Capsule().strokeBorder(colorScheme.workspaceAccent.opacity(0.4), lineWidth: 1))
-        .shadow(color: .black.opacity(0.3), radius: 10, y: 4)
-        .padding(.top, 14)
-        .padding(.horizontal, 20)
     }
 
     private var liveBottomStrip: some View {
@@ -370,7 +292,7 @@ struct WorkspaceView: View {
                 if model.displaySupportsActiveEDR {
                     stripChip("HDR10", tint: colorScheme.workspaceAccent)
                 } else {
-                    stripChip(language.text("HDR10 → SDR", "HDR10 → SDR"), tint: .orange)
+                    stripChip(language.text("HDR10 → SDR", "HDR10 → SDR"), tint: colorScheme.workspaceWarning)
                         .help(
                             language.text(
                                 "显示器当前未开启系统 HDR，已自动映射为 SDR 显示",
@@ -422,6 +344,7 @@ struct WorkspaceView: View {
                     .overlay(Capsule().strokeBorder(Color.primary.opacity(0.07), lineWidth: 1))
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(language.text("窗口内最大化画面", "Expand Preview in Window"))
             .help(language.text("窗口内最大化画面（双击画面 / ⇧⌘M）", "Expand preview in window (Double-click / ⇧⌘M)"))
         }
         .padding(.horizontal, 2)
@@ -490,7 +413,7 @@ private struct LiveTelemetryStripMetrics: View {
                             Text(language.text("延迟", "Latency"))
                                 .foregroundStyle(.secondary)
                             Text(String(format: "%.0f", p50))
-                                .foregroundStyle(p50 > 90 ? Color.orange : Color.primary)
+                                .foregroundStyle(p50 > 90 ? colorScheme.workspaceWarning : Color.primary)
                             Text("ms")
                                 .foregroundStyle(.secondary)
                         }
@@ -509,7 +432,7 @@ private struct LiveTelemetryStripMetrics: View {
                             Text(language.text("音画", "Sync"))
                                 .foregroundStyle(.secondary)
                             Text(String(format: "%+.0f", syncMs))
-                                .foregroundStyle(tightSync ? Color.primary : Color.orange)
+                                .foregroundStyle(tightSync ? Color.primary : colorScheme.workspaceWarning)
                             Text("ms")
                                 .foregroundStyle(.secondary)
                         }
@@ -534,7 +457,7 @@ private struct LiveTelemetryStripMetrics: View {
                     systemImage: "exclamationmark.circle.fill"
                 )
                 .font(.caption)
-                .foregroundStyle(colorScheme == .light ? Color(red: 0.56, green: 0.27, blue: 0) : .orange)
+                .foregroundStyle(colorScheme.workspaceWarning)
                 .lineLimit(1)
             }
         }
@@ -643,7 +566,9 @@ private struct PreviewPanel: View {
                     nil
                 )
             }
-            let deviceName = model.devices.first(where: { $0.id == model.draft.deviceID })?.name ?? "Capture Card"
+            let deviceName =
+                model.devices.first(where: { $0.id == model.draft.deviceID })?.name
+                ?? language.text("采集卡", "Capture Card")
             let formatSummary = model.selectedFormat?.title.localized(in: language) ?? ""
             return (
                 "gamecontroller.fill",
@@ -674,8 +599,12 @@ private struct PreviewPanel: View {
                 roundedCorners: !model.previewOnly,
                 hdr10Active: model.effectiveHDR10Active,
                 hdrDisplayStyle: model.draft.hdrDisplayStyle,
-                onPointerMove: { nearTopChrome in
-                    model.revealFullscreenControls(pointerNearTopChrome: nearTopChrome)
+                onPointerMove: { nearTopChrome, revealsChrome in
+                    if revealsChrome {
+                        model.revealFullscreenControls(pointerNearTopChrome: nearTopChrome)
+                    } else {
+                        model.noteFullscreenPointerMicroMove()
+                    }
                 },
                 onDisplayIDChange: { model.setPreviewDisplayID($0) },
                 onDisplayEDRHeadroomChange: { model.setDisplayEDRHeadroom($0) }
@@ -726,8 +655,31 @@ private struct PreviewPanel: View {
             if model.immersive { model.toggleFullScreen() } else { model.togglePreviewExpansion() }
         }
         .overlay(alignment: .top) {
-            if model.previewOnly, let error = model.errorMessage {
-                fullscreenErrorBanner(error.localized(in: language))
+            if model.previewOnly {
+                if let error = model.errorMessage {
+                    fullscreenErrorBanner(
+                        error.localized(in: language),
+                        settingsPane: model.permissionErrorPane)
+                }
+            } else if let message = model.errorMessage {
+                let settingsPane = model.permissionErrorPane
+                windowedFloatingBanner(
+                    text: message.localized(in: language),
+                    icon: "exclamationmark.triangle.fill",
+                    actionTitle: settingsPane != nil
+                        ? language.text("打开系统设置", "Open System Settings") : nil,
+                    action: settingsPane.map { pane in { model.openPrivacySettings(for: pane) } },
+                    dismiss: { model.errorMessage = nil })
+            } else if let warning = model.signalWarning {
+                windowedFloatingBanner(
+                    text: warning.localized(in: language),
+                    icon: "antenna.radiowaves.left.and.right.slash",
+                    actionTitle: model.isColorModeMismatchWarning
+                        ? language.text("切换为自动", "Switch to Auto") : nil,
+                    action: model.isColorModeMismatchWarning ? { model.switchColorModeToAutomatic() } : nil,
+                    dismiss: nil)
+            } else if let update = model.visibleAvailableUpdate {
+                windowedUpdateBanner(for: update)
             }
         }
         .overlay(alignment: .topLeading) {
@@ -842,7 +794,85 @@ private struct PreviewPanel: View {
             language: language)
     }
 
-    private func fullscreenErrorBanner(_ text: String) -> some View {
+    private func windowedFloatingBanner(
+        text: String, icon: String, actionTitle: String? = nil, action: (() -> Void)? = nil,
+        dismiss: (() -> Void)?
+    ) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: icon)
+                .foregroundStyle(colorScheme.workspaceWarning)
+            Text(text)
+                .font(.callout)
+                .foregroundStyle(.primary)
+                .lineLimit(2)
+                .textSelection(.enabled)
+            if let actionTitle, let action {
+                Button(actionTitle, action: action)
+                    .buttonStyle(.borderedProminent)
+                    .tint(colorScheme.workspaceAccent)
+                    .controlSize(.small)
+            }
+            if let dismiss {
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(language.text("关闭提示", "Dismiss Banner"))
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().strokeBorder(colorScheme.workspaceWarning.opacity(0.45), lineWidth: 1))
+        .shadow(color: .black.opacity(0.35), radius: 12, y: 4)
+        .padding(.top, 14)
+        .padding(.horizontal, 20)
+    }
+
+    private func windowedUpdateBanner(for update: AvailableReleaseUpdate) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "arrow.down.circle.fill")
+                .foregroundStyle(colorScheme.workspaceAccent)
+            Text(
+                language.text(
+                    "发现新版本 \(update.tagName)（当前 \(model.appVersion.displayLabel)）",
+                    "Update available: \(update.tagName) (current \(model.appVersion.displayLabel))"
+                )
+            )
+            .font(.callout.weight(.medium))
+            .foregroundStyle(.primary)
+            .lineLimit(1)
+            Button(language.text("前往下载", "Download")) {
+                model.openUpdateDownloadPage()
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(colorScheme.workspaceAccent)
+            .controlSize(.small)
+            Button {
+                model.dismissAvailableUpdate()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(language.text("忽略此版本提示", "Dismiss Update"))
+            .help(language.text("忽略此版本提示", "Dismiss this update"))
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().strokeBorder(colorScheme.workspaceAccent.opacity(0.4), lineWidth: 1))
+        .shadow(color: .black.opacity(0.3), radius: 10, y: 4)
+        .padding(.top, 14)
+        .padding(.horizontal, 20)
+    }
+
+    private func fullscreenErrorBanner(_ text: String, settingsPane: PrivacySettingsPane?) -> some View {
         HStack(spacing: 10) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundStyle(.orange)
@@ -850,6 +880,14 @@ private struct PreviewPanel: View {
                 .font(.callout)
                 .foregroundStyle(.white)
                 .lineLimit(2)
+            if let settingsPane {
+                Button(language.text("打开系统设置", "Open System Settings")) {
+                    model.openPrivacySettings(for: settingsPane)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.mint)
+                .controlSize(.small)
+            }
             Button {
                 model.errorMessage = nil
             } label: {
@@ -858,6 +896,7 @@ private struct PreviewPanel: View {
                     .foregroundStyle(.white.opacity(0.75))
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(language.text("关闭错误提示", "Dismiss Error"))
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 9)
@@ -959,6 +998,11 @@ private struct PreviewPanel: View {
 extension ColorScheme {
     var workspaceAccent: Color {
         self == .light ? Color(red: 0.01, green: 0.4, blue: 0.34) : .mint
+    }
+
+    /// High-contrast warning tint meeting W3C WCAG 2.1 AA (>= 4.5:1) on light studio surfaces.
+    var workspaceWarning: Color {
+        self == .light ? Color(red: 0.65, green: 0.31, blue: 0.0) : .orange
     }
 }
 

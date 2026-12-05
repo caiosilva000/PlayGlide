@@ -333,7 +333,6 @@
 /* Begin PBXShellScriptBuildPhase section */
 		3281DF2038C5BB2F2407704C /* Compile Precompiled Metal Library */ = {
 			isa = PBXShellScriptBuildPhase;
-			alwaysOutOfDate = 1;
 			buildActionMask = 2147483647;
 			files = (
 			);

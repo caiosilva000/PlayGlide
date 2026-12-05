@@ -597,6 +597,7 @@ final class FrameMailbox: Sendable {
         var previousCapturePTS: CMTime?
         var minimumSourceSequence: Int64 = 0
         var duplicateInputTime: Double = 0
+        var pendingContentGraceUntil: Double = 0
         var latestContentSequence: Int64?
         var lastPresentationTime: Double?
         var needsScanoutDrain = false
@@ -622,6 +623,7 @@ final class FrameMailbox: Sendable {
             }
             minimumSourceSequence = fromSequence
             duplicateInputTime = 0
+            pendingContentGraceUntil = 0
             latestContentSequence = nil
             lastPresentationTime = nil
             needsScanoutDrain = false
@@ -833,19 +835,36 @@ final class FrameMailbox: Sendable {
     func noteContent(_ frame: VideoFrame, duplicate: Bool, generation: UUID) {
         state.withLock {
             guard $0.accepting, $0.generation == generation, frame.sequence >= $0.minimumSourceSequence else { return }
-            $0.duplicateInputTime = duplicate ? frame.arrivalTime : 0
-            if !duplicate { $0.latestContentSequence = frame.sequence }
+            if duplicate {
+                $0.duplicateInputTime = frame.arrivalTime
+            } else {
+                // When resuming motion after a static duplicate hold (> 1 s), preserve the existing audio
+                // anchor across the processing + presentation latency window (up to 250 ms) until the new
+                // moving frame actually hits the display and refreshes `audioAnchor`.
+                if let anchor = $0.audioAnchor,
+                    ($0.latestContentSequence ?? anchor.sequence) <= anchor.sequence,
+                    $0.duplicateInputTime > 0,
+                    frame.arrivalTime.isFinite,
+                    frame.arrivalTime - $0.duplicateInputTime <= 0.25
+                {
+                    $0.pendingContentGraceUntil = max($0.pendingContentGraceUntil, frame.arrivalTime + 0.25)
+                }
+                $0.duplicateInputTime = 0
+                $0.latestContentSequence = frame.sequence
+            }
         }
     }
     func audioReference(_ generation: UUID, now: Double, maxAnchorAge: Double = 0.25) -> AudioVideoAnchor? {
         state.withLock {
             guard $0.accepting, $0.generation == generation, let anchor = $0.audioAnchor,
                 now.isFinite, anchor.value.hostTime - now <= AudioSyncController.futureAnchorTolerance,
-                now - $0.statistics.lastInputTime <= 0.25,
-                now - anchor.value.hostTime <= maxAnchorAge
-                    || (($0.latestContentSequence ?? anchor.sequence) <= anchor.sequence
-                        && $0.duplicateInputTime > 0 && now - $0.duplicateInputTime <= 0.25)
+                now - $0.statistics.lastInputTime <= 0.25
             else { return nil }
+            let heldStatic =
+                ($0.latestContentSequence ?? anchor.sequence) <= anchor.sequence
+                && $0.duplicateInputTime > 0 && now - $0.duplicateInputTime <= 0.25
+            let resumingFromStatic = $0.pendingContentGraceUntil > 0 && now <= $0.pendingContentGraceUntil
+            guard now - anchor.value.hostTime <= maxAnchorAge || heldStatic || resumingFromStatic else { return nil }
             return anchor.value
         }
     }
@@ -1024,7 +1043,9 @@ final class FrameMailbox: Sendable {
                 }
             }
             $0.statistics.presentationDropped += removed.count
-            $0.frames[frame.id] = scheduled
+            if !removed.contains(frame.id) {
+                $0.frames[frame.id] = scheduled
+            }
             if let timing = scheduled.opticalFlowTiming { $0.statistics.opticalFlowLatencies.record(timing) }
             $0.trace?.append(FrameTraceEvent(.ready, at: frame.readyTime, frame: scheduled))
             $0.statistics.queueDepth = $0.frames.count
@@ -1338,6 +1359,7 @@ final class FrameMailbox: Sendable {
                             time: metadata.presentationTime, hostTime: time, revision: $0.audioTimelineRevision),
                         metadata.sequence
                     )
+                    $0.pendingContentGraceUntil = 0
                 }
                 // Original content frames have an unambiguous callback entry time.
                 // A generated midpoint depends on two inputs and is deliberately excluded.
