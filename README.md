@@ -114,12 +114,12 @@ Play in a window, expanded viewport, or unobstructed fullscreen with **2× real-
 | :--- | :--- |
 | **Signal Source** | **Capture Card** (USB HDMI UVC, including 120 Hz uncompressed modes) or **Window** (native `ScreenCaptureKit` window picker with live window switching) |
 | **Content Cadence** | **Detect Repeated Frames** (auto-deduplicates 30-over-60 / 29.97-over-59.94 and passes native 60/120 fps through) or **Keep All Input Frames** |
-| **Interpolation** | **Off (Passthrough)**, **2× (30 → 60 / 60 → 120)** with **High Detail (1080p Engine)** and **Low Latency (720p Engine)** tiers, or **3× (40 → 120)** on 120 Hz inputs |
+| **Interpolation** | **Off (Passthrough)**, **2× (30 → 60 / 60 → 120)** with **High Detail (1080p Engine)** and **Low Latency (720p Engine)** tiers, **3× (40 → 120)** on 120 Hz inputs, and optional **Fast-Pan Guard** for extreme camera swings |
 | **Presentation & Power** | **Low Latency** / **Steady Playback** scheduling and **Low Latency (Performance Hold)** / **Power Saving** response preference |
 | **Color & HDR10** | **Auto (SDR / HDR10)** (default), **SDR · Rec.709**, or **HDR10 · BT.2020 PQ**; **Enhanced Contrast** or **Reference (BT.2100 PQ)** tone style; display HDR automation (**Fullscreen**, **During Capture**, or **Manual**) |
 | **Upscaling** | **Off (Source Resolution)** or **MetalFX Spatial** (`2×`, `2560 × 1440`, or `3840 × 2160` up to 4K) |
-| **Capture Audio** | Companion HDMI input auto-match, event-driven CoreAudio output routing & live default-device tracking, volume & mute, and live **Sync Offset** (`-40 ms` to `+150 ms`) |
-| **Live Status & Updates** | In-window live bottom strip (resolution, input → output FPS, p50 latency, HDR10/EDR status, audio sync offset), optional fullscreen HUD (`⌥ ⌘ S`), and non-intrusive GitHub Release update checks |
+| **Capture Audio** | Companion HDMI input auto-match, glitch-free live parameter switching, event-driven CoreAudio output routing & live default-device tracking, volume & mute, and live **Sync Offset** (`-40 ms` to `+150 ms`) |
+| **Live Status & Updates** | In-window live bottom strip (resolution, input → output FPS, p50 latency, HDR10/EDR status, audio sync offset), optional fullscreen HUD (`⌥ ⌘ S`), and automatic GitHub Release update checks |
 
 ---
 

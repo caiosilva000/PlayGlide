@@ -114,12 +114,12 @@
 | :--- | :--- |
 | **信号ソース** | **Capture Card**（USB HDMI UVC、非圧縮 120 Hz 対応）または **Window**（ネイティブ `ScreenCaptureKit` ウィンドウ選択・ライブ切替対応） |
 | **コンテンツケイデンス** | **Detect Repeated Frames**（30-over-60 / 29.97-over-59.94 を自動重複除去し、ネイティブ 60/120 fps はパススルー）または **Keep All Input Frames** |
-| **フレーム補間** | **Off (Passthrough)**、**2× (30 → 60 / 60 → 120)**（**High Detail 1080p** / **Low Latency 720p** の 2 段階）、および 120 Hz 入力での **3× (40 → 120)** |
+| **フレーム補間** | **Off (Passthrough)**、**2× (30 → 60 / 60 → 120)**（**High Detail 1080p** / **Low Latency 720p** の 2 段階）、120 Hz 入力での **3× (40 → 120)**、および激しいカメラ回転向けのオプション **Fast-Pan Guard** |
 | **表示・省電力モード** | **Low Latency** / **Steady Playback** スケジューリング、および **Low Latency (Performance Hold)** / **Power Saving** 応答設定 |
 | **カラー &amp; HDR10** | **Auto (SDR / HDR10)**（デフォルト）、**SDR · Rec.709**、**HDR10 · BT.2020 PQ**；トーンスタイルは **Enhanced Contrast** / **Reference (BT.2100 PQ)**；ディスプレイ HDR 自動制御（**Fullscreen** / **During Capture** / **Manual**） |
 | **アップスケーリング** | **Off (Source Resolution)** または **MetalFX Spatial**（`2×`、`2560 × 1440`、`3840 × 2160`、最大 4K） |
-| **キャプチャ音声** | 付属 HDMI 音声の自動マッチ、イベント駆動 CoreAudio 出力ルーティングとデフォルト出力追従、音量・ミュート、リアルタイム **Sync Offset**（`-40 ms` ～ `+150 ms`） |
-| **リアルタイム状態・更新** | ウィンドウ下部バーに主要メトリクス（解像度、入力→出力 FPS、p50 遅延、HDR10/EDR 状態、音画同期偏差）を表示；フルスクリーン簡易 HUD（`⌥ ⌘ S`）および非侵入型の GitHub Release 更新チェック対応 |
+| **キャプチャ音声** | 付属 HDMI 音声の自動マッチ、設定ライブ切替時の音切れ・ノイズ防止、イベント駆動 CoreAudio 出力ルーティングとデフォルト出力追従、音量・ミュート、リアルタイム **Sync Offset**（`-40 ms` ～ `+150 ms`） |
+| **リアルタイム状態・更新** | ウィンドウ下部バーに主要メトリクス（解像度、入力→出力 FPS、p50 遅延、HDR10/EDR 状態、音画同期偏差）を表示；フルスクリーン簡易 HUD（`⌥ ⌘ S`）および自動 GitHub Release 更新チェック対応 |
 
 ---
 

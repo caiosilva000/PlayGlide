@@ -114,12 +114,12 @@
 | :--- | :--- |
 | **신호 소스** | **Capture Card**(USB HDMI UVC, 비압축 120 Hz 지원) 또는 **Window**(네이티브 `ScreenCaptureKit` 창 선택 및 실행 중 창 전환) |
 | **콘텐츠 케이던스** | **Detect Repeated Frames**(30-over-60 / 29.97-over-59.94 자동 중복 제거, 네이티브 60/120 fps 자동 패스스루) 또는 **Keep All Input Frames** |
-| **프레임 보간** | **Off (Passthrough)**, **2× (30 → 60 / 60 → 120)**(**High Detail 1080p** / **Low Latency 720p**), 및 120 Hz 입력에서의 **3× (40 → 120)** |
+| **프레임 보간** | **Off (Passthrough)**, **2× (30 → 60 / 60 → 120)**(**High Detail 1080p** / **Low Latency 720p**), 120 Hz 입력에서의 **3× (40 → 120)**, 및 급격한 카메라 회전용 선택형 **Fast-Pan Guard** |
 | **표시 및 절전** | **Low Latency** / **Steady Playback** 스케줄링 및 **Low Latency (Performance Hold)** / **Power Saving** 응답 설정 |
 | **색상 및 HDR10** | **Auto (SDR / HDR10)**(기본값), **SDR · Rec.709**, **HDR10 · BT.2020 PQ**; **Enhanced Contrast** / **Reference (BT.2100 PQ)** 톤 스타일; 디스플레이 HDR 자동화(**Fullscreen** / **During Capture** / **Manual**) |
 | **업스케일링** | **Off (Source Resolution)** 또는 **MetalFX Spatial**(`2×`, `2560 × 1440`, 또는 `3840 × 2160`, 최대 4K) |
-| **캡처 오디오** | 동반 HDMI 오디오 자동 매칭, 이벤트 기반 CoreAudio 출력 라우팅 및 기본 기기 자동 추적, 볼륨/음소거, 실시간 **Sync Offset**(`-40 ms` ~ `+150 ms`) |
-| **실시간 상태 및 업데이트** | 메인 하단 상태 바(해상도, 입력→출력 FPS, p50 지연 시간, HDR10/EDR 상태, 오디오 싱크 편차), 선택적 전체 화면 HUD(`⌥ ⌘ S`), 비침습적 GitHub Release 업데이트 확인 |
+| **캡처 오디오** | 동반 HDMI 오디오 자동 매칭, 실시간 설정 전환 시 끊김·팝 노이즈 방지, 이벤트 기반 CoreAudio 출력 라우팅 및 기본 기기 자동 추적, 볼륨/음소거, 실시간 **Sync Offset**(`-40 ms` ~ `+150 ms`) |
+| **실시간 상태 및 업데이트** | 메인 하단 상태 바(해상도, 입력→출력 FPS, p50 지연 시간, HDR10/EDR 상태, 오디오 싱크 편차), 선택적 전체 화면 HUD(`⌥ ⌘ S`), 자동 GitHub Release 업데이트 확인 |
 
 ---
 
