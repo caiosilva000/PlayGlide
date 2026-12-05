@@ -1388,6 +1388,66 @@ kernel void previewSelectMotion(
 }
 // Fused single-pass hybrid midpoint decode directly to 10-bit/8-bit preview drawable,
 // eliminating the 12.4 MB 4K 420v intermediate round-trip and its 8-bit quantization loss.
+// Neutralizes Apple VTLowLatencyFrameInterpolation's vertical clamp-to-zero border padding on non-16-aligned
+// 420v heights (e.g. 1920x1080), where out-of-bounds vertical taps scale raw NV12 (Y, Cb, Cr) by s in (0, 1)
+// and produce bright green Cb/Cr->0 strips and dark Y->0 smudges along the top/bottom border rows.
+static inline half previewVTVerticalBorderGuard(
+    texture2d<half, access::sample> lowATex,
+    texture2d<half, access::sample> lowAChroma,
+    texture2d<half, access::sample> lowBTex,
+    texture2d<half, access::sample> lowBChroma,
+    texture2d<half, access::sample> lowMidTex,
+    float2 uv,
+    float2 lowChromaOffset,
+    SourceUniforms src,
+    half tHalf,
+    thread half &midY,
+    thread half2 &midUV
+) {
+    uint lowH = lowMidTex.get_height();
+    if ((lowH & 15u) == 0u) return half(0.0);
+    float vRel = clamp((uv.y - src.uvRect.y) / max(src.uvRect.w, 1e-6f), 0.0f, 1.0f);
+    float lowEdgePx = min(vRel, 1.0f - vRel) * float(lowH);
+    if (lowEdgePx >= 16.0f) return half(0.0);
+
+    float inDir = vRel < 0.5f ? 1.0f : -1.0f;
+    float cStepY = 2.0f / float(lowH);
+    float2 uvIn = clamp(uv + float2(0.0f, inDir * 2.0f * cStepY), src.clampRect.xy, src.clampRect.zw);
+
+    half2 cA0 = lowAChroma.sample(previewSampler, uv + lowChromaOffset).rg;
+    half2 cB0 = lowBChroma.sample(previewSampler, uv + lowChromaOffset).rg;
+    half2 cA1 = lowAChroma.sample(previewSampler, uvIn + lowChromaOffset).rg;
+    half2 cB1 = lowBChroma.sample(previewSampler, uvIn + lowChromaOffset).rg;
+    half2 cFloor = min(min(cA0, cB0), min(cA1, cB1));
+
+    // Lockstep scaling toward (0, 0): both Cb and Cr drop below cFloor by the same factor s < 1.
+    // Require >1.25 LSB absolute drop in both channels so 8-bit rounding noise never triggers,
+    // while ramping to 1.0 by 2.8% drop so residual green excess stays <= 3/255 (~1 LSB).
+    half2 dropAbs = max(half2(0.0), cFloor - midUV);
+    half minDropAbs = min(dropAbs.x, dropAbs.y);
+    half2 ratio = midUV / max(cFloor, half2(0.06));
+    half minDropFrac = min(half(1.0) - ratio.x, half(1.0) - ratio.y);
+    half ratioGap = abs(ratio.x - ratio.y);
+    half lockstepGate = half(1.0) - smoothstep(half(0.20), half(0.38), ratioGap);
+    half borderFade = half(1.0) - smoothstep(half(12.0), half(16.0), half(lowEdgePx));
+    half dropGate = smoothstep(half(1.25 / 255.0), half(2.8 / 255.0), minDropAbs)
+        * smoothstep(half(0.008), half(0.024), minDropFrac);
+    half corruptW = dropGate * lockstepGate * borderFade;
+    if (corruptW <= half(0.001)) return half(0.0);
+
+    midUV = mix(midUV, mix(cA0, cB0, tHalf), corruptW);
+
+    half yA0 = saturate(previewNv12Luma(lowATex.sample(previewSampler, uv).r));
+    half yB0 = saturate(previewNv12Luma(lowBTex.sample(previewSampler, uv).r));
+    half yA1 = saturate(previewNv12Luma(lowATex.sample(previewSampler, uvIn).r));
+    half yB1 = saturate(previewNv12Luma(lowBTex.sample(previewSampler, uvIn).r));
+    half yFloor = min(min(yA0, yB0), min(yA1, yB1));
+    if (midY < yFloor) {
+        half yDropW = smoothstep(half(0.008), half(0.045), yFloor - midY) * corruptW;
+        midY = mix(midY, mix(yA0, yB0, tHalf), yDropW);
+    }
+    return corruptW;
+}
 fragment half4 previewHybridFragment(
     PreviewVertex in [[stage_in]],
     texture2d<half, access::sample> aTex [[texture(0)]],
@@ -1447,6 +1507,7 @@ fragment half4 previewHybridFragment(
     bool staticContourGuard = (qualityFlags & 1024u) != 0u;
     bool haloSuppress = (qualityFlags & 2048u) != 0u;
     bool bilateralFlowRescue = (qualityFlags & 4096u) != 0u;
+    bool vtBorderGuard = (qualityFlags & 8192u) != 0u;
     half4 md = half4(0.0);
     bool lowStatic = false;
     bool bilateralRescue = false;
@@ -1571,6 +1632,10 @@ fragment half4 previewHybridFragment(
     half2 midUV = bilateralChroma
         ? sampleBilateralChroma(lowMidTex, lowMidChroma, uv, lowChromaOffset, midRawY, shaderGatherOpt)
         : lowMidChroma.sample(previewSampler, uv + lowChromaOffset).rg;
+    half vtBorderCorruptW = vtBorderGuard
+        ? previewVTVerticalBorderGuard(
+            lowATex, lowAChroma, lowBTex, lowBChroma, lowMidTex, uv, lowChromaOffset, src, tHalf, midY, midUV)
+        : half(0.0);
     half y = midY;
     half alignedY = midY;
     half alignedWeight = half(0.0);
@@ -1902,7 +1967,7 @@ fragment half4 previewHybridFragment(
             * smoothstep(half(0.025), half(0.075), midEscape);
     }
     half casGain = adaptiveCAS ? half(1.45) * (half(1.0) - half(0.65) * motionConf) : half(1.0);
-    casGain *= (half(1.0) - half(0.88) * haloSuppressW);
+    casGain *= (half(1.0) - half(0.88) * haloSuppressW) * (half(1.0) - vtBorderCorruptW);
     half casStrength = half(u.weights.z) * casGain * detailScale;
     if (casStrength > half(0.001)) {
         float2 casStep = 0.75f / float2(lowMidTex.get_width(), lowMidTex.get_height());
@@ -1981,13 +2046,13 @@ fragment half4 previewHybridFragment(
         }
         half effectiveRCAS = rcasStrength;
         if (staticW <= half(0.5) && (!appliedMotion || motionConf <= half(0.25))) {
-            effectiveRCAS *= (half(1.0) - half(0.85) * haloSuppressW);
+            effectiveRCAS *= (half(1.0) - half(0.85) * haloSuppressW) * (half(1.0) - vtBorderCorruptW);
         }
         y = previewApplyLumaRCAS(
             y, saturate(y + (rN - rC)), saturate(y + (rS - rC)),
             saturate(y + (rE - rC)), saturate(y + (rW - rC)), effectiveRCAS);
     }
-    if (hdr10Deband && !preDetailHDRDeband && hdrMode >= 1u && !windowAA) {
+    if (hdr10Deband && !preDetailHDRDeband && hdrMode >= 1u && !windowAA && vtBorderCorruptW < half(0.01)) {
         half rawOutY = clamp(fma(y, half(219.0 / 255.0), half(16.0 / 255.0)), half(16.0 / 255.0), half(235.0 / 255.0));
         rawOutY = debandHDR10Luma(lowMidTex, uv, px, src.clampRect, rawOutY);
         y = saturate(previewNv12Luma(rawOutY));

@@ -223,6 +223,7 @@ final class PreviewImageRenderer {
     var staticContourGuardOverride: Bool?
     var haloSuppressOverride: Bool?
     var bilateralFlowRescueOverride: Bool?
+    var vtBorderGuardOverride: Bool?
     private var resolvedReferencePQ: Bool { hdr10ReferencePQOverride ?? Self.hdr10ReferencePQEnabled }
     /// The frame whose MetalFX output is still in the upscaler's output texture.
     private var spatialKey: Key?
@@ -1131,6 +1132,7 @@ final class PreviewImageRenderer {
         let bilateralFlowRescue =
             (recipe.selectSize != recipe.lowSize)
             && (bilateralFlowRescueOverride ?? HybridInterpolator.bilateralFlowRescueEnabled)
+        let vtBorderGuard = vtBorderGuardOverride ?? HybridInterpolator.vtBorderGuardEnabled
         let identityLow =
             (identityHybridSitingFixOverride ?? HybridInterpolator.identityHybridSitingFixEnabled)
             && recipe.lowSize == recipe.inputSize
@@ -1139,7 +1141,7 @@ final class PreviewImageRenderer {
             | (stabilizesSpatialDetail ? 8 : 0) | (iconEnvelope ? 16 : 0) | (adaptiveCAS ? 32 : 0)
             | (identityLow ? 64 : 0) | (motionOOBGuard ? 256 : 0)
             | (shaderGatherOpt ? 512 : 0) | (staticContourGuard ? 1024 : 0) | (haloSuppress ? 2048 : 0)
-            | (bilateralFlowRescue ? 4096 : 0)
+            | (bilateralFlowRescue ? 4096 : 0) | (vtBorderGuard ? 8192 : 0)
         var uniforms = HybridPreviewUniforms(
             primary: primaryUniforms,
             split: SIMD4<Float>(

@@ -1058,6 +1058,64 @@ kernel void selectMotion(texture2d<half, access::sample> lowA [[texture(0)]],
 // A pixel that is unchanged in both native sources and in their blurred downscaled copies keeps the
 // native value; elsewhere VT's midpoint is upscaled with Catmull-Rom, with optional motion-guided
 // native high-frequency detail transfer and overshoot-clamped adaptive sharpening.
+// Neutralizes Apple VTLowLatencyFrameInterpolation's vertical clamp-to-zero border padding on non-16-aligned
+// 420v heights (e.g. 1920x1080), where out-of-bounds vertical taps scale raw NV12 (Y, Cb, Cr) by s in (0, 1).
+static inline half vtVerticalBorderGuardChroma(
+    texture2d<half, access::sample> lowAChroma,
+    texture2d<half, access::sample> lowBChroma,
+    uint lowH,
+    float2 uv,
+    float2 lowChromaOffset,
+    half tHalf,
+    thread half2 &midUV
+) {
+    if ((lowH & 15u) == 0u) return half(0.0);
+    float lowEdgePx = min(uv.y, 1.0f - uv.y) * float(lowH);
+    if (lowEdgePx >= 16.0f) return half(0.0);
+    float inDir = uv.y < 0.5f ? 1.0f : -1.0f;
+    float cStepY = 2.0f / float(lowH);
+    float2 uvIn = clamp(uv + float2(0.0f, inDir * 2.0f * cStepY), float2(0.0f), float2(1.0f));
+    half2 cA0 = lowAChroma.sample(linearSampler, uv + lowChromaOffset).rg;
+    half2 cB0 = lowBChroma.sample(linearSampler, uv + lowChromaOffset).rg;
+    half2 cA1 = lowAChroma.sample(linearSampler, uvIn + lowChromaOffset).rg;
+    half2 cB1 = lowBChroma.sample(linearSampler, uvIn + lowChromaOffset).rg;
+    half2 cFloor = min(min(cA0, cB0), min(cA1, cB1));
+    half2 dropAbs = max(half2(0.0), cFloor - midUV);
+    half minDropAbs = min(dropAbs.x, dropAbs.y);
+    half2 ratio = midUV / max(cFloor, half2(0.06));
+    half minDropFrac = min(half(1.0) - ratio.x, half(1.0) - ratio.y);
+    half lockstepGate = half(1.0) - smoothstep(half(0.20), half(0.38), abs(ratio.x - ratio.y));
+    half borderFade = half(1.0) - smoothstep(half(12.0), half(16.0), half(lowEdgePx));
+    half dropGate = smoothstep(half(1.25 / 255.0), half(2.8 / 255.0), minDropAbs)
+        * smoothstep(half(0.008), half(0.024), minDropFrac);
+    half corruptW = dropGate * lockstepGate * borderFade;
+    if (corruptW <= half(0.001)) return half(0.0);
+    midUV = mix(midUV, mix(cA0, cB0, tHalf), corruptW);
+    return corruptW;
+}
+static inline void vtVerticalBorderGuardLuma(
+    texture2d<half, access::sample> lowA,
+    texture2d<half, access::sample> lowB,
+    uint lowH,
+    float2 uv,
+    half tHalf,
+    half corruptW,
+    thread half &midYNorm
+) {
+    if (corruptW <= half(0.001)) return;
+    float inDir = uv.y < 0.5f ? 1.0f : -1.0f;
+    float cStepY = 2.0f / float(lowH);
+    float2 uvIn = clamp(uv + float2(0.0f, inDir * 2.0f * cStepY), float2(0.0f), float2(1.0f));
+    half yA0 = saturate(nv12Luma(lowA.sample(linearSampler, uv).r));
+    half yB0 = saturate(nv12Luma(lowB.sample(linearSampler, uv).r));
+    half yA1 = saturate(nv12Luma(lowA.sample(linearSampler, uvIn).r));
+    half yB1 = saturate(nv12Luma(lowB.sample(linearSampler, uvIn).r));
+    half yFloor = min(min(yA0, yB0), min(yA1, yB1));
+    if (midYNorm < yFloor) {
+        half yDropW = smoothstep(half(0.008), half(0.045), yFloor - midYNorm) * corruptW;
+        midYNorm = mix(midYNorm, mix(yA0, yB0, tHalf), yDropW);
+    }
+}
 kernel void merge(texture2d<half, access::sample> a [[texture(0)]],
                   texture2d<half, access::sample> b [[texture(1)]],
                   texture2d<half, access::sample> aChroma [[texture(2), function_constant(nv12)]],
@@ -1086,6 +1144,7 @@ kernel void merge(texture2d<half, access::sample> a [[texture(0)]],
     bool staticContourGuard = (qualityFlags & 1024u) != 0u;
     bool haloSuppress = (qualityFlags & 2048u) != 0u;
     bool bilateralFlowRescue = (qualityFlags & 4096u) != 0u;
+    bool vtBorderGuard = (qualityFlags & 8192u) != 0u;
     float2 lowChromaOffset = identityLow ? 0.5f * (offsets.xy + offsets.zw) : float2(0.0f);
     half4 md = half4(0.0);
     bool lowStatic = false;
@@ -1126,6 +1185,14 @@ kernel void merge(texture2d<half, access::sample> a [[texture(0)]],
     }
     half midRawY = half(catmullRom(lowMid, uv, shaderGatherOpt));
     half2 midUV = lowMidChroma.sample(linearSampler, uv + lowChromaOffset).rg;
+    half vtBorderCorruptW = vtBorderGuard
+        ? vtVerticalBorderGuardChroma(lowAChroma, lowBChroma, lowMid.get_height(), uv, lowChromaOffset, half(weights.x), midUV)
+        : half(0.0);
+    if (vtBorderCorruptW > half(0.001)) {
+        half midYNorm = saturate(nv12Luma(midRawY));
+        vtVerticalBorderGuardLuma(lowA, lowB, lowMid.get_height(), uv, half(weights.x), vtBorderCorruptW, midYNorm);
+        midRawY = clamp(fma(midYNorm, half(219.0 / 255.0), half(16.0 / 255.0)), half(16.0 / 255.0), half(235.0 / 255.0));
+    }
     half3 midpoint = nv12Color(midRawY, midUV, hdrMode);
     half3 color = midpoint;
     half motionConf = half(0.0);
@@ -1284,6 +1351,7 @@ kernel void merge(texture2d<half, access::sample> a [[texture(0)]],
         half mx = max(y, max(max(n, so), max(e, w)));
         half amp = clamp(min(mn, half(1.0) - mx) / max(mx, half(1e-4)), half(0.0), half(1.0));
         half casGain = adaptiveCAS ? half(1.45) * (half(1.0) - half(0.65) * motionConf) : half(1.0);
+        casGain *= (half(1.0) - vtBorderCorruptW);
         if (haloSuppress && hasMotion && !lowStatic && motionConf < half(0.35)) {
             half lowAY = saturate(nv12Luma(lowA.sample(linearSampler, uv).r));
             half lowBY = saturate(nv12Luma(lowB.sample(linearSampler, uv).r));
@@ -1362,6 +1430,7 @@ kernel void mergeNV12Out(texture2d<half, access::sample> a [[texture(0)]],
     bool staticContourGuard = (qualityFlags & 1024u) != 0u;
     bool haloSuppress = (qualityFlags & 2048u) != 0u;
     bool bilateralFlowRescue = (qualityFlags & 4096u) != 0u;
+    bool vtBorderGuard = (qualityFlags & 8192u) != 0u;
     half4 md = half4(0.0);
     bool lowStatic = false;
     bool bilateralRescue = false;
@@ -1425,6 +1494,9 @@ kernel void mergeNV12Out(texture2d<half, access::sample> a [[texture(0)]],
         }
     }
     half2 midUV = lowMidChroma.sample(linearSampler, uvCenter + lowChromaOffset).rg;
+    half vtBorderCorruptW = vtBorderGuard
+        ? vtVerticalBorderGuardChroma(lowAChroma, lowBChroma, lowMid.get_height(), uvCenter, lowChromaOffset, tHalf, midUV)
+        : half(0.0);
     float t = weights.x;
     float2 bestDUV = float2(md.xy);
     half wA = md.z;
@@ -1614,6 +1686,9 @@ kernel void mergeNV12Out(texture2d<half, access::sample> a [[texture(0)]],
                 continue;
             }
             half midY = exactTwoX ? catY[k] : saturate(nv12Luma(half(catmullRom(lowMid, uv, shaderGatherOpt))));
+            if (vtBorderCorruptW > half(0.001)) {
+                vtVerticalBorderGuardLuma(lowA, lowB, lowMid.get_height(), uv, tHalf, vtBorderCorruptW, midY);
+            }
             half y = midY;
             half alignedY = midY;
             half alignedWeight = half(0.0);
@@ -1874,6 +1949,7 @@ kernel void mergeNV12Out(texture2d<half, access::sample> a [[texture(0)]],
                 half amp = clamp(min(mn, half(1.0) - mx) / max(mx, half(1e-4)), half(0.0), half(1.0));
                 half motionConf = appliedPixelMotion ? pixelMotionConf : half(0.0);
                 half casGain = adaptiveCAS ? half(1.45) * (half(1.0) - half(0.65) * motionConf) : half(1.0);
+                casGain *= (half(1.0) - vtBorderCorruptW);
                 if (haloSuppress && hasMotion && !lowStatic && motionConf < half(0.35)) {
                     half lowAY = saturate(nv12Luma(lowA.sample(linearSampler, uv).r));
                     half lowBY = saturate(nv12Luma(lowB.sample(linearSampler, uv).r));

@@ -509,27 +509,33 @@ actor FrameProcessor: VideoProcessingStage {
         // Tall windows can pass VT's size limits and still fail during frame processing.
         let hybridHeight = settings.hybridQuality.maxLowHeight ?? (settings.source == .window ? 1080 : nil)
         if hybrid2x || hybridHighRefresh,
-            let low = HybridInterpolator.lowSize(
+            let baseLow = HybridInterpolator.lowSize(
                 for: size, maxHeight: plan.multiplier >= 3 ? 720 : hybridHeight,
                 allowIdentity: hybrid1080pAllowed && plan.multiplier == 2)
         {
-            do {
-                let enablesME =
-                    settings.source == .window ? false : HybridInterpolator.DetailMode.configured.usesMotion
-                let hybrid = try HybridInterpolator(
-                    size: size, low: low, multiplier: plan.multiplier, enablesMotionEstimation: enablesME)
-                hybrid.hdr10ReferencePQOverride = settings.hdrDisplayStyle == .reference ? true : nil
-                self.hybrid = hybrid
-                mailbox.mutate(generation) {
-                    $0.backend = AppText(
-                        "原尺寸原帧 + VT \(hybrid.low) 中间帧 \(plan.multiplier)×",
-                        "Native originals + VT \(hybrid.low) interpolated frames \(plan.multiplier)×")
+            let preferredLow = HybridInterpolator.preferredVTLowSize(for: size, baseLow: baseLow)
+            let candidates = preferredLow == baseLow ? [baseLow] : [preferredLow, baseLow]
+            let enablesME =
+                settings.source == .window ? false : HybridInterpolator.DetailMode.configured.usesMotion
+            var lastError: (any Error)?
+            for low in candidates {
+                do {
+                    let hybrid = try HybridInterpolator(
+                        size: size, low: low, multiplier: plan.multiplier, enablesMotionEstimation: enablesME)
+                    hybrid.hdr10ReferencePQOverride = settings.hdrDisplayStyle == .reference ? true : nil
+                    self.hybrid = hybrid
+                    mailbox.mutate(generation) {
+                        $0.backend = AppText(
+                            "原尺寸原帧 + VT \(hybrid.low) 中间帧 \(plan.multiplier)×",
+                            "Native originals + VT \(hybrid.low) interpolated frames \(plan.multiplier)×")
+                    }
+                    return
+                } catch {
+                    lastError = error
                 }
-                return
-            } catch {
-                // Gracefully fall back if an exotic aspect ratio is rejected by VT.
-                if !windowHybrid2x && !lowLatencyHybrid2x { throw error }
             }
+            // Gracefully fall back if an exotic aspect ratio is rejected by VT.
+            if let lastError, !windowHybrid2x && !lowLatencyHybrid2x { throw lastError }
         }
         if plan.backend == .opticalFlow && plan.multiplier == 2 {
             try configureOpticalFlow(size: size)

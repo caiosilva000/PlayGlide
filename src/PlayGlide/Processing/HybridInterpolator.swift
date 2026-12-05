@@ -319,6 +319,19 @@ final class HybridInterpolator {
     /// (`PLAYGLIDE_BILATERAL_FLOW_RESCUE=0` opts out for A/B rollback).
     static let bilateralFlowRescueEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_BILATERAL_FLOW_RESCUE"] != "0"
+    /// Neutralizes Apple VTLowLatencyFrameInterpolation's vertical clamp-to-zero padding along top/bottom
+    /// border rows on non-16-aligned 420v heights (e.g. 1920x1080) where Cb/Cr->0 produces green edges
+    /// (`PLAYGLIDE_VT_BORDER_GUARD=0` opts out for A/B rollback). Serves as defense-in-depth for macOS 26,
+    /// native 1080p capture, and any fallback away from 32-aligned 1920x1056.
+    static let vtBorderGuardEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_VT_BORDER_GUARD"] != "0"
+    /// On macOS 27+, align non-identity 1920x1080 VT interpolation buffers down to 32-aligned 1920x1056
+    /// (`1920 % 32 == 0, 1056 % 32 == 0`) to eliminate Apple VT's 1080p vertical zero-padding green edge
+    /// at the source (`badPx = 0`, ~1.5 ms faster on ANE, persisted in App Sandbox ANE cache at ~105 ms).
+    /// Never applied on macOS 26 (requires exact 16:9) or identity 1080p capture (`PLAYGLIDE_VT_ALIGN_1056=0` opts out).
+    static let vtAligned1080Enabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_VT_ALIGN_1056"] != "0"
+    static let alignedHD1080Size = VideoSize(width: 1920, height: 1056)
 
     let input: VideoSize
     let low: VideoSize
@@ -431,6 +444,7 @@ final class HybridInterpolator {
     var staticContourGuardOverride: Bool?
     var haloSuppressOverride: Bool?
     var bilateralFlowRescueOverride: Bool?
+    var vtBorderGuardOverride: Bool?
 
     /// Queries VideoToolbox low-latency interpolation dimension limits on macOS 27+, falling back to macOS 26's
     /// 1080p / 360p bounds when running on macOS 26 or compiling with the Xcode 26 SDK.
@@ -541,6 +555,31 @@ final class HybridInterpolator {
         return size
     }
 
+    static var isMacOS27OrNewer: Bool {
+        #if compiler(>=6.4)
+            if #available(macOS 27.0, *) {
+                return true
+            }
+        #endif
+        return false
+    }
+
+    /// Returns 32-aligned `1920×1056` on macOS 27+ when downscaling `>1080p` inputs (`4K` / `1440p`) to
+    /// `1920×1080`, eliminating Apple VT's vertical zero-padding border corruption at the source while
+    /// leaving macOS 26 (exact 16:9 requirement) and native `1080p` zero-copy identity inputs untouched.
+    static func preferredVTLowSize(
+        for input: VideoSize,
+        baseLow: VideoSize,
+        isMacOS27OrNewer: Bool = isMacOS27OrNewer,
+        aligned1080Enabled: Bool = vtAligned1080Enabled
+    ) -> VideoSize {
+        guard aligned1080Enabled, isMacOS27OrNewer,
+            input != baseLow,
+            baseLow == InputPreset.hd1080.size
+        else { return baseLow }
+        return Self.alignedHD1080Size
+    }
+
     init(
         size: VideoSize, low requested: VideoSize? = nil, multiplier: Int = 2, detailMode: DetailMode = .configured,
         bidirectionalMotion: Bool = ProcessInfo.processInfo.environment["PLAYGLIDE_HYBRID_BIDIR"] != "0",
@@ -572,7 +611,7 @@ final class HybridInterpolator {
         let upgradedLowMotion =
             !usesFullResolutionMotion
             && ProcessInfo.processInfo.environment["PLAYGLIDE_HYBRID_L2_ME"] != "0"
-            && low.height < 1080 && size.width == 3840 && size.height == 2160
+            && low.height < 1024 && size.width == 3840 && size.height == 2160
         let motionSize =
             usesFullResolutionMotion
             ? size
@@ -651,7 +690,8 @@ final class HybridInterpolator {
             : nil
         destinationPool = try PixelBufferPool(
             size: low, format: format, requirements: configuration.destinationPixelBufferAttributes)
-        if Self.adaptiveFlowScaleEnabled && size == InputPreset.uhd4K.size && low == InputPreset.hd1080.size
+        if Self.adaptiveFlowScaleEnabled && size == InputPreset.uhd4K.size
+            && low.width == InputPreset.hd1080.size.width && low.height >= Self.alignedHD1080Size.height
             && clampedMultiplier == 2 && motionEnabled,
             let fastConfig = VTLowLatencyFrameInterpolationConfiguration(
                 frameWidth: Self.adaptiveFlowScaleSize.width,
@@ -1477,6 +1517,7 @@ final class HybridInterpolator {
                 let sampledMid = selectSize != activeLow
                 let bilateralFlowRescue =
                     sampledMid && (bilateralFlowRescueOverride ?? Self.bilateralFlowRescueEnabled)
+                let vtBorderGuard = vtBorderGuardOverride ?? Self.vtBorderGuardEnabled
                 let identityLow =
                     (identityHybridSitingFixOverride ?? Self.identityHybridSitingFixEnabled) && input == activeLow
                 let resolvedReferencePQ =
@@ -1496,7 +1537,7 @@ final class HybridInterpolator {
                             | (iconEnvelope ? 16 : 0) | (adaptiveCAS ? 32 : 0) | (identityLow ? 64 : 0)
                             | (motionOOBGuard ? 256 : 0) | (shaderGatherOpt ? 512 : 0)
                             | (staticContourGuard ? 1024 : 0) | (haloSuppress ? 2048 : 0)
-                            | (bilateralFlowRescue ? 4096 : 0)))
+                            | (bilateralFlowRescue ? 4096 : 0) | (vtBorderGuard ? 8192 : 0)))
                 var motionParams = SIMD4<Float>(
                     1 / Float(motionSize.width), 1 / Float(motionSize.height),
                     Float(motionSize.width) / Float(forwardMotionSize.width),
