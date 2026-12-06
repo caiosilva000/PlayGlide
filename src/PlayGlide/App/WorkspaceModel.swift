@@ -117,6 +117,7 @@ final class WorkspaceModel {
     private(set) var fullscreenControlsVisible = false
     private(set) var fullscreenChromeHovering = false
     private(set) var waitingForInput = false
+    private(set) var waitingForPresentation = false
     private(set) var displayEDRHeadroom: Double = 1.0
     private(set) var updateStatus: UpdateCheckStatus = .idle
     private(set) var dismissedUpdateTag: String?
@@ -559,9 +560,13 @@ final class WorkspaceModel {
         let flow = statistics.opticalFlowLatencies
         let flowSummary: String
         if !flow.hybridVTReady.isEmpty {
+            let lowCacheSummary =
+                "\(flow.hybridLowCacheHits) / \(flow.hybridLowCacheMisses)"
             flowSummary = """
                 \(language.text("混合插帧阶段耗时 p50 / p95", "Hybrid Interpolation Timing p50 / p95"))
                 \(language.text("缩小参考图：", "Reference downscaling: "))\(values(flow.downscale))
+                \(language.text("缩小细分（GPU等待 / GPU执行 / CPU）：", "Downscale detail (GPU wait / GPU exec / CPU): "))\(values(flow.hybridLowGPUShrinkWait)) · \(values(flow.hybridLowGPUShrinkExecution)) · \(values(flow.hybridLowCPUShrink))
+                \(language.text("缩小缓存命中 / 重建：", "Downscale cache hits / misses: "))\(lowCacheSummary)
                 \(language.text("VT 中点就绪：", "VT midpoint ready: "))\(values(flow.hybridVTReady))
                 \(language.text("后向运动估计（并发）：", "Backward ME (concurrent): "))\(values(flow.hybridMotionBackward))
                 \(language.text("前向运动估计（并发）：", "Forward ME (concurrent): "))\(values(flow.hybridMotionForward))
@@ -617,6 +622,9 @@ final class WorkspaceModel {
             \(language.text("处理 p50 / p95：", "Processing p50 / p95: "))\(String(format: "%.1f / %.1f ms", statistics.p50, statistics.p95))
             \(language.text("采集入口直拷 / 转换：", "Capture ingest copies / conversions: "))\(statistics.captureIngestCopies) / \(statistics.captureIngestConversions) · \(language.text("耗时 p50 / p95：", "Time p50 / p95: "))\(values(statistics.captureIngestLatency))
             \(language.text("采集表面：", "Capture surface: "))\(statistics.captureSurface.localized(in: language))
+            \(language.text("启动阶段（授权 / 会话启动 / 启动超时）：", "Startup (auth / session start / stalled): "))\(statistics.videoAuthSeconds.map { String(format: "%.1f ms", $0 * 1000) } ?? "—") / \(statistics.captureSessionStartSeconds.map { String(format: "%.1f ms", $0 * 1000) } ?? "—") / \(statistics.startupSessionStalled ? language.text("是", "Yes") : language.text("否", "No"))
+            \(language.text("原始视频回调 / 缓冲覆盖：", "Raw video callbacks / stream overwrites: "))\(statistics.rawVideoCallbacks) / \(statistics.inputOverwrites)
+            \(language.text("采集丢弃分类（didDrop / 入口过滤）：", "Capture drop breakdown (didDrop / gate): "))\(Self.formatReasonCounts(statistics.ingressDropReasons)) · \(Self.formatReasonCounts(statistics.gateDropReasons))
             \(language.text("HDMI 重握手 / HDR 跳过 / 会话恢复：", "HDMI renegotiations / HDR skips / session recoveries: "))\(statistics.formatRehandshakes) / \(statistics.hdrFramesSkipped) / \(statistics.captureRecoveries)
             \(language.text("信号提醒：", "Signal warning: "))\(statistics.signalWarning?.localized(in: language) ?? language.text("无", "None"))
             \(language.text("去重检测 p50 / p95：", "Duplicate detection p50 / p95: "))\(values(statistics.detectionLatency))
@@ -769,6 +777,7 @@ final class WorkspaceModel {
         stopRequested = false
         originalComparison = false
         waitingForInput = false
+        waitingForPresentation = false
         sessionStartedAt = mediaHostTime()
         state = .starting
         endActivity()
@@ -827,6 +836,9 @@ final class WorkspaceModel {
                         && statistics.contentInterval < 1.0 / 90.0)
                 let trace = self.mailbox.frameTrace(token)
                 let snapshots = self.mailbox.frameTraceSnapshots(token)
+                let firstMissedSnapshot = self.mailbox.firstMissedSlotTraceSnapshot(token)
+                let normalWindowSnapshot = self.mailbox.normalWindowTraceSnapshot(token)
+                let startedAt = self.sessionStartedAt
                 if let run = self.mailbox.takeFinishedPresentationRun(token) {
                     let settings = self.applied
                     Task.detached(priority: .utility) {
@@ -840,6 +852,31 @@ final class WorkspaceModel {
                         let counts = statistics.historyResetReasons.map { "\($0.key.rawValue)=\($0.value)" }.sorted()
                             .joined(separator: " ")
                         print("PLAYGLIDE_HISTORY_RESETS \(token) \(counts)")
+                        let didDropCounts = WorkspaceModel.formatReasonCounts(statistics.ingressDropReasons)
+                        let gateDropCounts = WorkspaceModel.formatReasonCounts(statistics.gateDropReasons)
+                        let authMs = statistics.videoAuthSeconds.map { String(format: "%.2f", $0 * 1000) } ?? "-"
+                        let startMs =
+                            statistics.captureSessionStartSeconds.map { String(format: "%.2f", $0 * 1000) } ?? "-"
+                        let firstCallbackMs =
+                            statistics.firstRawVideoCallbackAt.map {
+                                String(format: "%.2f", max(0, $0 - startedAt) * 1000)
+                            } ?? "-"
+                        let firstPresentedMs =
+                            statistics.firstPresentedAt.map {
+                                String(format: "%.2f", max(0, $0 - startedAt) * 1000)
+                            } ?? "-"
+                        let firstAudioMs =
+                            statistics.firstAudioAnchorAt.map {
+                                String(format: "%.2f", max(0, $0 - startedAt) * 1000)
+                            } ?? "-"
+                        print(
+                            "PLAYGLIDE_CAPTURE_LIFECYCLE \(token) rawCallbacks=\(statistics.rawVideoCallbacks)"
+                                + " received=\(statistics.received) inputOverwrites=\(statistics.inputOverwrites)"
+                                + " didDrop=\(didDropCounts) gateDrop=\(gateDropCounts)"
+                                + " authMs=\(authMs) sessionStartMs=\(startMs)"
+                                + " startupStalled=\(statistics.startupSessionStalled)"
+                                + " firstCallbackMs=\(firstCallbackMs) firstPresentedMs=\(firstPresentedMs)"
+                                + " firstAudioAnchorMs=\(firstAudioMs)")
                         let encoded = statistics.previewFullRenders + statistics.previewCacheHits
                         let originalP95 = statistics.presentationLatency.p95.map { String(format: "%.2f", $0) } ?? "-"
                         let intervalP99 = statistics.presentedIntervals.p99.map { String(format: "%.2f", $0) } ?? "-"
@@ -851,6 +888,8 @@ final class WorkspaceModel {
                         let rows = trace.map(\.csv).joined(separator: "\n")
                         print("PLAYGLIDE_FRAME_TRACE \(token)\n\(FrameTraceEvent.csvHeader)\n\(rows)")
                         for snapshot in snapshots { print(snapshot.log(generation: token)) }
+                        if let firstMissedSnapshot { print(firstMissedSnapshot.log(generation: token)) }
+                        if let normalWindowSnapshot { print(normalWindowSnapshot.log(generation: token)) }
                     }
                 }
                 self.pollTask?.cancel()
@@ -860,6 +899,7 @@ final class WorkspaceModel {
                 self.applied = nil
                 self.endActivity()
                 self.waitingForInput = false
+                self.waitingForPresentation = false
                 self.state = .idle
                 self.syncSystemHDRMode()
                 self.telemetry.reset()
@@ -869,6 +909,7 @@ final class WorkspaceModel {
             applied = nil
             endActivity()
             waitingForInput = false
+            waitingForPresentation = false
             state = .idle
             syncSystemHDRMode()
             errorMessage = AppText(error: error)
@@ -1065,7 +1106,8 @@ final class WorkspaceModel {
             starting: state == .starting, active: active, stopping: stopRequested, waitingForInput: waitingForInput,
             inputSize: inputSize, outputFrameDuration: outputFrameDuration,
             signalWarning: activeSignalWarning, detectedHDR10: detectedHDR10,
-            source: activeSource, sessionStartedAt: sessionStartedAt)
+            source: activeSource, sessionStartedAt: sessionStartedAt,
+            waitingForPresentation: waitingForPresentation)
         let wantsHUDRefresh: Bool
         if immersive && fullscreenHUDVisible {
             hudPollTick &+= 1
@@ -1087,6 +1129,9 @@ final class WorkspaceModel {
             }
             let becameRunning = state == .starting && summary.lastOutputTime > 0
             let isWaiting = previous.isWaiting(lastInputTime: summary.lastInputTime, now: now)
+            let isPresentationStalled = previous.isPresentationStalled(
+                firstOutputAt: summary.firstOutputAt, lastOutputTime: summary.lastOutputTime,
+                presented: summary.presented, now: now)
             let rates = rateWindow.record(
                 time: now, input: summary.received, content: summary.content,
                 generated: summary.generated, presented: summary.presented)
@@ -1118,6 +1163,7 @@ final class WorkspaceModel {
                 isHighRefreshPassthrough: summary.contentInterval > 0 && summary.contentInterval < 1.0 / 90.0)
             if previous.detectedHDR10 != summary.detectedHDR10 { syncSystemHDRMode() }
             if waitingForInput != isWaiting { waitingForInput = isWaiting }
+            if waitingForPresentation != isPresentationStalled { waitingForPresentation = isPresentationStalled }
             if becameRunning { state = .running }
             if let error = summary.error, !stopRequested {
                 errorMessage = error
@@ -1135,6 +1181,9 @@ final class WorkspaceModel {
         }
         let becameRunning = state == .starting && next.lastOutputTime > 0
         let isWaiting = previous.isWaiting(lastInputTime: next.lastInputTime, now: now)
+        let isPresentationStalled = previous.isPresentationStalled(
+            firstOutputAt: next.firstOutputAt, lastOutputTime: next.lastOutputTime,
+            presented: next.presented, now: now)
         let rates = rateWindow.record(
             time: now, input: next.received, content: next.content,
             generated: next.generated, presented: next.presented)
@@ -1166,6 +1215,7 @@ final class WorkspaceModel {
             isHighRefreshPassthrough: next.contentInterval > 0 && next.contentInterval < 1.0 / 90.0)
         if previous.detectedHDR10 != next.detectedHDR10 { syncSystemHDRMode() }
         if waitingForInput != isWaiting { waitingForInput = isWaiting }
+        if waitingForPresentation != isPresentationStalled { waitingForPresentation = isPresentationStalled }
         if becameRunning { state = .running }
         if let error = next.error, !stopRequested {
             errorMessage = error
@@ -1253,6 +1303,13 @@ final class WorkspaceModel {
     }
     func toggleFullscreenHUD() {
         fullscreenHUDVisible.toggle()
+    }
+
+    nonisolated static func formatReasonCounts<Key: RawRepresentable>(
+        _ counts: [Key: Int]
+    ) -> String where Key.RawValue == String {
+        guard !counts.isEmpty else { return "none" }
+        return counts.map { "\($0.key.rawValue)=\($0.value)" }.sorted().joined(separator: ",")
     }
 
     func toggleFullScreen() {

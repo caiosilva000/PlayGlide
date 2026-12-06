@@ -292,7 +292,8 @@ actor PipelineSession {
                                 preserveAudioAnchorOnNextStartupReset
                                 && inputResetReason == nil && cadence.resetReason == .startup
                             mailbox.flush(
-                                generation, fromSequence: frame.sequence, preserveAudioAnchor: preserveAnchor)
+                                generation, fromSequence: frame.sequence, incomingPTS: frame.presentationTime,
+                                preserveAudioAnchor: preserveAnchor)
                         }
                     }
                     preserveAudioAnchorOnNextStartupReset = false

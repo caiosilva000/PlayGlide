@@ -412,6 +412,11 @@ final class HybridInterpolator {
     private var cachedLow: [(source: CVReadOnlyPixelBuffer, low: CVReadOnlyPixelBuffer)] = []
     private var cachedFastLow: [(source: CVReadOnlyPixelBuffer, low: CVReadOnlyPixelBuffer)] = []
     private var cachedMotionLow: [(source: CVReadOnlyPixelBuffer, low: CVReadOnlyPixelBuffer)] = []
+    private var pendingLowCacheHits = 0
+    private var pendingLowCacheMisses = 0
+    private var pendingLowGPUWait: Double = 0
+    private var pendingLowGPUExecution: Double = 0
+    private var pendingLowCPUDuration: Double = 0
     private let cachedForwardLow = ForwardLowCache()
     private var lastMotionCurrentBufferID: ObjectIdentifier?
     private(set) var lastMotionUsedReferenceHint = false
@@ -901,25 +906,50 @@ final class HybridInterpolator {
         }
     }
 
+    /// Drains per-pair low-resolution reference preparation breakdown (cache hits/misses, blocking GPU
+    /// `waitUntilCompleted()` time, actual GPU kernel execution time, and CPU 2:1 shrink duration).
+    func drainLowFramePreparation() -> HybridDownscaleTiming {
+        let timing = HybridDownscaleTiming(
+            cacheHits: pendingLowCacheHits,
+            cacheMisses: pendingLowCacheMisses,
+            gpuWait: pendingLowGPUWait,
+            gpuExecution: pendingLowGPUExecution,
+            cpuDuration: pendingLowCPUDuration)
+        pendingLowCacheHits = 0
+        pendingLowCacheMisses = 0
+        pendingLowGPUWait = 0
+        pendingLowGPUExecution = 0
+        pendingLowCPUDuration = 0
+        return timing
+    }
+
     /// The downscaled copy handed to VT, reused for the next pair. Identity 420v inputs (`low == input`)
     /// pass through zero-copy when alignment matches; exact 2:1 NV12 inputs shrink on the CPU in one pass;
     /// other NV12 sizes use Metal, and non-NV12 formats use VideoToolbox.
     func lowFrame(_ frame: VideoFrame) throws -> CVReadOnlyPixelBuffer {
-        if let hit = cachedLow.first(where: { $0.source === frame.pixelBuffer }) { return hit.low }
+        if let hit = cachedLow.first(where: { $0.source === frame.pixelBuffer }) {
+            pendingLowCacheHits += 1
+            return hit.low
+        }
         if canReuseIdentitySource(frame.pixelBuffer) {
+            pendingLowCacheHits += 1
             let low = frame.pixelBuffer
             cachedLow = Array((cachedLow + [(frame.pixelBuffer, low)]).suffix(2))
             return low
         }
+        pendingLowCacheMisses += 1
         let output = try resolveSourcePool().makeMutable()
-        if usesCPUDownscale && input.width == low.width * 2 && input.height == low.height * 2,
-            Self.shrinkNV12HalfOnCPU(
+        if usesCPUDownscale && input.width == low.width * 2 && input.height == low.height * 2 {
+            let cpuStarted = mediaHostTime()
+            if Self.shrinkNV12HalfOnCPU(
                 from: frame.pixelBuffer, sourceSize: input, to: output, targetSize: low,
                 fused: usesFusedCPUShrink)
-        {
-            let low = CVReadOnlyPixelBuffer(output)
-            cachedLow = Array((cachedLow + [(frame.pixelBuffer, low)]).suffix(2))
-            return low
+            {
+                pendingLowCPUDuration += max(0, mediaHostTime() - cpuStarted)
+                let low = CVReadOnlyPixelBuffer(output)
+                cachedLow = Array((cachedLow + [(frame.pixelBuffer, low)]).suffix(2))
+                return low
+            }
         }
         // In L2 mode (720p VT + 1080p ME on 4K), shrink from the CPU-cached 1080p surface (3.1 MB)
         // instead of reading the full 4K frame (12.4 MB) again on GPU.
@@ -952,9 +982,14 @@ final class HybridInterpolator {
                     MTLSize(width: half.width, height: half.height, depth: 1),
                     threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
                 encoder.endEncoding()
+                let waitStarted = mediaHostTime()
                 withExtendedLifetime((motionPlanes, luma, lowChroma)) {
                     command.commit()
                     command.waitUntilCompleted()
+                }
+                pendingLowGPUWait += max(0, mediaHostTime() - waitStarted)
+                if command.gpuEndTime > command.gpuStartTime {
+                    pendingLowGPUExecution += command.gpuEndTime - command.gpuStartTime
                 }
                 flushTextureCacheIfDue()
                 if let error = command.error { throw error }
@@ -995,9 +1030,14 @@ final class HybridInterpolator {
                     MTLSize(width: half.width, height: half.height, depth: 1),
                     threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
                 encoder.endEncoding()
+                let waitStarted = mediaHostTime()
                 withExtendedLifetime((source, luma, lowChroma)) {
                     command.commit()
                     command.waitUntilCompleted()
+                }
+                pendingLowGPUWait += max(0, mediaHostTime() - waitStarted)
+                if command.gpuEndTime > command.gpuStartTime {
+                    pendingLowGPUExecution += command.gpuEndTime - command.gpuStartTime
                 }
                 flushTextureCacheIfDue()
                 if let error = command.error { throw error }
@@ -1006,6 +1046,7 @@ final class HybridInterpolator {
                 }
             }
         } else {
+            let transferStarted = mediaHostTime()
             var status = noErr
             frame.pixelBuffer.withUnsafeBuffer { source in
                 output.withUnsafeBuffer { destination in
@@ -1017,6 +1058,7 @@ final class HybridInterpolator {
                     status = VTPixelTransferSessionTransferImage(transfer, from: source, to: destination)
                 }
             }
+            pendingLowCPUDuration += max(0, mediaHostTime() - transferStarted)
             guard status == noErr else {
                 throw PipelineError(AppText("混合插帧缩图失败：\(status)", "Hybrid interpolation downscaling failed: \(status)"))
             }

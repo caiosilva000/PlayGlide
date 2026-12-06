@@ -3,15 +3,31 @@ import Dispatch
 import Foundation
 import Synchronization
 
+enum CaptureDropReason: String, Sendable, CaseIterable {
+    case frameWasLate
+    case outOfBuffers
+    case discontinuity
+    case unknown
+}
+
+enum CaptureGateDropReason: String, Sendable, CaseIterable {
+    case noImage
+    case invalidSize
+    case invalidTimestamp
+    case hdrPolicy
+    case poolLimit
+}
+
 struct FrameTraceEvent: Sendable {
     static let csvHeader =
         "event,host,sequence,pts,window_sequence,window_pts,window_epoch,arrival,frame_id,generated,deadline,display_target,scheduler_time,"
         + "flow_conversion_ms,flow_downscale_ms,flow_forward_ms,flow_backward_ms,flow_reconstruction_ms,history_reset_reason,discard_reason,"
-        + "hybrid_vt_ready_ms,hybrid_me_backward_ms,hybrid_me_forward_ms,hybrid_me_wait_ms"
+        + "hybrid_vt_ready_ms,hybrid_me_backward_ms,hybrid_me_forward_ms,hybrid_me_wait_ms,"
+        + "target_presentation,gpu_ms,hybrid_low_gpu_wait_ms,hybrid_low_gpu_exec_ms,hybrid_low_cpu_ms,hybrid_low_cache_hits"
 
     enum Kind: String, Sendable {
         case capture, sample, inputOverwritten, content, duplicate, reset, historyReset, ready, discarded
-        case refresh, gpuBusy, selected, submitted, presented, unpresented, redrawRecovered
+        case refresh, gpuBusy, selected, submitted, gpuCompleted, presented, unpresented, redrawRecovered
     }
 
     let kind: Kind
@@ -24,14 +40,17 @@ struct FrameTraceEvent: Sendable {
     let generated: Bool?
     let deadline: Double?
     let target: Double?
+    let targetPresentation: Double?
     let schedulerTime: Double?
+    let gpuDuration: Double?
     let opticalFlowTiming: OpticalFlowTiming?
     let historyResetReason: HistoryResetReason?
     let selectionTimedOut: Bool
 
     init(
         _ kind: Kind, at time: Double, metadata: PresentedFrameMetadata,
-        target: Double? = nil, schedulerTime: Double? = nil, historyResetReason: HistoryResetReason? = nil,
+        target: Double? = nil, targetPresentation: Double? = nil, schedulerTime: Double? = nil,
+        gpuDuration: Double? = nil, historyResetReason: HistoryResetReason? = nil,
         selectionTimedOut: Bool = false
     ) {
         self.kind = kind
@@ -44,7 +63,9 @@ struct FrameTraceEvent: Sendable {
         generated = metadata.generated
         deadline = metadata.deadline
         self.target = target
+        self.targetPresentation = targetPresentation
         self.schedulerTime = schedulerTime
+        self.gpuDuration = gpuDuration
         opticalFlowTiming = nil
         self.historyResetReason = historyResetReason
         self.selectionTimedOut = selectionTimedOut
@@ -52,7 +73,9 @@ struct FrameTraceEvent: Sendable {
 
     init(
         _ kind: Kind, at time: Double, video: VideoFrame? = nil, frame: PresentationFrame? = nil,
-        target: Double? = nil, schedulerTime: Double? = nil, historyResetReason: HistoryResetReason? = nil,
+        frameID explicitFrameID: UUID? = nil,
+        target: Double? = nil, targetPresentation: Double? = nil, schedulerTime: Double? = nil,
+        gpuDuration: Double? = nil, historyResetReason: HistoryResetReason? = nil,
         selectionTimedOut: Bool = false
     ) {
         let video = frame?.video ?? video
@@ -62,11 +85,13 @@ struct FrameTraceEvent: Sendable {
         pts = video?.presentationTime
         windowStamp = video?.windowStamp
         arrival = video?.arrivalTime
-        frameID = frame?.id
+        frameID = explicitFrameID ?? frame?.id
         generated = frame?.generated
         deadline = frame?.timing?.deadline
         self.target = target
+        self.targetPresentation = targetPresentation
         self.schedulerTime = schedulerTime
+        self.gpuDuration = gpuDuration
         opticalFlowTiming = kind == .ready ? frame?.opticalFlowTiming : nil
         self.historyResetReason = historyResetReason
         self.selectionTimedOut = selectionTimedOut
@@ -79,6 +104,7 @@ struct FrameTraceEvent: Sendable {
             guard let time else { return "" }
             return "\(time.value)/\(time.timescale)"
         }
+        let lowDetail = opticalFlowTiming?.hybrid?.downscaleDetail
         return [
             kind.rawValue, String(time), string(sequence), rational(pts), string(windowStamp?.sequence),
             rational(windowStamp?.pts), string(windowStamp?.epoch), string(arrival), string(frameID), string(generated),
@@ -91,6 +117,12 @@ struct FrameTraceEvent: Sendable {
             milliseconds(opticalFlowTiming?.hybrid?.backwardMotion),
             milliseconds(opticalFlowTiming?.hybrid?.forwardMotion),
             milliseconds(opticalFlowTiming?.hybrid?.motionWait),
+            string(targetPresentation),
+            milliseconds(gpuDuration),
+            milliseconds(lowDetail?.gpuWait),
+            milliseconds(lowDetail?.gpuExecution),
+            milliseconds(lowDetail?.cpuDuration),
+            string(lowDetail?.cacheHits),
         ].joined(separator: ",")
     }
 }
@@ -102,13 +134,15 @@ struct FrameTraceSnapshot: Sendable {
     var score: Double
     let precedingEvents: Int
     var events: [FrameTraceEvent]
+    var label: String = "worst"
 
     func log(generation: UUID) -> String {
+        let marker = label == "worst" ? "PLAYGLIDE_FRAME_TRACE_SNAPSHOT" : "PLAYGLIDE_FRAME_TRACE_\(label.uppercased())"
         let header =
-            "PLAYGLIDE_FRAME_TRACE_SNAPSHOT \(generation) host=\(time) interval=\(interval)"
+            "\(marker) \(generation) host=\(time) interval=\(interval)"
             + " expected=\(expectedInterval) preceding=\(precedingEvents) events=\(events.count)"
         let rows = events.map(\.csv).joined(separator: "\n")
-        return [header, FrameTraceEvent.csvHeader, rows, "PLAYGLIDE_FRAME_TRACE_SNAPSHOT_END \(generation)"]
+        return [header, FrameTraceEvent.csvHeader, rows, "\(marker)_END \(generation)"]
             .joined(separator: "\n")
     }
 }
@@ -120,9 +154,13 @@ private struct FrameTrace: Sendable {
     private var events: [FrameTraceEvent] = []
     private var next = 0
     private var abnormalIntervals = 0
+    private var steadyPresentedCount = 0
     private var expectedInterval: Double?
     private var pending: FrameTraceSnapshot?
+    private var pendingFirstMissed: FrameTraceSnapshot?
     private(set) var snapshots: [FrameTraceSnapshot] = []
+    private(set) var firstMissedSlotSnapshot: FrameTraceSnapshot?
+    private(set) var normalWindowSnapshot: FrameTraceSnapshot?
 
     mutating func append(_ event: @autoclosure () -> FrameTraceEvent) {
         let value = event()
@@ -136,22 +174,47 @@ private struct FrameTrace: Sendable {
             pending?.events.append(value)
             if pending?.events.count == count + contextEvents { finishSnapshot() }
         }
+        if let count = pendingFirstMissed?.precedingEvents {
+            pendingFirstMissed?.events.append(value)
+            if pendingFirstMissed?.events.count == count + contextEvents { finishFirstMissedSnapshot() }
+        }
     }
 
     mutating func observePresentation(at time: Double, interval: Double, expected: Double) {
         guard expected.isFinite, expected > 0 else {
             abnormalIntervals = 0
+            steadyPresentedCount = 0
             expectedInterval = nil
             return
         }
-        if let previous = expectedInterval, abs(expected - previous) > previous / 4 { abnormalIntervals = 0 }
+        if let previous = expectedInterval, abs(expected - previous) > previous / 4 {
+            abnormalIntervals = 0
+            steadyPresentedCount = 0
+        }
         expectedInterval = expected
         let ratio = interval / expected
         guard abs(ratio - 1) > 0.25 else {
             abnormalIntervals = 0
+            steadyPresentedCount += 1
+            if normalWindowSnapshot == nil, steadyPresentedCount >= 60 {
+                let count = min(events.count, contextEvents)
+                let slice = (0..<count).map { events[(next + events.count - count + $0) % events.count] }
+                normalWindowSnapshot = FrameTraceSnapshot(
+                    time: time, interval: interval, expectedInterval: expected, score: 1,
+                    precedingEvents: count, events: slice, label: "normal_window")
+            }
             return
         }
         abnormalIntervals += 1
+        // Capture the very first real missed slot (>= ~1.75x expected interval after 8 steady frames)
+        // even when a single 2x gap would not hit the >= 3x / 4-consecutive worst-window threshold.
+        if firstMissedSlotSnapshot == nil, pendingFirstMissed == nil, steadyPresentedCount >= 8, ratio >= 1.75 {
+            let count = min(events.count, contextEvents)
+            let preceding = (0..<count).map { events[(next + events.count - count + $0) % events.count] }
+            pendingFirstMissed = FrameTraceSnapshot(
+                time: time, interval: interval, expectedInterval: expected, score: ratio,
+                precedingEvents: count, events: preceding, label: "first_missed_slot")
+        }
         let score = max(ratio, Double(abnormalIntervals))
         if let pendingScore = pending?.score {
             pending?.score = max(pendingScore, score)
@@ -167,8 +230,18 @@ private struct FrameTrace: Sendable {
 
     mutating func resetPacing() {
         finishSnapshot()
+        finishFirstMissedSnapshot()
         abnormalIntervals = 0
+        steadyPresentedCount = 0
         expectedInterval = nil
+    }
+
+    mutating func finishFirstMissedSnapshot() {
+        guard let pending = pendingFirstMissed else { return }
+        pendingFirstMissed = nil
+        if firstMissedSlotSnapshot == nil {
+            firstMissedSlotSnapshot = pending
+        }
     }
 
     mutating func finishSnapshot() {
@@ -192,7 +265,8 @@ private struct FrameTrace: Sendable {
 
 struct PresentationRun: Sendable {
     struct Sample: Sendable {
-        static let csvHeader = "frame_id,presented,pts,arrival,generated,timeline_revision,drawable"
+        static let csvHeader =
+            "frame_id,presented,pts,arrival,generated,timeline_revision,drawable,submitted,target_presentation"
 
         let id: UUID
         let presented: Double
@@ -201,12 +275,15 @@ struct PresentationRun: Sendable {
         let generated: Bool
         let timelineRevision: UInt64
         let drawable: VideoSize?
+        let submitted: Double?
+        let targetPresentation: Double?
 
         var csv: String {
             let size = drawable.map { "\($0.width)x\($0.height)" } ?? ""
             return [
                 id.uuidString, String(presented), "\(pts.value)/\(pts.timescale)", String(arrival),
-                String(generated), String(timelineRevision), size,
+                String(generated), "\(timelineRevision)", size,
+                submitted.map { String($0) } ?? "", targetPresentation.map { String($0) } ?? "",
             ].joined(separator: ",")
         }
     }
@@ -223,11 +300,19 @@ struct PresentationRun: Sendable {
         samples.reserveCapacity(limit)
     }
 
-    mutating func append(_ frame: PresentationFrame, at time: Double, drawable: VideoSize?) {
-        append(frame.metadata, at: time, drawable: drawable)
+    mutating func append(
+        _ frame: PresentationFrame, at time: Double, drawable: VideoSize?,
+        submitted: Double? = nil, targetPresentation: Double? = nil
+    ) {
+        append(
+            frame.metadata, at: time, drawable: drawable, submitted: submitted,
+            targetPresentation: targetPresentation)
     }
 
-    mutating func append(_ metadata: PresentedFrameMetadata, at time: Double, drawable: VideoSize?) {
+    mutating func append(
+        _ metadata: PresentedFrameMetadata, at time: Double, drawable: VideoSize?,
+        submitted: Double? = nil, targetPresentation: Double? = nil
+    ) {
         guard samples.count < limit else {
             dropped += 1
             return
@@ -235,7 +320,8 @@ struct PresentationRun: Sendable {
         samples.append(
             Sample(
                 id: metadata.id, presented: time, pts: metadata.presentationTime, arrival: metadata.arrivalTime,
-                generated: metadata.generated, timelineRevision: metadata.timelineRevision, drawable: drawable))
+                generated: metadata.generated, timelineRevision: metadata.timelineRevision, drawable: drawable,
+                submitted: submitted, targetPresentation: targetPresentation))
     }
 
     mutating func finish(at time: Double) {
@@ -284,6 +370,11 @@ struct OpticalFlowLatencies: Sendable {
     var hybridMotionBackward = PresentationLatency()
     var hybridMotionForward = PresentationLatency()
     var hybridMotionWait = PresentationLatency()
+    var hybridLowCacheHits = 0
+    var hybridLowCacheMisses = 0
+    var hybridLowGPUShrinkWait = PresentationLatency()
+    var hybridLowGPUShrinkExecution = PresentationLatency()
+    var hybridLowCPUShrink = PresentationLatency()
 
     mutating func record(_ timing: OpticalFlowTiming) {
         if let conversionTime = timing.conversion { conversion.record(seconds: conversionTime) }
@@ -296,15 +387,32 @@ struct OpticalFlowLatencies: Sendable {
             if let meBack = hybrid.backwardMotion { hybridMotionBackward.record(seconds: meBack) }
             if let meFwd = hybrid.forwardMotion { hybridMotionForward.record(seconds: meFwd) }
             hybridMotionWait.record(seconds: hybrid.motionWait)
+            if let detail = hybrid.downscaleDetail {
+                hybridLowCacheHits += detail.cacheHits
+                hybridLowCacheMisses += detail.cacheMisses
+                if detail.gpuWait > 0 { hybridLowGPUShrinkWait.record(seconds: detail.gpuWait) }
+                if detail.gpuExecution > 0 { hybridLowGPUShrinkExecution.record(seconds: detail.gpuExecution) }
+                if detail.cpuDuration > 0 { hybridLowCPUShrink.record(seconds: detail.cpuDuration) }
+            }
         }
     }
 }
 
 struct PipelineStatistics: Sendable {
+    var rawVideoCallbacks = 0
     var received = 0
     var content = 0
     var duplicates = 0
     var ingressDropped = 0
+    var inputOverwrites = 0
+    var ingressDropReasons: [CaptureDropReason: Int] = [:]
+    var gateDropReasons: [CaptureGateDropReason: Int] = [:]
+    var videoAuthSeconds: Double?
+    var captureSessionStartSeconds: Double?
+    var firstRawVideoCallbackAt: Double?
+    var firstPresentedAt: Double?
+    var firstAudioAnchorAt: Double?
+    var startupSessionStalled = false
     var ingressCadenceDisruptions = 0
     var contentHitches = 0
     var generated = 0
@@ -316,6 +424,7 @@ struct PipelineStatistics: Sendable {
     var queueDepth = 0
     var lastInputTime: Double = 0
     var lastOutputTime: Double = 0
+    var firstOutputAt: Double?
     var inputSize: VideoSize?
     var outputSize: VideoSize?
     var contentInterval: Double = 0
@@ -429,6 +538,7 @@ struct PreviewPollState {
     let active: Bool
     let stopping: Bool
     let waitingForInput: Bool
+    let waitingForPresentation: Bool
     let inputSize: VideoSize?
     let outputFrameDuration: Double
     let signalWarning: AppText?
@@ -439,12 +549,14 @@ struct PreviewPollState {
     init(
         starting: Bool, active: Bool, stopping: Bool, waitingForInput: Bool,
         inputSize: VideoSize?, outputFrameDuration: Double, signalWarning: AppText? = nil,
-        detectedHDR10: Bool = false, source: InputSource = .captureCard, sessionStartedAt: Double = 0
+        detectedHDR10: Bool = false, source: InputSource = .captureCard, sessionStartedAt: Double = 0,
+        waitingForPresentation: Bool = false
     ) {
         self.starting = starting
         self.active = active
         self.stopping = stopping
         self.waitingForInput = waitingForInput
+        self.waitingForPresentation = waitingForPresentation
         self.inputSize = inputSize
         self.outputFrameDuration = outputFrameDuration
         self.signalWarning = signalWarning
@@ -459,6 +571,20 @@ struct PreviewPollState {
         let reference = lastInputTime > 0 ? lastInputTime : sessionStartedAt
         return reference > 0 && now - reference > 2
     }
+
+    /// Surface a non-blocking `waitingForPresentation` notice when frames reach the mailbox (`lastOutputTime > 0`)
+    /// without receiving any valid `presentedTime` for > 3 s (`PLAYGLIDE_PRESENTATION_STALL_NOTICE=0` disables).
+    static let presentationStallDetectionEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_PRESENTATION_STALL_NOTICE"] != "0"
+
+    func isPresentationStalled(
+        firstOutputAt: Double? = nil, lastOutputTime: Double, presented: Int, now: Double,
+        enabled: Bool = PreviewPollState.presentationStallDetectionEnabled
+    ) -> Bool {
+        guard enabled, active, lastOutputTime > 0, presented == 0 else { return false }
+        let reference = firstOutputAt ?? (sessionStartedAt > 0 ? sessionStartedAt : lastOutputTime)
+        return reference > 0 && now - reference > 3.0
+    }
 }
 
 struct LiveTelemetrySummary: Sendable, Equatable {
@@ -471,6 +597,7 @@ struct LiveTelemetrySummary: Sendable, Equatable {
     let ingressCadenceDisruptions: Int
     let generatedExpired: Int
     let lastInputTime: Double
+    let firstOutputAt: Double?
     let lastOutputTime: Double
     let inputSize: VideoSize?
     let outputSize: VideoSize?
@@ -613,9 +740,23 @@ final class FrameMailbox: Sendable {
             wait.semaphore.signal()
         }
 
-        mutating func invalidateTimeline(fromSequence: Int64, preserveAudioAnchor: Bool = false) {
+        mutating func invalidateTimeline(
+            fromSequence: Int64, incomingPTS: CMTime? = nil, preserveAudioAnchor: Bool = false
+        ) {
             timelineRevision += 1
+            // Never preserve an audio anchor whose media time lies strictly ahead of an incoming
+            // backward PTS jump; otherwise `CMTimeCompare(newPTS, oldAnchor.time) > 0` stalls re-anchoring.
+            let canPreserveAnchor: Bool
             if preserveAudioAnchor, let existing = audioAnchor {
+                if let incomingPTS, incomingPTS.isNumeric, existing.value.time.isNumeric {
+                    canPreserveAnchor = CMTimeCompare(incomingPTS, existing.value.time) >= 0
+                } else {
+                    canPreserveAnchor = true
+                }
+            } else {
+                canPreserveAnchor = false
+            }
+            if canPreserveAnchor, let existing = audioAnchor {
                 audioAnchor = (existing.value, fromSequence)
             } else {
                 audioTimelineRevision += 1
@@ -680,6 +821,14 @@ final class FrameMailbox: Sendable {
         state.withLock { $0.generation == generation ? $0.trace?.snapshots ?? [] : [] }
     }
 
+    func firstMissedSlotTraceSnapshot(_ generation: UUID) -> FrameTraceSnapshot? {
+        state.withLock { $0.generation == generation ? $0.trace?.firstMissedSlotSnapshot : nil }
+    }
+
+    func normalWindowTraceSnapshot(_ generation: UUID) -> FrameTraceSnapshot? {
+        state.withLock { $0.generation == generation ? $0.trace?.normalWindowSnapshot : nil }
+    }
+
     func takeFinishedPresentationRun(_ generation: UUID) -> PresentationRun? {
         state.withLock {
             guard $0.generation == generation, !$0.accepting else { return nil }
@@ -740,6 +889,7 @@ final class FrameMailbox: Sendable {
             $0.accepting = false
             $0.wakePreview()
             $0.trace?.finishSnapshot()
+            $0.trace?.finishFirstMissedSnapshot()
             $0.presentationRun?.finish(at: mediaHostTime())
             $0.frames.removeAll()
             $0.timeline = FrameTimeline(capacity: $0.timelineCapacity)
@@ -771,10 +921,17 @@ final class FrameMailbox: Sendable {
     func recordCaptureIngest(
         copied: Bool, seconds: Double, surface: AppText?, rehandshaked: Bool = false,
         detectedHDR10: Bool = false, sampleAgeSeconds: Double? = nil,
-        signalWarning: AppText? = nil, updateWarning: Bool = true, generation: UUID
+        signalWarning: AppText? = nil, updateWarning: Bool = true, rawCallbackAt: Double? = nil,
+        generation: UUID
     ) {
         state.withLock {
             guard $0.accepting, $0.generation == generation else { return }
+            if let rawCallbackAt {
+                $0.statistics.rawVideoCallbacks += 1
+                if $0.statistics.firstRawVideoCallbackAt == nil {
+                    $0.statistics.firstRawVideoCallbackAt = rawCallbackAt
+                }
+            }
             if copied { $0.statistics.captureIngestCopies += 1 } else { $0.statistics.captureIngestConversions += 1 }
             $0.statistics.captureIngestLatency.record(seconds: seconds)
             if let sampleAgeSeconds {
@@ -811,6 +968,7 @@ final class FrameMailbox: Sendable {
         state.withLock {
             guard $0.accepting, $0.generation == generation else { return }
             $0.statistics.ingressDropped += 1
+            $0.statistics.inputOverwrites += 1
             $0.trace?.append(FrameTraceEvent(.inputOverwritten, at: mediaHostTime(), video: frame))
         }
     }
@@ -868,11 +1026,14 @@ final class FrameMailbox: Sendable {
             return anchor.value
         }
     }
-    func flush(_ generation: UUID, fromSequence: Int64 = 0, preserveAudioAnchor: Bool = false) {
+    func flush(
+        _ generation: UUID, fromSequence: Int64 = 0, incomingPTS: CMTime? = nil, preserveAudioAnchor: Bool = false
+    ) {
         state.withLock {
             guard $0.generation == generation else { return }
             $0.invalidateTimeline(
                 fromSequence: max($0.minimumSourceSequence, fromSequence),
+                incomingPTS: incomingPTS,
                 preserveAudioAnchor: preserveAudioAnchor)
             $0.trace?.append(FrameTraceEvent(.reset, at: mediaHostTime()))
         }
@@ -899,7 +1060,8 @@ final class FrameMailbox: Sendable {
                 ingressDropped: stats.ingressDropped,
                 ingressCadenceDisruptions: stats.ingressCadenceDisruptions,
                 generatedExpired: stats.generatedExpired, lastInputTime: stats.lastInputTime,
-                lastOutputTime: stats.lastOutputTime, inputSize: stats.inputSize, outputSize: stats.outputSize,
+                firstOutputAt: stats.firstOutputAt, lastOutputTime: stats.lastOutputTime,
+                inputSize: stats.inputSize, outputSize: stats.outputSize,
                 contentInterval: stats.contentInterval, outputFrameDuration: stats.outputFrameDuration,
                 processingSampleCount: processing.count, processingRecentMean: processing.mean,
                 presentationLatencyP50: nil, presentationLatencyP95: nil, fgHeld: stats.fgHeld,
@@ -919,7 +1081,8 @@ final class FrameMailbox: Sendable {
             received: s.received, content: s.content, generated: s.generated, presented: s.presented,
             passthroughFrames: s.passthroughFrames, ingressDropped: s.ingressDropped,
             ingressCadenceDisruptions: s.ingressCadenceDisruptions, generatedExpired: s.generatedExpired,
-            lastInputTime: s.lastInputTime, lastOutputTime: s.lastOutputTime, inputSize: s.inputSize,
+            lastInputTime: s.lastInputTime, firstOutputAt: s.firstOutputAt, lastOutputTime: s.lastOutputTime,
+            inputSize: s.inputSize,
             outputSize: s.outputSize, contentInterval: s.contentInterval,
             outputFrameDuration: s.outputFrameDuration, processingSampleCount: s.processingSampleCount,
             processingRecentMean: s.processingRecentMean, presentationLatencyP50: percentiles.p50,
@@ -935,9 +1098,13 @@ final class FrameMailbox: Sendable {
             guard $0.generation == generation else { return nil }
             let stats = $0.statistics
             let isWaiting = previous.isWaiting(lastInputTime: stats.lastInputTime, now: now)
+            let isPresentationStalled = previous.isPresentationStalled(
+                firstOutputAt: stats.firstOutputAt, lastOutputTime: stats.lastOutputTime,
+                presented: stats.presented, now: now)
             guard
                 (previous.starting && stats.lastOutputTime > 0)
                     || isWaiting != previous.waitingForInput
+                    || isPresentationStalled != previous.waitingForPresentation
                     || stats.inputSize != previous.inputSize
                     || abs(stats.outputFrameDuration - previous.outputFrameDuration) > 0.00005
                     || stats.signalWarning != previous.signalWarning
@@ -953,7 +1120,8 @@ final class FrameMailbox: Sendable {
                 ingressDropped: stats.ingressDropped,
                 ingressCadenceDisruptions: stats.ingressCadenceDisruptions,
                 generatedExpired: stats.generatedExpired, lastInputTime: stats.lastInputTime,
-                lastOutputTime: stats.lastOutputTime, inputSize: stats.inputSize, outputSize: stats.outputSize,
+                firstOutputAt: stats.firstOutputAt, lastOutputTime: stats.lastOutputTime,
+                inputSize: stats.inputSize, outputSize: stats.outputSize,
                 contentInterval: stats.contentInterval, outputFrameDuration: stats.outputFrameDuration,
                 processingSampleCount: processing.count, processingRecentMean: processing.mean,
                 presentationLatencyP50: nil, presentationLatencyP95: nil, fgHeld: stats.fgHeld,
@@ -966,9 +1134,13 @@ final class FrameMailbox: Sendable {
         state.withLock {
             guard $0.generation == generation else { return nil }
             let isWaiting = previous.isWaiting(lastInputTime: $0.statistics.lastInputTime, now: now)
+            let isPresentationStalled = previous.isPresentationStalled(
+                firstOutputAt: $0.statistics.firstOutputAt, lastOutputTime: $0.statistics.lastOutputTime,
+                presented: $0.statistics.presented, now: now)
             guard
                 (previous.starting && $0.statistics.lastOutputTime > 0)
                     || isWaiting != previous.waitingForInput
+                    || isPresentationStalled != previous.waitingForPresentation
                     || $0.statistics.inputSize != previous.inputSize
                     || abs($0.statistics.outputFrameDuration - previous.outputFrameDuration) > 0.00005
                     || $0.statistics.signalWarning != previous.signalWarning
@@ -1049,7 +1221,9 @@ final class FrameMailbox: Sendable {
             if let timing = scheduled.opticalFlowTiming { $0.statistics.opticalFlowLatencies.record(timing) }
             $0.trace?.append(FrameTraceEvent(.ready, at: frame.readyTime, frame: scheduled))
             $0.statistics.queueDepth = $0.frames.count
-            $0.statistics.lastOutputTime = mediaHostTime()
+            let enqueuedAt = mediaHostTime()
+            if $0.statistics.firstOutputAt == nil { $0.statistics.firstOutputAt = enqueuedAt }
+            $0.statistics.lastOutputTime = enqueuedAt
             $0.statistics.outputSize = frame.outputSize
             $0.statistics.presentationDelay = frame.presentationDelay
             let rawDuration = frame.displayIntervalHint ?? frame.video.duration.seconds
@@ -1257,13 +1431,18 @@ final class FrameMailbox: Sendable {
     }
 
     func completeGPU(
-        generation: UUID, submittedAt: Double, completedAt: Double, gpuDuration: Double, error: (any Error)?
+        generation: UUID, submittedAt: Double, completedAt: Double, gpuDuration: Double, error: (any Error)?,
+        frameID: UUID? = nil
     ) {
         state.withLock {
             $0.inFlight = max(0, $0.inFlight - 1)
             $0.gpuBusySince = nil
             guard $0.generation == generation else { return }
             $0.statistics.commandCompletionLatency.record(capturedAt: submittedAt, presentedAt: completedAt)
+            $0.trace?.append(
+                FrameTraceEvent(
+                    .gpuCompleted, at: completedAt, frameID: frameID,
+                    gpuDuration: gpuDuration > 0 ? gpuDuration : nil))
             if let error {
                 $0.statistics.error = AppText(
                     "GPU 呈现失败：\(error.localizedDescription)",
@@ -1298,16 +1477,17 @@ final class FrameMailbox: Sendable {
     func recordPresentation(
         _ frame: PresentationFrame, at time: Double, submittedAt: Double? = nil,
         attempt: FramePresentationStatus.Attempt = .first, drawable: VideoSize? = nil,
-        target: Double? = nil
+        target: Double? = nil, targetPresentation: Double? = nil
     ) {
         recordPresentation(
-            frame.metadata, at: time, submittedAt: submittedAt, attempt: attempt, drawable: drawable, target: target)
+            frame.metadata, at: time, submittedAt: submittedAt, attempt: attempt, drawable: drawable,
+            target: target, targetPresentation: targetPresentation)
     }
 
     func recordPresentation(
         _ metadata: PresentedFrameMetadata, at time: Double, submittedAt: Double? = nil,
         attempt: FramePresentationStatus.Attempt = .first, drawable: VideoSize? = nil,
-        target: Double? = nil
+        target: Double? = nil, targetPresentation: Double? = nil
     ) {
         state.withLock {
             guard $0.accepting, $0.generation == metadata.generation else { return }
@@ -1321,6 +1501,9 @@ final class FrameMailbox: Sendable {
                 $0.trace?.append(FrameTraceEvent(.redrawRecovered, at: recoveredAt, metadata: metadata))
             }
             guard observation.firstValid else { return }
+            if $0.statistics.firstPresentedAt == nil {
+                $0.statistics.firstPresentedAt = time
+            }
             if let target, target.isFinite, target > 0 {
                 let offset = time - target
                 let refresh = $0.statistics.displayInterval > 0 ? $0.statistics.displayInterval : (1.0 / 120)
@@ -1331,8 +1514,12 @@ final class FrameMailbox: Sendable {
                 }
             }
             $0.surface.observe(at: time, drawable: drawable)
-            $0.trace?.append(FrameTraceEvent(.presented, at: time, metadata: metadata))
-            $0.presentationRun?.append(metadata, at: time, drawable: drawable)
+            $0.trace?.append(
+                FrameTraceEvent(
+                    .presented, at: time, metadata: metadata, target: target, targetPresentation: targetPresentation))
+            $0.presentationRun?.append(
+                metadata, at: time, drawable: drawable, submitted: submittedAt,
+                targetPresentation: targetPresentation)
             $0.statistics.presented += 1
             if metadata.timelineRevision == $0.timelineRevision {
                 if let previous = $0.lastPresentationTime, time > previous {
@@ -1359,6 +1546,9 @@ final class FrameMailbox: Sendable {
                             time: metadata.presentationTime, hostTime: time, revision: $0.audioTimelineRevision),
                         metadata.sequence
                     )
+                    if $0.statistics.firstAudioAnchorAt == nil {
+                        $0.statistics.firstAudioAnchorAt = time
+                    }
                     $0.pendingContentGraceUntil = 0
                 }
                 // Original content frames have an unambiguous callback entry time.

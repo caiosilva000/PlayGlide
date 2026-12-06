@@ -309,6 +309,12 @@ actor AVFoundationCaptureSource: VideoCaptureSource {
     /// backpressure strictly bounded.
     static let streamBufferCapacity = 4
 
+    /// Execute blocking `AVCaptureSession.startRunning()`/`stopRunning()` (`AVCaptureSession.h:586`) on a
+    /// dedicated serial queue off the capture actor so the watchdog and `stop()` stay responsive during slow
+    /// UVC driver handshakes (`PLAYGLIDE_OFF_ACTOR_SESSION_CONTROL=0` reverts to legacy in-actor execution).
+    static let offActorSessionControlEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_OFF_ACTOR_SESSION_CONTROL"] != "0"
+
     static func prefersSRGBActiveColorSpace(for colorMode: InputColorMode) -> Bool {
         colorMode == .sdrRec709
     }
@@ -322,6 +328,9 @@ actor AVFoundationCaptureSource: VideoCaptureSource {
     private let colorMode: InputColorMode
     private let executorQueue = DispatchSerialQueue(label: "com.eliosxie.PlayGlide.capture.actor", qos: .userInitiated)
     nonisolated var unownedExecutor: UnownedSerialExecutor { executorQueue.asUnownedSerialExecutor() }
+    /// Dedicated serial queue for blocking `AVCaptureSession` start/stop/teardown calls (`AVCaptureSession.h:586`)
+    /// so the capture actor remains responsive to watchdog checks and user cancellation while UVC drivers hand-shake.
+    private let sessionQueue = DispatchQueue(label: "com.eliosxie.PlayGlide.capture.session", qos: .userInitiated)
     private let session = AVCaptureSession()
     private let queue = DispatchQueue(label: "com.eliosxie.PlayGlide.capture.samples", qos: .userInteractive)
     private var delegate: CaptureDelegate?
@@ -336,10 +345,16 @@ actor AVFoundationCaptureSource: VideoCaptureSource {
     private var watchdogTask: Task<Void, Never>?
     private var lastFrameReceivedAt: Double = 0
     private var lastWatchdogRecoveryAt: Double = -Double.infinity
+    private var sessionStartingSince: Double?
+    private var sessionRestartInFlight = false
     private var needsRecoveryPolicyReset = false
     private var stopRequested = false
     private var continuation: AsyncThrowingStream<VideoFrame, Error>.Continuation?
     private var observations: [any NSObjectProtocol] = []
+
+    private static let startupStallWarning = AppText(
+        "采集设备启动缓慢，正在等待驱动响应…",
+        "Capture device startup is slow; waiting for driver response…")
 
     init(
         deviceID: String, format: CaptureFormatDescriptor, mailbox: FrameMailbox, generation: UUID,
@@ -358,12 +373,15 @@ actor AVFoundationCaptureSource: VideoCaptureSource {
         guard continuation == nil, !stopRequested else {
             throw PipelineError(AppText("采集已经启动或已停止", "Capture has already started or stopped."))
         }
+        let authStarted = mediaHostTime()
         let authorized: Bool
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized: authorized = true
         case .notDetermined: authorized = await AVCaptureDevice.requestAccess(for: .video)
         default: authorized = false
         }
+        let authSeconds = max(0, mediaHostTime() - authStarted)
+        mailbox.mutate(generation) { $0.videoAuthSeconds = authSeconds }
         guard authorized else {
             throw PipelineError(
                 AppText(
@@ -474,92 +492,101 @@ actor AVFoundationCaptureSource: VideoCaptureSource {
                 Task { await self?.noteHealthyFrame(signal) }
             })
         delegate = sink
-        try device.lockForConfiguration()
-        defer { device.unlockForConfiguration() }
-        session.beginConfiguration()
-        guard session.canAddInput(input) else {
-            session.commitConfiguration()
-            throw PipelineError(AppText("无法连接视频输入", "Could not connect the video input."))
-        }
-        session.addInput(input)
-        device.activeFormat = selected
-        device.activeVideoMinFrameDuration = format.duration
-        device.activeVideoMaxFrameDuration = format.duration
-        if Self.prefersSRGBActiveColorSpace(for: colorMode), selected.supportedColorSpaces.contains(.sRGB) {
-            device.activeColorSpace = .sRGB
-        }
-        // UVC capture cards (e.g. Elgato 4K X under 4K HDR) deliver 2-to-3 frame micro-bursts 0.02–1.1 ms
-        // apart while copyPlanes runs for ~0.55 ms; letting AVCaptureVideoDataOutput discard "late" callbacks
-        // drops 10% of valid frames. Bounded queuing is enforced by AsyncThrowingStream(.bufferingNewest(4)).
-        output.alwaysDiscardsLateVideoFrames =
-            ProcessInfo.processInfo.environment["PLAYGLIDE_DISCARD_LATE_UVC"] == "1"
-        guard session.canAddOutput(output) else {
-            session.commitConfiguration()
-            throw PipelineError(AppText("无法创建逐帧视频输出", "Could not create the frame-by-frame video output."))
-        }
-        session.addOutput(output)
-        let preferred = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-        let pixelFormat: OSType
-        if output.availableVideoPixelFormatTypes.contains(preferred) {
-            pixelFormat = preferred
-        } else if output.availableVideoPixelFormatTypes.contains(kCVPixelFormatType_32BGRA) {
-            pixelFormat = kCVPixelFormatType_32BGRA
-        } else {
-            session.commitConfiguration()
-            throw PipelineError(
-                AppText("设备无法输出支持的 YUV/BGRA 像素格式", "The device could not output a supported YUV or BGRA format."))
-        }
-        output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: pixelFormat]
-        output.setSampleBufferDelegate(sink, queue: queue)
-        observedDeviceIDs = [deviceID]
-        if let audioInput {
-            if audioInput !== input {
-                guard session.canAddInput(audioInput) else {
+        do {
+            try device.lockForConfiguration()
+            defer { device.unlockForConfiguration() }
+            session.beginConfiguration()
+            guard session.canAddInput(input) else {
+                session.commitConfiguration()
+                throw PipelineError(AppText("无法连接视频输入", "Could not connect the video input."))
+            }
+            session.addInput(input)
+            device.activeFormat = selected
+            device.activeVideoMinFrameDuration = format.duration
+            device.activeVideoMaxFrameDuration = format.duration
+            if Self.prefersSRGBActiveColorSpace(for: colorMode), selected.supportedColorSpaces.contains(.sRGB) {
+                device.activeColorSpace = .sRGB
+            }
+            // UVC capture cards (e.g. Elgato 4K X under 4K HDR) deliver 2-to-3 frame micro-bursts 0.02–1.1 ms
+            // apart while copyPlanes runs for ~0.55 ms; letting AVCaptureVideoDataOutput discard "late" callbacks
+            // drops 10% of valid frames. Bounded queuing is enforced by AsyncThrowingStream(.bufferingNewest(4)).
+            output.alwaysDiscardsLateVideoFrames =
+                ProcessInfo.processInfo.environment["PLAYGLIDE_DISCARD_LATE_UVC"] == "1"
+            guard session.canAddOutput(output) else {
+                session.commitConfiguration()
+                throw PipelineError(AppText("无法创建逐帧视频输出", "Could not create the frame-by-frame video output."))
+            }
+            session.addOutput(output)
+            let preferred = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            let pixelFormat: OSType
+            if output.availableVideoPixelFormatTypes.contains(preferred) {
+                pixelFormat = preferred
+            } else if output.availableVideoPixelFormatTypes.contains(kCVPixelFormatType_32BGRA) {
+                pixelFormat = kCVPixelFormatType_32BGRA
+            } else {
+                session.commitConfiguration()
+                throw PipelineError(
+                    AppText("设备无法输出支持的 YUV/BGRA 像素格式", "The device could not output a supported YUV or BGRA format."))
+            }
+            output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: pixelFormat]
+            output.setSampleBufferDelegate(sink, queue: queue)
+            observedDeviceIDs = [deviceID]
+            if let audioInput {
+                if audioInput !== input {
+                    guard session.canAddInput(audioInput) else {
+                        session.commitConfiguration()
+                        throw PipelineError(
+                            AppText(
+                                "无法将所选音频输入加入同一采集会话",
+                                "Could not add the selected audio input to the video capture session."
+                            )
+                        )
+                    }
+                    session.addInput(audioInput)
+                }
+                let audioOutput = AVCaptureAudioDataOutput()
+                audioOutput.audioSettings = [
+                    AVFormatIDKey: kAudioFormatLinearPCM,
+                    AVLinearPCMBitDepthKey: 32,
+                    AVLinearPCMIsFloatKey: true,
+                    AVLinearPCMIsNonInterleaved: false,
+                ]
+                guard session.canAddOutput(audioOutput) else {
+                    session.commitConfiguration()
+                    throw PipelineError(AppText("无法创建采集卡音频输出", "Could not create capture-card audio output."))
+                }
+                // Explicit ports prevent a multiplexed video device from stealing a separately selected audio input.
+                session.addOutputWithNoConnections(audioOutput)
+                let ports = audioInput.ports.filter { $0.mediaType == .audio }
+                guard !ports.isEmpty else {
                     session.commitConfiguration()
                     throw PipelineError(
                         AppText(
-                            "无法将所选音频输入加入同一采集会话", "Could not add the selected audio input to the video capture session.")
-                    )
+                            "所选音频输入没有可用音频端口",
+                            "The selected audio input has no available audio port."))
                 }
-                session.addInput(audioInput)
+                let connection = AVCaptureConnection(inputPorts: ports, output: audioOutput)
+                guard session.canAddConnection(connection) else {
+                    session.commitConfiguration()
+                    throw PipelineError(
+                        AppText(
+                            "驱动无法在当前视频格式下同时提供音频",
+                            "The driver could not provide audio with the selected video format."))
+                }
+                session.addConnection(connection)
+                let monitor = CaptureAudioMonitor(
+                    mailbox: mailbox, generation: generation,
+                    installSystemObserver: true,
+                    failure: { pair.continuation.finish(throwing: PipelineError($0)) })
+                let audioSink = CaptureAudioDelegate(monitor: monitor)
+                audioMonitor = monitor
+                audioDelegate = audioSink
+                audioOutput.setSampleBufferDelegate(audioSink, queue: audioQueue)
+                monitor.start(on: audioQueue)
+                observedDeviceIDs.insert(audioInput.device.uniqueID)
             }
-            let audioOutput = AVCaptureAudioDataOutput()
-            audioOutput.audioSettings = [
-                AVFormatIDKey: kAudioFormatLinearPCM,
-                AVLinearPCMBitDepthKey: 32,
-                AVLinearPCMIsFloatKey: true,
-                AVLinearPCMIsNonInterleaved: false,
-            ]
-            guard session.canAddOutput(audioOutput) else {
-                session.commitConfiguration()
-                throw PipelineError(AppText("无法创建采集卡音频输出", "Could not create capture-card audio output."))
-            }
-            // Explicit ports prevent a multiplexed video device from stealing a separately selected audio input.
-            session.addOutputWithNoConnections(audioOutput)
-            let ports = audioInput.ports.filter { $0.mediaType == .audio }
-            guard !ports.isEmpty else {
-                session.commitConfiguration()
-                throw PipelineError(AppText("所选音频输入没有可用音频端口", "The selected audio input has no available audio port."))
-            }
-            let connection = AVCaptureConnection(inputPorts: ports, output: audioOutput)
-            guard session.canAddConnection(connection) else {
-                session.commitConfiguration()
-                throw PipelineError(
-                    AppText("驱动无法在当前视频格式下同时提供音频", "The driver could not provide audio with the selected video format."))
-            }
-            session.addConnection(connection)
-            let monitor = CaptureAudioMonitor(
-                mailbox: mailbox, generation: generation,
-                installSystemObserver: true,
-                failure: { pair.continuation.finish(throwing: PipelineError($0)) })
-            let audioSink = CaptureAudioDelegate(monitor: monitor)
-            audioMonitor = monitor
-            audioDelegate = audioSink
-            audioOutput.setSampleBufferDelegate(audioSink, queue: audioQueue)
-            monitor.start(on: audioQueue)
-            observedDeviceIDs.insert(audioInput.device.uniqueID)
+            session.commitConfiguration()
         }
-        session.commitConfiguration()
         sink.setSynchronizationClock(session.synchronizationClock)
         activeDevice = device
         selectedDeviceFormat = selected
@@ -567,25 +594,134 @@ actor AVFoundationCaptureSource: VideoCaptureSource {
         installObservations()
         startNoFrameWatchdog()
         try Task.checkCancellation()
-        // Keep the configuration lock through startRunning on macOS; never execute this on MainActor.
-        session.startRunning()
-        sink.setSynchronizationClock(session.synchronizationClock)
-        guard session.isRunning else {
+        guard !stopRequested else { throw CancellationError() }
+        // Run blocking startRunning on dedicated sessionQueue while holding device.lockForConfiguration()
+        // on that same queue (AVCaptureSession.h:586), keeping the capture actor free for watchdog & stop().
+        let startBegin = mediaHostTime()
+        sessionStartingSince = startBegin
+        let startResult = try await startSessionOffActor(device: device, selected: selected)
+        sessionStartingSince = nil
+        let startSeconds = max(0, mediaHostTime() - startBegin)
+        mailbox.mutate(generation) {
+            $0.captureSessionStartSeconds = startSeconds
+            if $0.signalWarning == Self.startupStallWarning {
+                $0.signalWarning = nil
+            }
+        }
+        if stopRequested || Task.isCancelled {
+            if startResult.isRunning {
+                await stopSessionOffActor(removeIO: false)
+            }
+            throw CancellationError()
+        }
+        sink.setSynchronizationClock(startResult.syncClock)
+        guard startResult.isRunning else {
             throw PipelineError(
                 AppText(
                     "设备无法启动，可能被占用或驱动不可用",
                     "The device could not start. It may be in use, or its driver may be unavailable."))
         }
-        let actual = CMVideoFormatDescriptionGetDimensions(device.activeFormat.formatDescription)
+        let actual = startResult.actualDimensions
         guard actual.width == dimensions.width, actual.height == dimensions.height,
-            abs(device.activeVideoMinFrameDuration.seconds - format.duration.seconds) < 0.00001
+            abs(startResult.actualMinDuration.seconds - format.duration.seconds) < 0.00001
         else {
+            await stopSessionOffActor(removeIO: false)
             throw PipelineError(
                 AppText(
                     "驱动替换了所选输入格式，已停止采集；请重新选择真实可用格式",
                     "The driver substituted the selected format. Select an available format and start capture again."))
         }
         return pair.stream
+    }
+
+    private struct SessionStartResult: Sendable {
+        let isRunning: Bool
+        let syncClock: CMClock?
+        let actualDimensions: CMVideoDimensions
+        let actualMinDuration: CMTime
+    }
+
+    private func startSessionOffActor(
+        device: AVCaptureDevice, selected: AVCaptureDevice.Format
+    ) async throws -> SessionStartResult {
+        let duration = format.duration
+        let prefersSRGB = Self.prefersSRGBActiveColorSpace(for: colorMode)
+        guard Self.offActorSessionControlEnabled else {
+            try device.lockForConfiguration()
+            defer { device.unlockForConfiguration() }
+            device.activeFormat = selected
+            device.activeVideoMinFrameDuration = duration
+            device.activeVideoMaxFrameDuration = duration
+            if prefersSRGB, selected.supportedColorSpaces.contains(.sRGB) {
+                device.activeColorSpace = .sRGB
+            }
+            session.startRunning()
+            let actual = CMVideoFormatDescriptionGetDimensions(device.activeFormat.formatDescription)
+            return SessionStartResult(
+                isRunning: session.isRunning,
+                syncClock: session.synchronizationClock,
+                actualDimensions: actual,
+                actualMinDuration: device.activeVideoMinFrameDuration)
+        }
+        let sessionBox = CaptureSessionQueueBox(value: session)
+        let deviceBox = CaptureSessionQueueBox(value: device)
+        let formatBox = CaptureSessionQueueBox(value: selected)
+        return try await withCheckedThrowingContinuation { continuation in
+            sessionQueue.async {
+                let session = sessionBox.value
+                let device = deviceBox.value
+                let selected = formatBox.value
+                do {
+                    try device.lockForConfiguration()
+                    defer { device.unlockForConfiguration() }
+                    device.activeFormat = selected
+                    device.activeVideoMinFrameDuration = duration
+                    device.activeVideoMaxFrameDuration = duration
+                    if prefersSRGB, selected.supportedColorSpaces.contains(.sRGB) {
+                        device.activeColorSpace = .sRGB
+                    }
+                    // Keep the configuration lock through startRunning on macOS; never execute this on MainActor.
+                    session.startRunning()
+                    let actual = CMVideoFormatDescriptionGetDimensions(device.activeFormat.formatDescription)
+                    let minDuration = device.activeVideoMinFrameDuration
+                    let result = SessionStartResult(
+                        isRunning: session.isRunning,
+                        syncClock: session.synchronizationClock,
+                        actualDimensions: actual,
+                        actualMinDuration: minDuration)
+                    continuation.resume(returning: result)
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    private func stopSessionOffActor(removeIO: Bool) async {
+        guard Self.offActorSessionControlEnabled else {
+            if session.isRunning { session.stopRunning() }
+            if removeIO {
+                session.beginConfiguration()
+                for input in session.inputs { session.removeInput(input) }
+                for output in session.outputs { session.removeOutput(output) }
+                session.commitConfiguration()
+            }
+            return
+        }
+        let sessionBox = CaptureSessionQueueBox(value: session)
+        await withCheckedContinuation { continuation in
+            sessionQueue.async {
+                let session = sessionBox.value
+                if session.isRunning { session.stopRunning() }
+                if removeIO {
+                    session.beginConfiguration()
+                    for input in session.inputs { session.removeInput(input) }
+                    for output in session.outputs { session.removeOutput(output) }
+                    session.commitConfiguration()
+                }
+                continuation.resume()
+            }
+        }
     }
 
     private func installObservations() {
@@ -665,50 +801,110 @@ actor AVFoundationCaptureSource: VideoCaptureSource {
         }
     }
 
-    private func checkNoFrameWatchdog() {
+    private func checkNoFrameWatchdog() async {
         guard !stopRequested, continuation != nil, recoveryTask == nil else { return }
-        guard activeDevice?.isConnected == true else { return }
         let now = mediaHostTime()
+        if let startingSince = sessionStartingSince {
+            if now - startingSince > 4.0 {
+                mailbox.mutate(generation) {
+                    $0.startupSessionStalled = true
+                    if $0.signalWarning == nil {
+                        $0.signalWarning = Self.startupStallWarning
+                    }
+                }
+            }
+            return
+        }
+        guard !sessionRestartInFlight, activeDevice?.isConnected == true else { return }
         // Trigger at most one gentle format-preserving re-handshake every 10 s if stalled > 4 s.
         guard
             Self.shouldTriggerWatchdog(
                 now: now, lastFrameReceivedAt: lastFrameReceivedAt, lastWatchdogRecoveryAt: lastWatchdogRecoveryAt)
         else { return }
         lastWatchdogRecoveryAt = now
-        reapplyFormatAndRestartSession()
+        _ = await reapplyFormatAndRestartSession()
     }
 
-    private func reapplyFormatAndRestartSession() {
-        guard let device = activeDevice, device.isConnected else { return }
-        if session.isRunning {
-            session.stopRunning()
-        }
+    @discardableResult
+    private func reapplyFormatAndRestartSession() async -> Bool {
+        guard !sessionRestartInFlight, let device = activeDevice, device.isConnected else { return false }
+        sessionRestartInFlight = true
+        defer { sessionRestartInFlight = false }
         // Clear any stale pre-restart clock domain before restarting the capture graph (AVCaptureSession.h:617).
         delegate?.setSynchronizationClock(nil)
-        if let selected = selectedDeviceFormat {
-            do {
-                try device.lockForConfiguration()
-                defer { device.unlockForConfiguration() }
-                device.activeFormat = selected
-                device.activeVideoMinFrameDuration = format.duration
-                device.activeVideoMaxFrameDuration = format.duration
-                if Self.prefersSRGBActiveColorSpace(for: colorMode), selected.supportedColorSpaces.contains(.sRGB) {
-                    device.activeColorSpace = .sRGB
+        let duration = format.duration
+        let prefersSRGB = Self.prefersSRGBActiveColorSpace(for: colorMode)
+        let restarted: (isRunning: Bool, syncClock: CMClock?)
+        if !Self.offActorSessionControlEnabled {
+            if session.isRunning {
+                session.stopRunning()
+            }
+            if let selected = selectedDeviceFormat {
+                do {
+                    try device.lockForConfiguration()
+                    defer { device.unlockForConfiguration() }
+                    device.activeFormat = selected
+                    device.activeVideoMinFrameDuration = duration
+                    device.activeVideoMaxFrameDuration = duration
+                    if prefersSRGB, selected.supportedColorSpaces.contains(.sRGB) {
+                        device.activeColorSpace = .sRGB
+                    }
+                    session.startRunning()
+                    restarted = (session.isRunning, session.synchronizationClock)
+                } catch {
+                    session.startRunning()
+                    restarted = (session.isRunning, session.synchronizationClock)
                 }
-                // Keep device configuration lock through startRunning on macOS so sessionPreset does not
-                // reset activeFormat/frame duration (AVCaptureDevice.h:369-380 applies auto inputPriority on iOS).
+            } else {
                 session.startRunning()
-                delegate?.setSynchronizationClock(session.synchronizationClock)
-                return
-            } catch {
-                // Fall back to restarting without configuration lock if driver transiently rejects locking.
+                restarted = (session.isRunning, session.synchronizationClock)
+            }
+        } else {
+            let sessionBox = CaptureSessionQueueBox(value: session)
+            let deviceBox = CaptureSessionQueueBox(value: device)
+            let formatBox = selectedDeviceFormat.map { CaptureSessionQueueBox(value: $0) }
+            restarted = await withCheckedContinuation { continuation in
+                sessionQueue.async {
+                    let session = sessionBox.value
+                    let device = deviceBox.value
+                    if session.isRunning {
+                        session.stopRunning()
+                    }
+                    if let selected = formatBox?.value {
+                        do {
+                            try device.lockForConfiguration()
+                            defer { device.unlockForConfiguration() }
+                            device.activeFormat = selected
+                            device.activeVideoMinFrameDuration = duration
+                            device.activeVideoMaxFrameDuration = duration
+                            if prefersSRGB, selected.supportedColorSpaces.contains(.sRGB) {
+                                device.activeColorSpace = .sRGB
+                            }
+                            // Keep device configuration lock through startRunning on macOS so sessionPreset does not
+                            // reset activeFormat/frame duration (AVCaptureDevice.h:369-380 applies auto inputPriority on iOS).
+                            session.startRunning()
+                            continuation.resume(returning: (session.isRunning, session.synchronizationClock))
+                            return
+                        } catch {
+                            // Fall back to restarting without configuration lock if driver transiently rejects locking.
+                        }
+                    }
+                    session.startRunning()
+                    continuation.resume(returning: (session.isRunning, session.synchronizationClock))
+                }
             }
         }
-        session.startRunning()
-        delegate?.setSynchronizationClock(session.synchronizationClock)
+        guard !stopRequested else {
+            if restarted.isRunning {
+                await stopSessionOffActor(removeIO: false)
+            }
+            return false
+        }
+        delegate?.setSynchronizationClock(restarted.syncClock)
+        return restarted.isRunning
     }
 
-    private func attemptSessionRecovery(_ detail: AppText) {
+    private func attemptSessionRecovery(_ detail: AppText) async {
         recoveryTask = nil
         guard !stopRequested, continuation != nil else { return }
         guard activeDevice?.isConnected == true else {
@@ -717,8 +913,9 @@ actor AVFoundationCaptureSource: VideoCaptureSource {
         }
         // runtimeErrorNotification can fire while session.isRunning still reports true;
         // stop first so CMIOGraph tears down the stalled stream before restarting with locked format.
-        reapplyFormatAndRestartSession()
-        if session.isRunning {
+        let running = await reapplyFormatAndRestartSession()
+        guard !stopRequested, continuation != nil else { return }
+        if running {
             needsRecoveryPolicyReset = true
             lastFrameReceivedAt = mediaHostTime()
             mailbox.mutate(generation) { $0.captureRecoveries += 1 }
@@ -737,6 +934,7 @@ actor AVFoundationCaptureSource: VideoCaptureSource {
 
     func stop() async {
         stopRequested = true
+        sessionStartingSince = nil
         watchdogTask?.cancel()
         watchdogTask = nil
         recoveryTask?.cancel()
@@ -750,11 +948,7 @@ actor AVFoundationCaptureSource: VideoCaptureSource {
             (output as? AVCaptureVideoDataOutput)?.setSampleBufferDelegate(nil, queue: nil)
             (output as? AVCaptureAudioDataOutput)?.setSampleBufferDelegate(nil, queue: nil)
         }
-        if session.isRunning { session.stopRunning() }
-        session.beginConfiguration()
-        for input in session.inputs { session.removeInput(input) }
-        for output in session.outputs { session.removeOutput(output) }
-        session.commitConfiguration()
+        await stopSessionOffActor(removeIO: true)
         // Drain the serial callback queue before releasing its actor-owned delegate/converter.
         await withCheckedContinuation { continuation in queue.async { continuation.resume() } }
         await withCheckedContinuation { continuation in audioQueue.async { continuation.resume() } }
@@ -764,6 +958,10 @@ actor AVFoundationCaptureSource: VideoCaptureSource {
         audioDelegate = nil
         audioMonitor = nil
     }
+}
+
+private struct CaptureSessionQueueBox<Value>: @unchecked Sendable {
+    let value: Value
 }
 
 enum CaptureHealthSignal: Sendable, Equatable {
@@ -810,6 +1008,28 @@ final class CaptureDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferDeleg
         synchronizationClock.withLock { $0 = clock }
     }
 
+    static func classifyDropReason(attachment: String?) -> CaptureDropReason {
+        guard let attachment else { return .unknown }
+        if attachment == (kCMSampleBufferDroppedFrameReason_FrameWasLate as String) {
+            return .frameWasLate
+        }
+        if attachment == (kCMSampleBufferDroppedFrameReason_OutOfBuffers as String) {
+            return .outOfBuffers
+        }
+        if attachment == (kCMSampleBufferDroppedFrameReason_Discontinuity as String) {
+            return .discontinuity
+        }
+        return .unknown
+    }
+
+    static func classifyDropReason(from sampleBuffer: CMSampleBuffer) -> CaptureDropReason {
+        let attachment =
+            CMGetAttachment(
+                sampleBuffer, key: kCMSampleBufferAttachmentKey_DroppedFrameReason, attachmentModeOut: nil)
+            as? String
+        return classifyDropReason(attachment: attachment)
+    }
+
     static func sampleAgeSeconds(sampleTime: CMTime, arrival: Double, clock: CMClock?) -> Double? {
         guard let clock, sampleTime.isNumeric else { return nil }
         let hostTime = CMSyncConvertTime(sampleTime, from: clock, to: CMClockGetHostTimeClock())
@@ -849,8 +1069,21 @@ final class CaptureDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferDeleg
                     sequence += 1
                     let warningChanged = warning != nil && activeWarning != warning
                     if let warning { activeWarning = warning }
+                    let gateReason: CaptureGateDropReason
+                    if buffer == nil {
+                        gateReason = .noImage
+                    } else if !time.isNumeric {
+                        gateReason = .invalidTimestamp
+                    } else if hdr {
+                        gateReason = .hdrPolicy
+                    } else {
+                        gateReason = .invalidSize
+                    }
                     mailbox.mutate(generation) {
+                        $0.rawVideoCallbacks += 1
+                        if $0.firstRawVideoCallbackAt == nil { $0.firstRawVideoCallbackAt = arrival }
                         $0.ingressDropped += 1
+                        $0.gateDropReasons[gateReason, default: 0] += 1
                         if hdr { $0.hdrFramesSkipped += 1 }
                         if warningChanged { $0.signalWarning = warning }
                     }
@@ -887,7 +1120,8 @@ final class CaptureDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferDeleg
                         copied: owned.copied, seconds: mediaHostTime() - arrival,
                         surface: owned.changedDescription?.summary, rehandshaked: rehandshaked,
                         detectedHDR10: owned.isHDR10PQ, sampleAgeSeconds: sampleAge,
-                        signalWarning: warning, updateWarning: warningChanged, generation: generation)
+                        signalWarning: warning, updateWarning: warningChanged, rawCallbackAt: arrival,
+                        generation: generation)
                     mailbox.capture(frame, generation: generation)
                     if let onHealthyFrame, arrival - lastHealthyNotificationAt >= 0.5 {
                         lastHealthyNotificationAt = arrival
@@ -902,7 +1136,12 @@ final class CaptureDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferDeleg
                 }
             } catch let error as CVError where error == .wouldExceedAllocationThreshold {
                 sequence += 1
-                mailbox.mutate(generation) { $0.ingressDropped += 1 }
+                mailbox.mutate(generation) {
+                    $0.rawVideoCallbacks += 1
+                    if $0.firstRawVideoCallbackAt == nil { $0.firstRawVideoCallbackAt = arrival }
+                    $0.ingressDropped += 1
+                    $0.gateDropReasons[.poolLimit, default: 0] += 1
+                }
             } catch { continuation.finish(throwing: error) }
         }
     }
@@ -910,7 +1149,11 @@ final class CaptureDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferDeleg
         _ output: AVCaptureOutput, didDrop sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection
     ) {
         sequence += 1
-        mailbox.mutate(generation) { $0.ingressDropped += 1 }
+        let reason = Self.classifyDropReason(from: sampleBuffer)
+        mailbox.mutate(generation) {
+            $0.ingressDropped += 1
+            $0.ingressDropReasons[reason, default: 0] += 1
+        }
     }
 }
 

@@ -1029,8 +1029,10 @@ actor FrameProcessor: VideoProcessingStage {
         plan: ProcessingPlan, emit: @escaping @Sendable (PresentationFrame) -> Void
     ) async throws -> Bool {
         let started = mediaHostTime()
+        _ = hybrid.drainLowFramePreparation()
         let previousLow1080 = try hybrid.lowFrame(previous)
         let currentLow1080 = try hybrid.lowFrame(current)
+        let lowPreparationTiming = hybrid.drainLowFramePreparation()
         let phases = ContentCadence.lowLatencyPhases(count: placements.count, multiplier: multiplier)
         var useFastFlowScale =
             hybrid.supportsAdaptiveFlowScale && adaptiveFlowScale.isFastScale && !fastPanGuard.isActive
@@ -1132,7 +1134,8 @@ actor FrameProcessor: VideoProcessingStage {
                         backwardFinishedAt: resolvedMotion?.timing?.backwardFinishedAt,
                         forwardFinishedAt: resolvedMotion?.timing?.forwardFinishedAt,
                         afterMotionWaitAt: interpolated,
-                        timedOut: motionTimedOut)
+                        timedOut: motionTimedOut,
+                        downscaleDetail: nextIndex == 0 ? lowPreparationTiming : nil)
                     let fastPanBypass: Bool
                     if nextIndex == 0 {
                         let needsMetrics = isFastPanGuardEnabled || hybrid.supportsAdaptiveFlowScale

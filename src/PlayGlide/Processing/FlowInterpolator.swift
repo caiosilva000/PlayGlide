@@ -4,6 +4,17 @@ import Foundation
 import Metal
 import Vision
 
+struct HybridDownscaleTiming: Sendable, Equatable {
+    let cacheHits: Int
+    let cacheMisses: Int
+    /// Caller-thread wall-clock time spent in Metal `commit() + waitUntilCompleted()` during low-res downscale.
+    let gpuWait: Double
+    /// Metal GPU kernel execution time (`gpuEndTime - gpuStartTime`) for low-res downscale.
+    let gpuExecution: Double
+    /// CPU 2:1 SIMD shrink duration when used.
+    let cpuDuration: Double
+}
+
 struct HybridReadinessTiming: Sendable, Equatable {
     /// Time from VT submission to VT midpoint availability.
     let vtReady: Double
@@ -15,6 +26,8 @@ struct HybridReadinessTiming: Sendable, Equatable {
     let motionWait: Double
     /// Non-overlapping critical-path time from VT submission to midpoint+motion availability.
     let criticalPath: Double
+    /// Breakdown of low-res reference preparation (cache hits, CPU vs GPU shrink wait & execution).
+    let downscaleDetail: HybridDownscaleTiming?
 
     static func compute(
         submittedAt: Double,
@@ -23,7 +36,8 @@ struct HybridReadinessTiming: Sendable, Equatable {
         backwardFinishedAt: Double?,
         forwardFinishedAt: Double?,
         afterMotionWaitAt: Double,
-        timedOut: Bool = false
+        timedOut: Bool = false,
+        downscaleDetail: HybridDownscaleTiming? = nil
     ) -> HybridReadinessTiming {
         let vtReady = max(0, vtReadyAt - submittedAt)
         let backward: Double? =
@@ -52,7 +66,8 @@ struct HybridReadinessTiming: Sendable, Equatable {
             backwardMotion: backward,
             forwardMotion: forward,
             motionWait: motionWait,
-            criticalPath: criticalPath)
+            criticalPath: criticalPath,
+            downscaleDetail: downscaleDetail)
     }
 }
 

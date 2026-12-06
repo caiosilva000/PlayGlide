@@ -2580,10 +2580,11 @@ private final class PreviewRenderer: NSObject, CAMetalDisplayLinkDelegate {
                 drawable.addPresentedHandler { presented in
                     mailbox.recordPresentation(
                         frameMetadata, at: presented.presentedTime, submittedAt: submittedAt, attempt: attempt,
-                        drawable: actualSize, target: targetTime)
+                        drawable: actualSize, target: targetTime, targetPresentation: targetTime)
                 }
             }
             let latestGPUExecution = self.latestGPUExecution
+            let completedFrameID = frame.id
             command.addCompletedHandler { completed in
                 withExtendedLifetime(frame) {}
                 let gpuDuration =
@@ -2594,7 +2595,7 @@ private final class PreviewRenderer: NSObject, CAMetalDisplayLinkDelegate {
                 }
                 mailbox.completeGPU(
                     generation: frame.generation, submittedAt: submittedAt, completedAt: mediaHostTime(),
-                    gpuDuration: gpuDuration, error: completed.error)
+                    gpuDuration: gpuDuration, error: completed.error, frameID: completedFrameID)
             }
             // Schedule presentation through the command buffer so WindowServer never races ahead of GPU scheduling.
             command.present(drawable)

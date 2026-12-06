@@ -43,17 +43,18 @@ struct WindowFrameGeometry: Sendable, Equatable {
         self.scaleFactor = scaleFactor
     }
 
-    func fittedRect(output: VideoSize) -> CGRect {
-        let factor = min(CGFloat(output.width) / content.width, CGFloat(output.height) / content.height)
+    func fittedRect(output: VideoSize, allowUpscale: Bool = true) -> CGRect {
+        let rawFactor = min(CGFloat(output.width) / content.width, CGFloat(output.height) / content.height)
+        let factor = allowUpscale ? rawFactor : min(1, rawFactor)
         return CGRect(
             x: (CGFloat(output.width) - content.width * factor) / 2,
             y: (CGFloat(output.height) - content.height * factor) / 2,
             width: content.width * factor, height: content.height * factor)
     }
 
-    func fittedImage(_ image: CIImage, output: VideoSize) -> CIImage {
+    func fittedImage(_ image: CIImage, output: VideoSize, allowUpscale: Bool = true) -> CIImage {
         let bounds = CGRect(x: 0, y: 0, width: output.width, height: output.height)
-        let target = fittedRect(output: output)
+        let target = fittedRect(output: output, allowUpscale: allowUpscale)
         let factor = target.width / content.width
         let transform = CGAffineTransform(
             a: factor, b: 0, c: 0, d: factor,
@@ -521,6 +522,7 @@ actor WindowCaptureSource: VideoCaptureSource {
         var lastSampled: Int64?
         let mailbox = self.mailbox
         let generation = self.generation
+        let allowUpscale = resolution == .fixed || !WindowCaptureSizing.preserveExtremeAspectEnabled
         let convertPending: (PendingWindowSurface) throws -> VideoFrame = { pending in
             guard let pixel = CMSampleBufferGetImageBuffer(pending.sampleBuffer) else {
                 throw PipelineError(AppText("窗口采集没有图像缓冲", "Window capture returned no image buffer."))
@@ -534,10 +536,11 @@ actor WindowCaptureSource: VideoCaptureSource {
             let image = CIImage(cvPixelBuffer: pixel, options: [.applyCleanAperture: false])
             let rendered = VideoFrame(
                 pixelBuffer: try converter.render(
-                    pending.geometry.fittedImage(image, output: pending.outputSize), pool: pool),
+                    pending.geometry.fittedImage(image, output: pending.outputSize, allowUpscale: allowUpscale),
+                    pool: pool),
                 presentationTime: pending.presentationTime,
                 duration: pending.duration, sequence: pending.sequence, arrivalTime: pending.arrivalTime,
-                contentRect: pending.geometry.fittedRect(output: pending.outputSize),
+                contentRect: pending.geometry.fittedRect(output: pending.outputSize, allowUpscale: allowUpscale),
                 windowStamp: WindowFrameStamp(
                     sequence: pending.sequence, pts: pending.presentationTime, epoch: pending.epoch))
             mailbox?.capture(rendered, generation: generation, tracksTimeline: false)
@@ -718,13 +721,16 @@ final class WindowFrameReceiver: NSObject, SCStreamOutput, SCStreamDelegate {
                 guard let pool else {
                     throw PipelineError(AppText("无法建立窗口像素池", "Could not create the window pixel buffer pool."))
                 }
+                let allowUpscale = !adaptive || !WindowCaptureSizing.preserveExtremeAspectEnabled
                 let image = CIImage(cvPixelBuffer: pixel, options: [.applyCleanAperture: false])
                 let frame = VideoFrame(
                     // Copy into an owned surface before returning the system's reusable capture buffer.
-                    pixelBuffer: try converter.render(geometry.fittedImage(image, output: outputSize), pool: pool),
+                    pixelBuffer: try converter.render(
+                        geometry.fittedImage(image, output: outputSize, allowUpscale: allowUpscale), pool: pool),
                     presentationTime: time,
                     duration: resolvedDuration,
-                    sequence: sequence, arrivalTime: arrival, contentRect: geometry.fittedRect(output: outputSize),
+                    sequence: sequence, arrivalTime: arrival,
+                    contentRect: geometry.fittedRect(output: outputSize, allowUpscale: allowUpscale),
                     windowStamp: WindowFrameStamp(sequence: sequence, pts: time, epoch: timestamps.epoch))
                 sequence += 1
                 mailbox.capture(frame, generation: generation, tracksTimeline: false)

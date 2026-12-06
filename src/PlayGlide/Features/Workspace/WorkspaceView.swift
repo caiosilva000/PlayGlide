@@ -241,7 +241,8 @@ struct WorkspaceView: View {
     private var statusDotColor: Color {
         if model.errorMessage != nil || model.signalWarning != nil { return .orange }
         switch model.state {
-        case .running: return model.waitingForInput ? .orange : colorScheme.workspaceAccent
+        case .running:
+            return (model.waitingForInput || model.waitingForPresentation) ? .orange : colorScheme.workspaceAccent
         case .starting, .stopping: return .yellow
         case .idle: return Color.primary.opacity(0.35)
         }
@@ -258,6 +259,9 @@ struct WorkspaceView: View {
         case .running:
             if model.waitingForInput {
                 return language.text("等待信号", "Waiting for Signal")
+            }
+            if model.waitingForPresentation {
+                return language.text("等待呈现", "Waiting for Display")
             }
             return activeModeTag
         }
@@ -520,7 +524,8 @@ private struct PreviewPanel: View {
 
     private var unobstructedFullscreen: Bool {
         model.immersive && model.active && model.hasOutput
-            && model.errorMessage == nil && !model.waitingForInput && !model.hasBlockingSignalWarning
+            && model.errorMessage == nil && !model.waitingForInput && !model.waitingForPresentation
+            && !model.hasBlockingSignalWarning
     }
 
     private var showsFullscreenOverlays: Bool {
@@ -633,6 +638,22 @@ private struct PreviewPanel: View {
                             .controlSize(.large)
                             .tint(colorScheme.workspaceAccent)
                         Text(language.text("正在等待 HDMI 信号…", "Waiting for HDMI Signal…"))
+                            .font(.title3.weight(.medium))
+                            .foregroundStyle(.white)
+                    }
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 18)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                }
+                .allowsHitTesting(false)
+            } else if model.waitingForPresentation {
+                ZStack {
+                    panelShape.fill(Color.black.opacity(0.35))
+                    VStack(spacing: 12) {
+                        ProgressView()
+                            .controlSize(.large)
+                            .tint(colorScheme.workspaceAccent)
+                        Text(language.text("已收到画面，正在等待显示呈现…", "Video received, waiting for display presentation…"))
                             .font(.title3.weight(.medium))
                             .foregroundStyle(.white)
                     }
