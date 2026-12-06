@@ -629,6 +629,9 @@ struct LivePresentationController: Sendable {
 
     static let minimumSevereExecution = 0.1
     private static let readinessWindow = 1.0
+    private static let decoupledArrivalWindow = 2.0
+    private static let decoupledComputeWindow = 4.0
+    private static let decoupledSafetyMargin = 0.002
     private static let maximumReadinessHold = 2.0
     private static let minimumReadinessSamples = 8
     private static let passthroughDecayConfirmationFrames = 8
@@ -655,7 +658,18 @@ struct LivePresentationController: Sendable {
     static let adaptiveDelayFloorEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_ADAPTIVE_DELAY_FLOOR"] != "0"
 
+    /// Avoid double-counting transport arrival jitter (`2 * clock.jitter`) on top of empirical `p95(requiredDelay)`
+    /// by bounding `target` with a decoupled compositional upper bound:
+    /// `min(baselineTarget, max(p95 + 2 ms, p98_2s(arrival - anchor) + p98_4s(compute + phase) + 2 ms))`
+    /// (`PLAYGLIDE_DECOUPLED_PLAYOUT_BOUND=1`, opt-in pending real-device ABBA and soak verification).
+    static let decoupledPlayoutBoundEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_DECOUPLED_PLAYOUT_BOUND"] == "1"
+
     private var samples: [Sample] = []
+    private var arrivalSamples: [Sample] = []
+    private var computeSamples: [Sample] = []
+    private var fullScaleComputeSamples: [Double] = []
+    private var fullScaleComputeFloor = 0.0
     private var resumeSampleWindow: (oldest: Double, expires: Double)?
     private var needsResumeSeed = false
     private var passthroughActive = false
@@ -672,6 +686,7 @@ struct LivePresentationController: Sendable {
     private var settlingAfterBootstrap = false
     private let adaptiveShrinkCooldown: Bool
     private let adaptiveDelayFloor: Bool
+    private let decoupledPlayoutBound: Bool
     private let preservesLongPassthroughHold: Bool
     private var overrunEndedAt: Double?
     private var previousInterval = 0.0
@@ -691,16 +706,19 @@ struct LivePresentationController: Sendable {
     init(
         adaptiveShrinkCooldown: Bool = LivePresentationController.adaptiveShrinkCooldownEnabled,
         preservesLongPassthroughHold: Bool = ContentCadence.highRefresh120HzHysteresisEnabled,
-        adaptiveDelayFloor: Bool = LivePresentationController.adaptiveDelayFloorEnabled
+        adaptiveDelayFloor: Bool = LivePresentationController.adaptiveDelayFloorEnabled,
+        decoupledPlayoutBound: Bool = LivePresentationController.decoupledPlayoutBoundEnabled
     ) {
         self.adaptiveShrinkCooldown = adaptiveShrinkCooldown
         self.preservesLongPassthroughHold = preservesLongPassthroughHold
         self.adaptiveDelayFloor = adaptiveDelayFloor
+        self.decoupledPlayoutBound = decoupledPlayoutBound
     }
 
     mutating func resetTiming(retainingReadinessAt now: Double? = nil, preservingClock: Bool = false) {
         if !preservingClock {
             clock = CaptureClock()
+            arrivalSamples.removeAll(keepingCapacity: true)
         }
         recoveryCosts.removeAll()
         hasWorkInCurrentTiming = false
@@ -737,6 +755,10 @@ struct LivePresentationController: Sendable {
 
     private mutating func clearReadiness() {
         samples.removeAll(keepingCapacity: true)
+        arrivalSamples.removeAll(keepingCapacity: true)
+        computeSamples.removeAll(keepingCapacity: true)
+        fullScaleComputeSamples.removeAll(keepingCapacity: true)
+        fullScaleComputeFloor = 0
         resumeSampleWindow = nil
         needsResumeSeed = false
         passthroughActive = false
@@ -839,6 +861,16 @@ struct LivePresentationController: Sendable {
         if let resumeSampleWindow, now >= resumeSampleWindow.expires { self.resumeSampleWindow = nil }
         let oldest = min(now - Self.readinessWindow, resumeSampleWindow?.oldest ?? now)
         samples.removeAll { $0.time < oldest || now < $0.time }
+        if decoupledPlayoutBound {
+            let arrivalOldest = min(
+                now - Self.decoupledArrivalWindow,
+                resumeSampleWindow.map { $0.oldest - (Self.decoupledArrivalWindow - Self.readinessWindow) } ?? now)
+            arrivalSamples.removeAll { $0.time < arrivalOldest || now < $0.time }
+            let computeOldest = min(
+                now - Self.decoupledComputeWindow,
+                resumeSampleWindow.map { $0.oldest - (Self.decoupledComputeWindow - Self.readinessWindow) } ?? now)
+            computeSamples.removeAll { $0.time < computeOldest || now < $0.time }
+        }
         let outputInterval = interval / Double(multiplier)
         let extra = max(0, bufferedFrames - 1) * outputInterval
         let bootstrap = samples.count < Self.minimumReadinessSamples
@@ -860,8 +892,28 @@ struct LivePresentationController: Sendable {
         }
         // Leave up to one high-refresh scanout of headroom when UVC delivery wanders.
         let readinessMargin = learnsCaptureBursts ? min(outputInterval / 2, max(0.001, 2 * clock.jitter)) : 0.001
+        let baselineTarget = p95 + readinessMargin
+        let targetBase: Double
+        if decoupledPlayoutBound, learnsCaptureBursts,
+            arrivalSamples.count >= Self.minimumReadinessSamples,
+            computeSamples.count >= Self.minimumReadinessSamples
+        {
+            let sortedArrival = arrivalSamples.map(\.required).sorted()
+            let arrivalHigh = max(
+                0,
+                sortedArrival[min(sortedArrival.count - 1, Int(ceil(Double(sortedArrival.count) * 0.98)) - 1)])
+            let sortedCompute = computeSamples.map(\.required).sorted()
+            let computeHigh =
+                sortedCompute[min(sortedCompute.count - 1, Int(ceil(Double(sortedCompute.count) * 0.98)) - 1)]
+            let decoupledTarget = max(
+                p95 + Self.decoupledSafetyMargin,
+                arrivalHigh + computeHigh + Self.decoupledSafetyMargin)
+            targetBase = min(baselineTarget, decoupledTarget)
+        } else {
+            targetBase = baselineTarget
+        }
         // At most two source intervals: sustained overload must bypass FG, never buy unlimited delay.
-        let target = min(interval * 2, max(outputInterval, p95 + readinessMargin + extra))
+        let target = min(interval * 2, max(outputInterval, targetBase + extra))
         if bootstrap {
             selectedDelay = interval + extra
             shrinkNotBefore = now + 0.25
@@ -975,6 +1027,36 @@ struct LivePresentationController: Sendable {
             }
             samples.append(Sample(time: now, required: recordedRequired))
             if samples.count > 64 { samples.removeFirst(samples.count - 64) }
+            if decoupledPlayoutBound, let inputArrival, inputArrival.isFinite, pair.anchor.isFinite {
+                let arrivalOffset = inputArrival - pair.anchor
+                let computeWithPhase = effectiveRequired - arrivalOffset
+                if abs(arrivalOffset) < 0.25, computeWithPhase > 0, computeWithPhase < 2 {
+                    arrivalSamples.append(Sample(time: now, required: arrivalOffset))
+                    if arrivalSamples.count > 192 { arrivalSamples.removeFirst(arrivalSamples.count - 192) }
+                    if !reducedLatencyScale {
+                        fullScaleComputeSamples.append(computeWithPhase)
+                        if fullScaleComputeSamples.count > 16 {
+                            fullScaleComputeSamples.removeFirst(fullScaleComputeSamples.count - 16)
+                        }
+                        if fullScaleComputeSamples.count >= Self.minimumReadinessSamples {
+                            let sortedComputeFull = fullScaleComputeSamples.sorted()
+                            fullScaleComputeFloor =
+                                sortedComputeFull[
+                                    min(
+                                        sortedComputeFull.count - 1,
+                                        Int(ceil(Double(sortedComputeFull.count) * 0.75)) - 1)]
+                        }
+                    }
+                    let recordedCompute: Double
+                    if adaptiveDelayFloor, reducedLatencyScale, fullScaleComputeFloor > 0 {
+                        recordedCompute = max(computeWithPhase, fullScaleComputeFloor)
+                    } else {
+                        recordedCompute = computeWithPhase
+                    }
+                    computeSamples.append(Sample(time: now, required: recordedCompute))
+                    if computeSamples.count > 320 { computeSamples.removeFirst(computeSamples.count - 320) }
+                }
+            }
             if pair.bootstrap { selectedDelay = pair.delay }
         }
         // Keep a bounded native probe window. One moderate scheduling spike must not
