@@ -54,7 +54,7 @@
   <tr>
     <td width="50%" valign="top">
       <h3>저지연 Direct Metal 출력</h3>
-      <p>사전 컴파일된 Metal 셰이더와 <code>CAMetalDisplayLink</code>를 통해 <code>CAMetalLayer</code>에 직접 렌더링하며, 120 Hz ProMotion 같은 고주사율 디스플레이에서 지연 선택 스케줄링을 적용합니다. 전체 화면에서 일정 시간 입력이 없으면 UI와 커서를 숨겨 Direct-to-Display 스캔아웃을 유지합니다.</p>
+      <p>사전 컴파일된 Metal 셰이더와 <code>CAMetalDisplayLink</code>를 통해 <code>CAMetalLayer</code>에 직접 렌더링하며, 장시간 부하에서도 부드러움을 유지하는 적응형 저지연 스케줄링과 USB 캡처 카드 콜드 스타트 검은 화면 자동 복구를 지원합니다. 전체 화면에서 일정 시간 입력이 없으면 UI와 커서를 숨겨 Direct-to-Display 스캔아웃을 유지합니다.</p>
     </td>
     <td width="50%" valign="top">
       <h3>실시간 전환 &amp; 좌우 분할 비교</h3>
@@ -112,7 +112,7 @@
 
 | 영역 | 옵션 |
 | :--- | :--- |
-| **신호 소스** | **Capture Card**(USB HDMI UVC, 비압축 120 Hz 지원) 또는 **Window**(네이티브 `ScreenCaptureKit` 창 선택 및 실행 중 창 전환) |
+| **신호 소스** | **Capture Card**(USB HDMI UVC, 비압축 120 Hz 및 콜드 스타트 자동 복구 지원) 또는 **Window**(네이티브 `ScreenCaptureKit` 창 선택, 저지연 직접 합성, 실행 중 창 전환 및 실시간 리사이즈 지원) |
 | **콘텐츠 케이던스** | **Detect Repeated Frames**(30-over-60 / 29.97-over-59.94 자동 중복 제거, 네이티브 60/120 fps 자동 패스스루) 또는 **Keep All Input Frames** |
 | **프레임 보간** | **Off (Passthrough)**, **2× (30 → 60 / 60 → 120)**(**High Detail 1080p** / **Low Latency 720p**), 120 Hz 입력에서의 **3× (40 → 120)**, 및 급격한 카메라 회전용 선택형 **Fast-Pan Guard** |
 | **표시 및 절전** | **Low Latency** / **Steady Playback** 스케줄링 및 **Low Latency (Performance Hold)** / **Power Saving** 응답 설정 |

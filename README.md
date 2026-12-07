@@ -54,7 +54,7 @@ Play in a window, expanded viewport, or unobstructed fullscreen with **2× real-
   <tr>
     <td width="50%" valign="top">
       <h3>Low-Latency Direct Metal Display</h3>
-      <p>Renders directly to <code>CAMetalLayer</code> via <code>CAMetalDisplayLink</code> using precompiled Metal shaders and late-selection scheduling on high-refresh displays (e.g., 120 Hz ProMotion). Fullscreen mode hides UI chrome and cursor after inactivity to preserve Direct-to-Display scanout.</p>
+      <p>Renders directly to <code>CAMetalLayer</code> via <code>CAMetalDisplayLink</code> using precompiled Metal shaders, adaptive low-latency pacing that stays smooth under sustained load, and automatic cold-start black-screen recovery for USB capture cards. Fullscreen mode hides UI chrome and cursor after inactivity to preserve Direct-to-Display scanout.</p>
     </td>
     <td width="50%" valign="top">
       <h3>Live Switching &amp; Split Comparison</h3>
@@ -112,7 +112,7 @@ Play in a window, expanded viewport, or unobstructed fullscreen with **2× real-
 
 | Area | Options |
 | :--- | :--- |
-| **Signal Source** | **Capture Card** (USB HDMI UVC, including 120 Hz uncompressed modes) or **Window** (native `ScreenCaptureKit` window picker with live window switching) |
+| **Signal Source** | **Capture Card** (USB HDMI UVC, including 120 Hz uncompressed modes and automatic cold-start recovery) or **Window** (native `ScreenCaptureKit` window picker with low-latency fused preview, live window switching, and seamless dynamic resizing) |
 | **Content Cadence** | **Detect Repeated Frames** (auto-deduplicates 30-over-60 / 29.97-over-59.94 and passes native 60/120 fps through) or **Keep All Input Frames** |
 | **Interpolation** | **Off (Passthrough)**, **2× (30 → 60 / 60 → 120)** with **High Detail (1080p Engine)** and **Low Latency (720p Engine)** tiers, **3× (40 → 120)** on 120 Hz inputs, and optional **Fast-Pan Guard** for extreme camera swings |
 | **Presentation & Power** | **Low Latency** / **Steady Playback** scheduling and **Low Latency (Performance Hold)** / **Power Saving** response preference |

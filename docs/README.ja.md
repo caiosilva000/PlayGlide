@@ -54,7 +54,7 @@
   <tr>
     <td width="50%" valign="top">
       <h3>低遅延 Direct Metal 表示</h3>
-      <p>プリコンパイル済み Metal シェーダーと <code>CAMetalDisplayLink</code> により <code>CAMetalLayer</code> へ直接レンダリングし、120 Hz ProMotion などの高リフレッシュレート画面では遅延選択スケジューリングを活用します。フルスクリーン時に操作がない場合は UI とカーソルを自動で非表示にし、Direct-to-Display スキャンアウトを維持します。</p>
+      <p>プリコンパイル済み Metal シェーダーと <code>CAMetalDisplayLink</code> により <code>CAMetalLayer</code> へ直接レンダリングし、長時間負荷下でも滑らかさを保つ適応型低遅延スケジューリングと USB キャプチャカードのコールドスタート黒画面自動復旧を備えています。フルスクリーン時に操作がない場合は UI とカーソルを自動で非表示にし、Direct-to-Display スキャンアウトを維持します。</p>
     </td>
     <td width="50%" valign="top">
       <h3>ライブ切替 &amp; 左右分割比較</h3>
@@ -112,7 +112,7 @@
 
 | カテゴリ | オプション |
 | :--- | :--- |
-| **信号ソース** | **Capture Card**（USB HDMI UVC、非圧縮 120 Hz 対応）または **Window**（ネイティブ `ScreenCaptureKit` ウィンドウ選択・ライブ切替対応） |
+| **信号ソース** | **Capture Card**（USB HDMI UVC、非圧縮 120 Hz・コールドスタート自動復旧対応）または **Window**（ネイティブ `ScreenCaptureKit` ウィンドウ選択・低遅延ダイレクト合成・ライブ切替・動的リサイズ対応） |
 | **コンテンツケイデンス** | **Detect Repeated Frames**（30-over-60 / 29.97-over-59.94 を自動重複除去し、ネイティブ 60/120 fps はパススルー）または **Keep All Input Frames** |
 | **フレーム補間** | **Off (Passthrough)**、**2× (30 → 60 / 60 → 120)**（**High Detail 1080p** / **Low Latency 720p** の 2 段階）、120 Hz 入力での **3× (40 → 120)**、および激しいカメラ回転向けのオプション **Fast-Pan Guard** |
 | **表示・省電力モード** | **Low Latency** / **Steady Playback** スケジューリング、および **Low Latency (Performance Hold)** / **Power Saving** 応答設定 |
