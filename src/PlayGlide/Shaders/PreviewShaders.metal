@@ -2062,3 +2062,193 @@ fragment half4 previewHybridFragment(
     if (u.split.z > 0.0f) rgb = saturate(rgb + half3(triangularDither(px, full2LSBDither) * half(u.split.z)));
     return half4(rgb, half(1.0));
 }
+static inline half3 sampleBGRAPixels(
+    texture2d<half, access::sample> tex, float2 uv, SourceUniforms src, bool windowAA
+) {
+    if (windowAA) {
+        float2 d = src.fitMax.zw;
+        float2 uv0 = clamp(uv + float2(-d.x, -d.y), src.clampRect.xy, src.clampRect.zw);
+        float2 uv1 = clamp(uv + float2( d.x, -d.y), src.clampRect.xy, src.clampRect.zw);
+        float2 uv2 = clamp(uv + float2(-d.x,  d.y), src.clampRect.xy, src.clampRect.zw);
+        float2 uv3 = clamp(uv + float2( d.x,  d.y), src.clampRect.xy, src.clampRect.zw);
+        return (tex.sample(previewSampler, uv0).rgb
+              + tex.sample(previewSampler, uv1).rgb
+              + tex.sample(previewSampler, uv2).rgb
+              + tex.sample(previewSampler, uv3).rgb) * half(0.25);
+    }
+    return tex.sample(previewSampler, uv).rgb;
+}
+// Opt-in EXP-4: fused single-pass hybrid midpoint decode for 32BGRA sources (window capture),
+// eliminating the full-resolution 32BGRA intermediate write/readback and CPU waitUntilCompleted()
+// while leaving the 4K 420v previewHybridFragment hot path bit-exact untouched.
+fragment half4 previewHybridBGRAFragment(
+    PreviewVertex in [[stage_in]],
+    texture2d<half, access::sample> aTex [[texture(0)]],
+    texture2d<half, access::sample> bTex [[texture(1)]],
+    texture2d<half, access::sample> lowATex [[texture(2)]],
+    texture2d<half, access::sample> lowAChroma [[texture(3)]],
+    texture2d<half, access::sample> lowBTex [[texture(4)]],
+    texture2d<half, access::sample> lowBChroma [[texture(5)]],
+    texture2d<half, access::sample> lowMidTex [[texture(6)]],
+    texture2d<half, access::sample> lowMidChroma [[texture(7)]],
+    constant HybridPreviewUniforms &u [[buffer(0)]]
+) {
+    float2 px = in.position.xy;
+    SourceUniforms src = u.primary;
+    if (px.x < src.fitRect.x || px.x >= src.fitMax.x || px.y < src.fitRect.y || px.y >= src.fitMax.y) {
+        return half4(half3(0.0h), half(1.0));
+    }
+    uint postFlags = uint(u.post.y + 0.5f);
+    bool bilateralChroma = (postFlags & 1u) != 0u;
+    bool full2LSBDither = (postFlags & 8u) != 0u;
+    bool bt2020 = src.flags.x < -0.5f;
+    uint lowHDRMode = bt2020 ? 3u : 0u;
+    float colorMode = src.flags.y;
+    half rcasStrength = half(u.post.x);
+    if (u.split.x > 0.5f && px.x < u.split.y) {
+        half3 orig = sampleSourcePreFinalize(aTex, aTex, src, px, false, false, true);
+        if (rcasStrength > half(0.001)) {
+            half3 n = sampleSourcePreFinalize(aTex, aTex, src, px + float2(0.0f, -1.0f), false, false, true);
+            half3 s = sampleSourcePreFinalize(aTex, aTex, src, px + float2(0.0f, 1.0f), false, false, true);
+            half3 e = sampleSourcePreFinalize(aTex, aTex, src, px + float2(1.0f, 0.0f), false, false, true);
+            half3 w = sampleSourcePreFinalize(aTex, aTex, src, px + float2(-1.0f, 0.0f), false, false, true);
+            orig = previewApplyRCAS(orig, n, s, e, w, rcasStrength, bt2020);
+        }
+        orig = finalizePreviewColor(orig, colorMode);
+        if (u.split.z > 0.0f) orig = saturate(orig + half3(triangularDither(px, full2LSBDither) * half(u.split.z)));
+        return half4(orig, half(1.0));
+    }
+    float2 normalized = (px - src.fitRect.xy) * src.fitRect.zw;
+    float2 uv = clamp(fma(normalized, src.uvRect.zw, src.uvRect.xy), src.clampRect.xy, src.clampRect.zw);
+    uint qualityFlags = uint(u.weights.w + 0.5f);
+    bool edgeRefine = (qualityFlags & 1u) != 0u;
+    bool iconEnvelope = (qualityFlags & 16u) != 0u;
+    bool adaptiveCAS = (qualityFlags & 32u) != 0u;
+    bool identityLow = (qualityFlags & 64u) != 0u;
+    bool motionOOBGuard = (qualityFlags & 256u) != 0u;
+    bool shaderGatherOpt = (qualityFlags & 512u) != 0u;
+    bool vtBorderGuard = (qualityFlags & 8192u) != 0u;
+    half tHalf = half(u.weights.x);
+    float2 pxUVStep = src.fitRect.zw * src.uvRect.zw;
+    bool windowAA = u.split.w > 0.5f && src.fitMax.z > 0.0f;
+    float srcPixelsPerOutPixel = windowAA ? (float(aTex.get_width()) * src.fitMax.z * 4.0f) : 1.0f;
+    half detailScale = windowAA ? half(1.0f - smoothstep(1.0f, 2.0f, srcPixelsPerOutPixel)) : half(1.0);
+
+    bool lowStatic = false;
+    if (u.weights.y > 0.5f) {
+        half3 la = previewLowBlur(lowATex, lowAChroma, uv, lowHDRMode);
+        half3 lb = previewLowBlur(lowBTex, lowBChroma, uv, lowHDRMode);
+        lowStatic = length(la - lb) < half(0.012);
+    }
+    half staticW = half(0.0);
+    half3 staticRGB = half3(0.0);
+    if (lowStatic) {
+        half3 ca = sampleBGRAPixels(aTex, uv, src, windowAA);
+        half3 cb = sampleBGRAPixels(bTex, uv, src, windowAA);
+        staticW = previewReverseSmoothstep(half(0.022), half(0.011), length(ca - cb));
+        if (iconEnvelope && staticW > half(0.001)) {
+            staticW *= half(1.0) - previewIconEnvelopeRelease(
+                lowATex, lowAChroma, lowBTex, lowBChroma, lowMidTex, lowMidChroma, uv);
+        }
+        staticRGB = mix(ca, cb, tHalf);
+        if (staticW >= half(0.999)) {
+            half3 outStatic = staticRGB;
+            if (rcasStrength > half(0.001)) {
+                half3 cN = mix(
+                    aTex.sample(previewSampler, clamp(uv + float2(0.0f, -pxUVStep.y), src.clampRect.xy, src.clampRect.zw)).rgb,
+                    bTex.sample(previewSampler, clamp(uv + float2(0.0f, -pxUVStep.y), src.clampRect.xy, src.clampRect.zw)).rgb,
+                    tHalf);
+                half3 cS = mix(
+                    aTex.sample(previewSampler, clamp(uv + float2(0.0f, pxUVStep.y), src.clampRect.xy, src.clampRect.zw)).rgb,
+                    bTex.sample(previewSampler, clamp(uv + float2(0.0f, pxUVStep.y), src.clampRect.xy, src.clampRect.zw)).rgb,
+                    tHalf);
+                half3 cE = mix(
+                    aTex.sample(previewSampler, clamp(uv + float2(pxUVStep.x, 0.0f), src.clampRect.xy, src.clampRect.zw)).rgb,
+                    bTex.sample(previewSampler, clamp(uv + float2(pxUVStep.x, 0.0f), src.clampRect.xy, src.clampRect.zw)).rgb,
+                    tHalf);
+                half3 cW = mix(
+                    aTex.sample(previewSampler, clamp(uv + float2(-pxUVStep.x, 0.0f), src.clampRect.xy, src.clampRect.zw)).rgb,
+                    bTex.sample(previewSampler, clamp(uv + float2(-pxUVStep.x, 0.0f), src.clampRect.xy, src.clampRect.zw)).rgb,
+                    tHalf);
+                outStatic = previewApplyRCAS(outStatic, cN, cS, cE, cW, rcasStrength, bt2020);
+            }
+            half3 rgb = finalizePreviewColor(outStatic, colorMode);
+            if (u.split.z > 0.0f) rgb = saturate(rgb + half3(triangularDither(px, full2LSBDither) * half(u.split.z)));
+            return half4(rgb, half(1.0));
+        }
+    }
+
+    half midY;
+    if (windowAA && srcPixelsPerOutPixel > 2.0f) {
+        float2 d = src.fitMax.zw;
+        float2 uv0 = clamp(uv + float2(-d.x, -d.y), src.clampRect.xy, src.clampRect.zw);
+        float2 uv1 = clamp(uv + float2( d.x, -d.y), src.clampRect.xy, src.clampRect.zw);
+        float2 uv2 = clamp(uv + float2(-d.x,  d.y), src.clampRect.xy, src.clampRect.zw);
+        float2 uv3 = clamp(uv + float2( d.x,  d.y), src.clampRect.xy, src.clampRect.zw);
+        half mLuma = (lowMidTex.sample(previewSampler, uv0).r
+                    + lowMidTex.sample(previewSampler, uv1).r
+                    + lowMidTex.sample(previewSampler, uv2).r
+                    + lowMidTex.sample(previewSampler, uv3).r) * half(0.25);
+        midY = saturate(previewNv12Luma(mLuma));
+    } else {
+        bool identityOutputMatch = shaderGatherOpt && identityLow
+            && abs(pxUVStep.x * float(lowMidTex.get_width()) - 1.0f) < 1e-3f
+            && abs(pxUVStep.y * float(lowMidTex.get_height()) - 1.0f) < 1e-3f;
+        half midRaw = identityOutputMatch
+            ? lowMidTex.sample(previewSampler, uv).r
+            : half(previewCatmullRom(lowMidTex, uv, edgeRefine, shaderGatherOpt));
+        midY = saturate(previewNv12Luma(midRaw));
+    }
+    half midRawY = clamp(fma(midY, half(219.0 / 255.0), half(16.0 / 255.0)), half(16.0 / 255.0), half(235.0 / 255.0));
+    half2 midUV = bilateralChroma
+        ? sampleBilateralChroma(lowMidTex, lowMidChroma, uv, float2(0.0f), midRawY, shaderGatherOpt)
+        : lowMidChroma.sample(previewSampler, uv).rg;
+    half vtBorderCorruptW = vtBorderGuard
+        ? previewVTVerticalBorderGuard(
+            lowATex, lowAChroma, lowBTex, lowBChroma, lowMidTex, uv, float2(0.0f), tHalf, midY, midUV)
+        : half(0.0);
+
+    half y = midY;
+    half casGain = (adaptiveCAS ? half(1.45) : half(1.0)) * (half(1.0) - vtBorderCorruptW);
+    half casStrength = half(u.weights.z) * casGain * detailScale;
+    if (casStrength > half(0.001)) {
+        float2 casStep = 0.75f / float2(lowMidTex.get_width(), lowMidTex.get_height());
+        float2 uvN = motionOOBGuard ? clamp(uv + float2(0.0f, -casStep.y), src.clampRect.xy, src.clampRect.zw) : (uv + float2(0.0f, -casStep.y));
+        float2 uvS = motionOOBGuard ? clamp(uv + float2(0.0f,  casStep.y), src.clampRect.xy, src.clampRect.zw) : (uv + float2(0.0f,  casStep.y));
+        float2 uvE = motionOOBGuard ? clamp(uv + float2( casStep.x, 0.0f), src.clampRect.xy, src.clampRect.zw) : (uv + float2( casStep.x, 0.0f));
+        float2 uvW = motionOOBGuard ? clamp(uv + float2(-casStep.x, 0.0f), src.clampRect.xy, src.clampRect.zw) : (uv + float2(-casStep.x, 0.0f));
+        half n = saturate(previewNv12Luma(lowMidTex.sample(previewSampler, uvN).r));
+        half so = saturate(previewNv12Luma(lowMidTex.sample(previewSampler, uvS).r));
+        half e = saturate(previewNv12Luma(lowMidTex.sample(previewSampler, uvE).r));
+        half w = saturate(previewNv12Luma(lowMidTex.sample(previewSampler, uvW).r));
+        half mn = min(y, min(min(n, so), min(e, w)));
+        half mx = max(y, max(max(n, so), max(e, w)));
+        half amp = clamp(min(mn, half(1.0) - mx) / max(mx, half(1e-4)), half(0.0), half(1.0));
+        half kCas = max(-casStrength * sqrt(amp), half(-0.20));
+        y = clamp((y + kCas * (n + so + e + w)) / (half(1.0) + half(4.0) * kCas), mn, mx);
+    }
+    if (rcasStrength > half(0.001) && staticW <= half(0.5)) {
+        float2 fN = motionOOBGuard ? clamp(uv + float2(0.0f, -pxUVStep.y), src.clampRect.xy, src.clampRect.zw) : (uv + float2(0.0f, -pxUVStep.y));
+        float2 fS = motionOOBGuard ? clamp(uv + float2(0.0f,  pxUVStep.y), src.clampRect.xy, src.clampRect.zw) : (uv + float2(0.0f,  pxUVStep.y));
+        float2 fE = motionOOBGuard ? clamp(uv + float2( pxUVStep.x, 0.0f), src.clampRect.xy, src.clampRect.zw) : (uv + float2( pxUVStep.x, 0.0f));
+        float2 fW = motionOOBGuard ? clamp(uv + float2(-pxUVStep.x, 0.0f), src.clampRect.xy, src.clampRect.zw) : (uv + float2(-pxUVStep.x, 0.0f));
+        half rC = (shaderGatherOpt && !windowAA) ? midY : saturate(previewNv12Luma(lowMidTex.sample(previewSampler, uv).r));
+        half rN = saturate(previewNv12Luma(lowMidTex.sample(previewSampler, fN).r));
+        half rS = saturate(previewNv12Luma(lowMidTex.sample(previewSampler, fS).r));
+        half rE = saturate(previewNv12Luma(lowMidTex.sample(previewSampler, fE).r));
+        half rW = saturate(previewNv12Luma(lowMidTex.sample(previewSampler, fW).r));
+        half effectiveRCAS = rcasStrength * (half(1.0) - vtBorderCorruptW);
+        y = previewApplyLumaRCAS(
+            y, saturate(y + (rN - rC)), saturate(y + (rS - rC)),
+            saturate(y + (rE - rC)), saturate(y + (rW - rC)), effectiveRCAS);
+    }
+
+    half2 cbcr = fma(midUV, half(255.0 / 224.0), half(-128.0 / 224.0));
+    half3 color = decodeYCbCr(y, cbcr, lowHDRMode);
+    if (staticW > half(0.001)) {
+        color = mix(color, staticRGB, staticW);
+    }
+    half3 rgb = finalizePreviewColor(color, colorMode);
+    if (u.split.z > 0.0f) rgb = saturate(rgb + half3(triangularDither(px, full2LSBDither) * half(u.split.z)));
+    return half4(rgb, half(1.0));
+}

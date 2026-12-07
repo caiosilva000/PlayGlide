@@ -86,6 +86,7 @@ final class PreviewImageRenderer {
     private struct HybridPipelineKey: Hashable {
         let format: UInt
         let hasMotion: Bool
+        let isBGRA: Bool
     }
     private struct SelectMotionKey: Hashable {
         let hasForwardMotion: Bool
@@ -246,6 +247,7 @@ final class PreviewImageRenderer {
                 device: device,
                 requiredFunctions: [
                     "previewVertex", "previewFragment", "previewSelectMotion", "previewHybridFragment",
+                    "previewHybridBGRAFragment",
                 ],
                 shaderFile: "PreviewShaders.metal")
             renderLibrary = loaded.library
@@ -932,9 +934,12 @@ final class PreviewImageRenderer {
             pixelBuffer: recipe.current, presentationTime: frame.video.presentationTime,
             duration: frame.video.duration, sequence: frame.video.sequence, arrivalTime: frame.video.arrivalTime,
             contentRect: contentRect)
-        guard let srcA = metalSource(for: prevVideo), let srcB = metalSource(for: currVideo),
-            let aChroma = srcA.chroma, let bChroma = srcB.chroma
-        else { return false }
+        guard let srcA = metalSource(for: prevVideo), let srcB = metalSource(for: currVideo) else { return false }
+        if recipe.isBGRA {
+            guard !srcA.isNV12, !srcB.isNV12 else { return false }
+        } else {
+            guard srcA.chroma != nil, srcB.chroma != nil else { return false }
+        }
         func mapNV12Planes(_ buffer: CVReadOnlyPixelBuffer, size: VideoSize) -> (
             luma: any MTLTexture, chroma: any MTLTexture, views: [CVMetalTexture]
         )? {
@@ -962,7 +967,7 @@ final class PreviewImageRenderer {
         var forwardMotionView: CVMetalTexture?
         var activeMotionDetailTexture: (any MTLTexture)?
         var useMotion = false
-        if let precomputed = recipe.precomputedMotionDetail,
+        if !recipe.isBGRA, let precomputed = recipe.precomputedMotionDetail,
             precomputed.isValid(forDevice: device.registryID)
         {
             command.encodeWaitForEvent(precomputed.event, value: precomputed.signalValue)
@@ -970,7 +975,7 @@ final class PreviewImageRenderer {
             activeMotionDetailTexture = precomputed.texture
             precomputedMotionUses += 1
             useMotion = true
-        } else {
+        } else if !recipe.isBGRA {
             if let backward = recipe.motionBackward {
                 backward.withUnsafeBuffer { pixel in
                     guard CVPixelBufferGetPixelFormatType(pixel) == kCVPixelFormatType_TwoComponent16Half else {
@@ -1088,7 +1093,10 @@ final class PreviewImageRenderer {
                 }
             }
         }
-        guard let pipeline = try hybridRenderPipeline(for: destination.pixelFormat, hasMotion: useMotion) else {
+        guard
+            let pipeline = try hybridRenderPipeline(
+                for: destination.pixelFormat, hasMotion: useMotion, isBGRA: recipe.isBGRA)
+        else {
             return false
         }
         let descriptor = MTLRenderPassDescriptor()
@@ -1153,18 +1161,30 @@ final class PreviewImageRenderer {
                 Float(qualityFlags)),
             post: SIMD4<Float>(rcasStrength, postFlags, 0, 0))
         encoder.setRenderPipelineState(pipeline)
-        encoder.setFragmentTexture(srcA.primary, index: 0)
-        encoder.setFragmentTexture(aChroma, index: 1)
-        encoder.setFragmentTexture(srcB.primary, index: 2)
-        encoder.setFragmentTexture(bChroma, index: 3)
-        encoder.setFragmentTexture(lowA.luma, index: 4)
-        encoder.setFragmentTexture(lowA.chroma, index: 5)
-        encoder.setFragmentTexture(lowB.luma, index: 6)
-        encoder.setFragmentTexture(lowB.chroma, index: 7)
-        encoder.setFragmentTexture(lowMid.luma, index: 8)
-        encoder.setFragmentTexture(lowMid.chroma, index: 9)
-        if useMotion, let detailTex = activeMotionDetailTexture {
-            encoder.setFragmentTexture(detailTex, index: 10)
+        if recipe.isBGRA {
+            encoder.setFragmentTexture(srcA.primary, index: 0)
+            encoder.setFragmentTexture(srcB.primary, index: 1)
+            encoder.setFragmentTexture(lowA.luma, index: 2)
+            encoder.setFragmentTexture(lowA.chroma, index: 3)
+            encoder.setFragmentTexture(lowB.luma, index: 4)
+            encoder.setFragmentTexture(lowB.chroma, index: 5)
+            encoder.setFragmentTexture(lowMid.luma, index: 6)
+            encoder.setFragmentTexture(lowMid.chroma, index: 7)
+        } else {
+            guard let aChroma = srcA.chroma, let bChroma = srcB.chroma else { return false }
+            encoder.setFragmentTexture(srcA.primary, index: 0)
+            encoder.setFragmentTexture(aChroma, index: 1)
+            encoder.setFragmentTexture(srcB.primary, index: 2)
+            encoder.setFragmentTexture(bChroma, index: 3)
+            encoder.setFragmentTexture(lowA.luma, index: 4)
+            encoder.setFragmentTexture(lowA.chroma, index: 5)
+            encoder.setFragmentTexture(lowB.luma, index: 6)
+            encoder.setFragmentTexture(lowB.chroma, index: 7)
+            encoder.setFragmentTexture(lowMid.luma, index: 8)
+            encoder.setFragmentTexture(lowMid.chroma, index: 9)
+            if useMotion, let detailTex = activeMotionDetailTexture {
+                encoder.setFragmentTexture(detailTex, index: 10)
+            }
         }
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<HybridPreviewUniforms>.stride, index: 0)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
@@ -1216,22 +1236,33 @@ final class PreviewImageRenderer {
         return pipeline
     }
 
-    private func hybridRenderPipeline(for pixelFormat: MTLPixelFormat, hasMotion: Bool) throws -> (
+    private func hybridRenderPipeline(
+        for pixelFormat: MTLPixelFormat, hasMotion: Bool, isBGRA: Bool = false
+    ) throws -> (
         any MTLRenderPipelineState
     )? {
-        let key = HybridPipelineKey(format: pixelFormat.rawValue, hasMotion: hasMotion)
+        let resolvedMotion = isBGRA ? false : hasMotion
+        let key = HybridPipelineKey(format: pixelFormat.rawValue, hasMotion: resolvedMotion, isBGRA: isBGRA)
         if let existing = hybridRenderPipelines[key] { return existing }
         guard let renderLibrary,
             let vertex = renderLibrary.makeFunction(name: "previewVertex")
         else { return nil }
-        let constants = MTLFunctionConstantValues()
-        var motion = hasMotion
-        var fwd = false
-        var sampleMid = false
-        constants.setConstantValue(&motion, type: .bool, index: 0)
-        constants.setConstantValue(&fwd, type: .bool, index: 1)
-        constants.setConstantValue(&sampleMid, type: .bool, index: 2)
-        let fragment = try renderLibrary.makeFunction(name: "previewHybridFragment", constantValues: constants)
+        let fragment: any MTLFunction
+        if isBGRA {
+            guard let bgraFragment = renderLibrary.makeFunction(name: "previewHybridBGRAFragment") else {
+                return nil
+            }
+            fragment = bgraFragment
+        } else {
+            let constants = MTLFunctionConstantValues()
+            var motion = resolvedMotion
+            var fwd = false
+            var sampleMid = false
+            constants.setConstantValue(&motion, type: .bool, index: 0)
+            constants.setConstantValue(&fwd, type: .bool, index: 1)
+            constants.setConstantValue(&sampleMid, type: .bool, index: 2)
+            fragment = try renderLibrary.makeFunction(name: "previewHybridFragment", constantValues: constants)
+        }
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexFunction = vertex
         descriptor.fragmentFunction = fragment

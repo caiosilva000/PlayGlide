@@ -332,6 +332,11 @@ final class HybridInterpolator {
     static let vtAligned1080Enabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_VT_ALIGN_1056"] != "0"
     static let alignedHD1080Size = VideoSize(width: 1920, height: 1056)
+    /// Opt-in EXP-4: fuse 32BGRA hybrid composition (used by ScreenCaptureKit window capture) directly
+    /// into the Metal preview render pass, avoiding full-frame 32BGRA intermediate write/readback and
+    /// synchronous `waitUntilCompleted()` (`PLAYGLIDE_DEFERRED_BGRA=1`; default OFF until ABBA verified).
+    static let deferredBGRAComposeEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_DEFERRED_BGRA"] == "1"
 
     let input: VideoSize
     let low: VideoSize
@@ -450,6 +455,7 @@ final class HybridInterpolator {
     var haloSuppressOverride: Bool?
     var bilateralFlowRescueOverride: Bool?
     var vtBorderGuardOverride: Bool?
+    var deferredBGRAComposeOverride: Bool?
 
     /// Queries VideoToolbox low-latency interpolation dimension limits on macOS 27+, falling back to macOS 26's
     /// 1080p / 360p bounds when running on macOS 26 or compiling with the Xcode 26 SDK.
@@ -1426,9 +1432,61 @@ final class HybridInterpolator {
                 return (true, false)
             }
         }
+        func isDirectBGRA(_ buffer: CVReadOnlyPixelBuffer) -> (valid: Bool, hdr10: Bool, needsRec709: Bool) {
+            buffer.withUnsafeBuffer { pixel in
+                guard CVPixelBufferGetIOSurface(pixel) != nil,
+                    CVPixelBufferGetPixelFormatType(pixel) == kCVPixelFormatType_32BGRA,
+                    CVPixelBufferGetWidth(pixel) == input.width,
+                    CVPixelBufferGetHeight(pixel) == input.height,
+                    ((CVBufferCopyAttachment(pixel, kCVImageBufferFieldCountKey, nil) as? NSNumber)?.intValue ?? 1)
+                        == 1
+                else { return (false, false, false) }
+                let isHDR10 = PixelConverter.isHDR10PQ(pixel)
+                let needsRec709: Bool
+                if isHDR10 {
+                    needsRec709 = false
+                } else if let colorSpace = CVBufferCopyAttachment(pixel, kCVImageBufferCGColorSpaceKey, nil) {
+                    if CFEqual(colorSpace, PixelConverter.rec709) {
+                        needsRec709 = true
+                    } else if CFEqual(colorSpace, PixelConverter.sRGB) {
+                        needsRec709 = false
+                    } else {
+                        return (false, false, false)
+                    }
+                } else if let transfer = CVBufferCopyAttachment(pixel, kCVImageBufferTransferFunctionKey, nil)
+                    as? String
+                {
+                    if transfer == kCVImageBufferTransferFunction_ITU_R_709_2 as String {
+                        needsRec709 = true
+                    } else if transfer == kCVImageBufferTransferFunction_sRGB as String {
+                        needsRec709 = false
+                    } else {
+                        return (false, false, false)
+                    }
+                } else {
+                    needsRec709 = false
+                }
+                return (true, isHDR10, needsRec709)
+            }
+        }
         let prevCheck = isDirectNV12(previous.pixelBuffer)
         let currCheck = isDirectNV12(current.pixelBuffer)
-        guard prevCheck.valid, currCheck.valid, prevCheck.hdr10 == currCheck.hdr10 else { return nil }
+        let recipeHDR10: Bool
+        let recipeIsBGRA: Bool
+        if prevCheck.valid && currCheck.valid && prevCheck.hdr10 == currCheck.hdr10 {
+            recipeHDR10 = prevCheck.hdr10
+            recipeIsBGRA = false
+        } else if deferredBGRAComposeOverride ?? Self.deferredBGRAComposeEnabled {
+            let prevBGRA = isDirectBGRA(previous.pixelBuffer)
+            let currBGRA = isDirectBGRA(current.pixelBuffer)
+            guard prevBGRA.valid, currBGRA.valid, prevBGRA.hdr10 == currBGRA.hdr10,
+                prevBGRA.needsRec709 == currBGRA.needsRec709
+            else { return nil }
+            recipeHDR10 = prevBGRA.hdr10
+            recipeIsBGRA = true
+        } else {
+            return nil
+        }
         let activeLow = lowSize ?? low
         let resolvedSelectPrev =
             selectPreviousLow
@@ -1442,10 +1500,10 @@ final class HybridInterpolator {
             (resolvedSelectPrev != nil && resolvedSelectCurr != nil)
             ? (selectLowSize ?? motionSize) : nil
         let precomputed: PrecomputedMotionDetail?
-        if precomputeMotionDetail, let motionField {
+        if precomputeMotionDetail, !recipeIsBGRA, let motionField {
             precomputed = self.precomputeMotionDetail(
                 previousLow: previousLow, currentLow: currentLow, midpoint: midpoint,
-                phase: phase, motionField: motionField, isHDR10PQ: prevCheck.hdr10,
+                phase: phase, motionField: motionField, isHDR10PQ: recipeHDR10,
                 sharpenStrength: sharpenStrength, lowSize: activeLow,
                 selectPreviousLow: resolvedSelectPrev, selectCurrentLow: resolvedSelectCurr,
                 selectLowSize: resolvedSelectLowSize)
@@ -1455,11 +1513,12 @@ final class HybridInterpolator {
         return HybridPreviewRecipe(
             previous: previous.pixelBuffer, current: current.pixelBuffer,
             previousLow: previousLow, currentLow: currentLow, midpoint: midpoint,
-            motionBackward: motionField?.backward, motionForward: motionField?.forward,
+            motionBackward: recipeIsBGRA ? nil : motionField?.backward,
+            motionForward: recipeIsBGRA ? nil : motionField?.forward,
             phase: phase, sharpenStrength: sharpenStrength ?? detailMode.sharpenStrength,
             restoresStaticPixels: restoresStaticPixels,
             inputSize: input, lowSize: activeLow, motionSize: motionSize, forwardMotionSize: forwardMotionSize,
-            selectSize: selectSize, isHDR10PQ: prevCheck.hdr10,
+            selectSize: selectSize, isHDR10PQ: recipeHDR10, isBGRA: recipeIsBGRA,
             precomputedMotionDetail: precomputed,
             selectPreviousLow: resolvedSelectPrev, selectCurrentLow: resolvedSelectCurr,
             selectLowSize: resolvedSelectLowSize)

@@ -167,6 +167,7 @@ struct HybridPreviewRecipe: Sendable {
     let forwardMotionSize: VideoSize
     let selectSize: VideoSize
     let isHDR10PQ: Bool
+    let isBGRA: Bool
     let precomputedMotionDetail: PrecomputedMotionDetail?
     let selectPreviousLow: CVReadOnlyPixelBuffer?
     let selectCurrentLow: CVReadOnlyPixelBuffer?
@@ -179,7 +180,7 @@ struct HybridPreviewRecipe: Sendable {
         motionForward: CVReadOnlyPixelBuffer?, phase: Float, sharpenStrength: Float,
         restoresStaticPixels: Bool, inputSize: VideoSize, lowSize: VideoSize,
         motionSize: VideoSize, forwardMotionSize: VideoSize, selectSize: VideoSize,
-        isHDR10PQ: Bool, precomputedMotionDetail: PrecomputedMotionDetail? = nil,
+        isHDR10PQ: Bool, isBGRA: Bool = false, precomputedMotionDetail: PrecomputedMotionDetail? = nil,
         selectPreviousLow: CVReadOnlyPixelBuffer? = nil, selectCurrentLow: CVReadOnlyPixelBuffer? = nil,
         selectLowSize: VideoSize? = nil
     ) {
@@ -199,6 +200,7 @@ struct HybridPreviewRecipe: Sendable {
         self.forwardMotionSize = forwardMotionSize
         self.selectSize = selectSize
         self.isHDR10PQ = isHDR10PQ
+        self.isBGRA = isBGRA
         self.precomputedMotionDetail = precomputedMotionDetail
         self.selectPreviousLow = selectPreviousLow
         self.selectCurrentLow = selectCurrentLow
