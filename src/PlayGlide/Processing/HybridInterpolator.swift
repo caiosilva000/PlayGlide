@@ -332,11 +332,11 @@ final class HybridInterpolator {
     static let vtAligned1080Enabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_VT_ALIGN_1056"] != "0"
     static let alignedHD1080Size = VideoSize(width: 1920, height: 1056)
-    /// Opt-in EXP-4: fuse 32BGRA hybrid composition (used by ScreenCaptureKit window capture) directly
+    /// Fuse 32BGRA hybrid composition (used by ScreenCaptureKit window capture) directly
     /// into the Metal preview render pass, avoiding full-frame 32BGRA intermediate write/readback and
-    /// synchronous `waitUntilCompleted()` (`PLAYGLIDE_DEFERRED_BGRA=1`; default OFF until ABBA verified).
+    /// synchronous `waitUntilCompleted()` (`PLAYGLIDE_DEFERRED_BGRA=0` opts out for A/B rollback).
     static let deferredBGRAComposeEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_DEFERRED_BGRA"] == "1"
+        ProcessInfo.processInfo.environment["PLAYGLIDE_DEFERRED_BGRA"] != "0"
 
     let input: VideoSize
     let low: VideoSize

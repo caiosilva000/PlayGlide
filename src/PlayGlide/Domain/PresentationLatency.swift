@@ -666,9 +666,9 @@ struct LivePresentationController: Sendable {
     /// `min(baselineTarget, max(p95 + 2 ms, p98_2s(arrival - anchor) + p98_4s(compute + phase) + 2 ms))`,
     /// with closed-loop AIMD backoff toward `baselineTarget` upon observed `MTLDrawable.presentedTime` misses
     /// relative to `CAMetalDisplayLink.Update.targetPresentationTimestamp`
-    /// (`PLAYGLIDE_DECOUPLED_PLAYOUT_BOUND=1`, opt-in pending real-device ABBA and soak verification).
+    /// (`PLAYGLIDE_DECOUPLED_PLAYOUT_BOUND=0` opts out for A/B rollback).
     static let decoupledPlayoutBoundEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_DECOUPLED_PLAYOUT_BOUND"] == "1"
+        ProcessInfo.processInfo.environment["PLAYGLIDE_DECOUPLED_PLAYOUT_BOUND"] != "0"
 
     private var samples: [Sample] = []
     private var arrivalSamples: [Sample] = []
