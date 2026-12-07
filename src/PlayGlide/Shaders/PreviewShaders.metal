@@ -1399,20 +1399,20 @@ static inline half previewVTVerticalBorderGuard(
     texture2d<half, access::sample> lowMidTex,
     float2 uv,
     float2 lowChromaOffset,
-    SourceUniforms src,
     half tHalf,
     thread half &midY,
     thread half2 &midUV
 ) {
     uint lowH = lowMidTex.get_height();
     if ((lowH & 15u) == 0u) return half(0.0);
-    float vRel = clamp((uv.y - src.uvRect.y) / max(src.uvRect.w, 1e-6f), 0.0f, 1.0f);
-    float lowEdgePx = min(vRel, 1.0f - vRel) * float(lowH);
+    // Apple VT operates on the full physical lowMidTex buffer (VTFrameProcessorFrame carries no contentRect),
+    // so vertical clamp-to-zero padding occurs strictly at physical uv.y in {0, 1}, matching HybridShaders.metal.
+    float lowEdgePx = min(uv.y, 1.0f - uv.y) * float(lowH);
     if (lowEdgePx >= 16.0f) return half(0.0);
 
-    float inDir = vRel < 0.5f ? 1.0f : -1.0f;
+    float inDir = uv.y < 0.5f ? 1.0f : -1.0f;
     float cStepY = 2.0f / float(lowH);
-    float2 uvIn = clamp(uv + float2(0.0f, inDir * 2.0f * cStepY), src.clampRect.xy, src.clampRect.zw);
+    float2 uvIn = clamp(uv + float2(0.0f, inDir * 2.0f * cStepY), float2(0.0f), float2(1.0f));
 
     half2 cA0 = lowAChroma.sample(previewSampler, uv + lowChromaOffset).rg;
     half2 cB0 = lowBChroma.sample(previewSampler, uv + lowChromaOffset).rg;
@@ -1634,7 +1634,7 @@ fragment half4 previewHybridFragment(
         : lowMidChroma.sample(previewSampler, uv + lowChromaOffset).rg;
     half vtBorderCorruptW = vtBorderGuard
         ? previewVTVerticalBorderGuard(
-            lowATex, lowAChroma, lowBTex, lowBChroma, lowMidTex, uv, lowChromaOffset, src, tHalf, midY, midUV)
+            lowATex, lowAChroma, lowBTex, lowBChroma, lowMidTex, uv, lowChromaOffset, tHalf, midY, midUV)
         : half(0.0);
     half y = midY;
     half alignedY = midY;
