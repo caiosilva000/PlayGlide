@@ -8,8 +8,69 @@ struct PictureSignature: Sendable, Equatable {
     static let duplicateByteTolerance = 2
     static let duplicateChangedByteLimit = 4
 
+    /// Min/max bounds of the 32×18 sampled channels (`(Y, Cb, Cr)` for 420v/420f or `(B, G, R)` for 32BGRA).
+    struct PixelRangeSummary: Sendable, Equatable {
+        let minX: UInt8
+        let maxX: UInt8
+        let minY: UInt8
+        let maxY: UInt8
+        let minZ: UInt8
+        let maxZ: UInt8
+
+        /// True when all sampled pixels lie within ±2 LSB dithering across every channel.
+        var isFlat: Bool {
+            Int(maxX) - Int(minX) <= PictureSignature.duplicateByteTolerance
+                && Int(maxY) - Int(minY) <= PictureSignature.duplicateByteTolerance
+                && Int(maxZ) - Int(minZ) <= PictureSignature.duplicateByteTolerance
+        }
+    }
+
     let format: UInt32
     let samples: [SIMD3<UInt8>]
+
+    func pixelRangeSummary() -> PixelRangeSummary? {
+        guard let first = samples.first else { return nil }
+        var minX = first.x
+        var maxX = first.x
+        var minY = first.y
+        var maxY = first.y
+        var minZ = first.z
+        var maxZ = first.z
+        for sample in samples {
+            if sample.x < minX { minX = sample.x }
+            if sample.x > maxX { maxX = sample.x }
+            if sample.y < minY { minY = sample.y }
+            if sample.y > maxY { maxY = sample.y }
+            if sample.z < minZ { minZ = sample.z }
+            if sample.z > maxZ { maxZ = sample.z }
+        }
+        return PixelRangeSummary(minX: minX, maxX: maxX, minY: minY, maxY: maxY, minZ: minZ, maxZ: maxZ)
+    }
+
+    /// True when the entire 32×18 grid is spatially flat black for the surface's documented CoreVideo pixel range
+    /// (`CVPixelBuffer.h:56, 79-80`: `'420v'` video-range luma `[16, 235]` / neutral chroma `128`, `'420f'` full-range
+    /// luma `[0, 255]`, `'BGRA'` `[0, 255]`), including all-zero unpopulated DMA buffers (`0, 0, 0`).
+    var isUniformBlack: Bool {
+        guard let range = pixelRangeSummary(), range.isFlat else { return false }
+        switch format {
+        case 0x3432_3076:  // '420v' kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            let zeroDMA = range.maxX == 0 && range.maxY == 0 && range.maxZ == 0
+            let neutralChroma =
+                abs(Int(range.minY) - 128) <= 6 && abs(Int(range.maxY) - 128) <= 6
+                && abs(Int(range.minZ) - 128) <= 6 && abs(Int(range.maxZ) - 128) <= 6
+            return zeroDMA || (range.maxX <= 18 && neutralChroma)
+        case 0x3432_3066:  // '420f' kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+            let zeroDMA = range.maxX == 0 && range.maxY == 0 && range.maxZ == 0
+            let neutralChroma =
+                abs(Int(range.minY) - 128) <= 6 && abs(Int(range.maxY) - 128) <= 6
+                && abs(Int(range.minZ) - 128) <= 6 && abs(Int(range.maxZ) - 128) <= 6
+            return zeroDMA || (range.maxX <= 4 && neutralChroma)
+        case 0x4247_5241:  // 'BGRA' kCVPixelFormatType_32BGRA
+            return range.maxX <= 4 && range.maxY <= 4 && range.maxZ <= 4
+        default:
+            return false
+        }
+    }
 
     func resembles(_ other: Self, size: VideoSize) -> Bool {
         guard isComparable(to: other) else { return false }

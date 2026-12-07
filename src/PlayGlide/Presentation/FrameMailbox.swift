@@ -502,6 +502,7 @@ struct PipelineStatistics: Sendable {
     var hdrFramesSkipped = 0
     var detectedHDR10 = false
     var captureRecoveries = 0
+    var coldBlackRecoveries = 0
     var audioStatus = AppText("未启用", "Disabled")
     var audioFormat: AppText = "—"
     var audioReceived = 0

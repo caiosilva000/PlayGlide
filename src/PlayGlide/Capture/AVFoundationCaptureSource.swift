@@ -6,6 +6,7 @@ import CoreMedia
 import CoreVideo
 import Foundation
 import Synchronization
+import os
 
 actor CaptureCatalog {
     /// Non-capture audio transports that must never be auto-matched as a capture card's companion audio.
@@ -315,6 +316,13 @@ actor AVFoundationCaptureSource: VideoCaptureSource {
     static let offActorSessionControlEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_OFF_ACTOR_SESSION_CONTROL"] != "0"
 
+    /// Perform at most one automatic format-preserving UVC stream re-handshake when a fresh capture session
+    /// outputs only uniform black frames across its initial startup window (`PLAYGLIDE_COLD_BLACK_RECOVERY=0` opts out).
+    static let coldBlackRecoveryEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_COLD_BLACK_RECOVERY"] != "0"
+
+    private static let lifecycleLogger = Logger(subsystem: "com.eliosxie.PlayGlide", category: "CaptureLifecycle")
+
     static func prefersSRGBActiveColorSpace(for colorMode: InputColorMode) -> Bool {
         colorMode == .sdrRec709
     }
@@ -342,11 +350,14 @@ actor AVFoundationCaptureSource: VideoCaptureSource {
     private var observedDeviceIDs: Set<String> = []
     private var recoveryPolicy = CaptureSessionRecoveryPolicy()
     private var recoveryTask: Task<Void, Never>?
+    private var coldBlackRecoveryTask: Task<Void, Never>?
     private var watchdogTask: Task<Void, Never>?
     private var lastFrameReceivedAt: Double = 0
     private var lastWatchdogRecoveryAt: Double = -Double.infinity
     private var sessionStartingSince: Double?
     private var sessionRestartInFlight = false
+    private var coldBlackRecoveryAttempted = false
+    private let coldBlackRecoveryEnabled: Bool
     private var needsRecoveryPolicyReset = false
     private var stopRequested = false
     private var continuation: AsyncThrowingStream<VideoFrame, Error>.Continuation?
@@ -358,7 +369,8 @@ actor AVFoundationCaptureSource: VideoCaptureSource {
 
     init(
         deviceID: String, format: CaptureFormatDescriptor, mailbox: FrameMailbox, generation: UUID,
-        audioEnabled: Bool = false, audioDeviceID: String = "", colorMode: InputColorMode = .sdrRec709
+        audioEnabled: Bool = false, audioDeviceID: String = "", colorMode: InputColorMode = .sdrRec709,
+        coldBlackRecoveryEnabled: Bool = AVFoundationCaptureSource.coldBlackRecoveryEnabled
     ) {
         self.deviceID = deviceID
         self.format = format
@@ -367,6 +379,7 @@ actor AVFoundationCaptureSource: VideoCaptureSource {
         self.audioEnabled = audioEnabled
         self.audioDeviceID = audioDeviceID
         self.colorMode = colorMode
+        self.coldBlackRecoveryEnabled = coldBlackRecoveryEnabled
     }
 
     func start() async throws -> AsyncThrowingStream<VideoFrame, Error> {
@@ -488,8 +501,12 @@ actor AVFoundationCaptureSource: VideoCaptureSource {
         let sink = CaptureDelegate(
             continuation: pair.continuation, format: format, mailbox: mailbox, generation: generation,
             colorMode: colorMode, synchronizationClock: session.synchronizationClock,
+            coldBlackRecoveryEnabled: coldBlackRecoveryEnabled,
             onHealthyFrame: { [weak self] signal in
                 Task { await self?.noteHealthyFrame(signal) }
+            },
+            onColdBlackRecovery: { [weak self] summary in
+                Task { await self?.scheduleColdBlackRecovery(summary) }
             })
         delegate = sink
         do {
@@ -924,11 +941,71 @@ actor AVFoundationCaptureSource: VideoCaptureSource {
         }
     }
 
+    private func scheduleColdBlackRecovery(_ summary: ColdStartBlackFramePolicy.TriggerSummary) {
+        guard coldBlackRecoveryEnabled, !stopRequested, continuation != nil,
+            recoveryTask == nil, coldBlackRecoveryTask == nil, !sessionRestartInFlight, !coldBlackRecoveryAttempted,
+            activeDevice?.isConnected == true, selectedDeviceFormat != nil
+        else { return }
+        coldBlackRecoveryAttempted = true
+        coldBlackRecoveryTask = Task { [weak self] in
+            await self?.performColdBlackRecovery(summary)
+        }
+    }
+
+    private func performColdBlackRecovery(_ summary: ColdStartBlackFramePolicy.TriggerSummary) async {
+        defer { coldBlackRecoveryTask = nil }
+        guard !stopRequested, !Task.isCancelled, continuation != nil,
+            recoveryTask == nil, !sessionRestartInFlight,
+            let device = activeDevice, device.isConnected, let selected = selectedDeviceFormat
+        else { return }
+        sessionRestartInFlight = true
+        defer { sessionRestartInFlight = false }
+        let range = summary.pixelRange
+        let elapsedMs = Int((summary.elapsedSeconds * 1000).rounded())
+        Self.lifecycleLogger.notice(
+            "coldBlackRecovery start blackFrames=\(summary.blackFrameCount, privacy: .public) elapsedMs=\(elapsedMs, privacy: .public) c0=[\(range.minX, privacy: .public)..\(range.maxX, privacy: .public)] c1=[\(range.minY, privacy: .public)..\(range.maxY, privacy: .public)] c2=[\(range.minZ, privacy: .public)..\(range.maxZ, privacy: .public)]"
+        )
+        delegate?.setSynchronizationClock(nil)
+        mailbox.flush(generation)
+        await stopSessionOffActor(removeIO: false)
+        try? await Task.sleep(for: .milliseconds(150))
+        guard !stopRequested, !Task.isCancelled, continuation != nil, device.isConnected else { return }
+        do {
+            let restarted = try await startSessionOffActor(device: device, selected: selected)
+            if stopRequested || Task.isCancelled {
+                if restarted.isRunning {
+                    await stopSessionOffActor(removeIO: false)
+                }
+                return
+            }
+            guard restarted.isRunning else {
+                Self.lifecycleLogger.error("coldBlackRecovery restarted session not running")
+                handleRuntimeError(AppText("冷启动黑屏自动重握手失败", "Cold-start black-frame recovery failed."))
+                return
+            }
+            delegate?.setSynchronizationClock(restarted.syncClock)
+            delegate?.noteColdBlackRecoveryCompleted()
+            lastFrameReceivedAt = mediaHostTime()
+            mailbox.mutate(generation) {
+                $0.captureRecoveries += 1
+                $0.coldBlackRecoveries += 1
+            }
+            Self.lifecycleLogger.notice("coldBlackRecovery completed running=true")
+        } catch {
+            guard !stopRequested, !Task.isCancelled else { return }
+            let message = error.localizedDescription
+            Self.lifecycleLogger.error("coldBlackRecovery failed error=\(message, privacy: .public)")
+            handleRuntimeError(AppText(error: error))
+        }
+    }
+
     private func fail(_ message: AppText) {
         watchdogTask?.cancel()
         watchdogTask = nil
         recoveryTask?.cancel()
         recoveryTask = nil
+        coldBlackRecoveryTask?.cancel()
+        coldBlackRecoveryTask = nil
         continuation?.finish(throwing: PipelineError(message))
     }
 
@@ -939,6 +1016,8 @@ actor AVFoundationCaptureSource: VideoCaptureSource {
         watchdogTask = nil
         recoveryTask?.cancel()
         recoveryTask = nil
+        coldBlackRecoveryTask?.cancel()
+        coldBlackRecoveryTask = nil
         audioMonitor?.stop()
         continuation?.finish()
         continuation = nil
@@ -971,15 +1050,22 @@ enum CaptureHealthSignal: Sendable, Equatable {
 
 /// AVFoundation invokes these methods on exactly one configured serial queue.
 final class CaptureDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
+    private static let lifecycleLogger = Logger(subsystem: "com.eliosxie.PlayGlide", category: "CaptureLifecycle")
+
     let continuation: AsyncThrowingStream<VideoFrame, Error>.Continuation
     let format: CaptureFormatDescriptor
     let mailbox: FrameMailbox
     let generation: UUID
     let colorMode: InputColorMode
     private let synchronizationClock = Mutex<CMClock?>(nil)
+    private let awaitingPostRecoveryFirstFrame = Mutex(false)
+    private let coldBlackRecoveryEnabled: Bool
     private let onHealthyFrame: (@Sendable (CaptureHealthSignal) -> Void)?
+    private let onColdBlackRecovery: (@Sendable (ColdStartBlackFramePolicy.TriggerSummary) -> Void)?
     private let ingest: CaptureFrameIngest
     private var gate = CaptureSampleGate()
+    private var coldBlackPolicy = ColdStartBlackFramePolicy()
+    private var loggedInitialFrameRange = false
     private var sequence: Int64 = 0
     private var activeWarning: AppText?
     private var lastHealthyNotificationAt: Double = -Double.infinity
@@ -988,7 +1074,10 @@ final class CaptureDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferDeleg
     init(
         continuation: AsyncThrowingStream<VideoFrame, Error>.Continuation, format: CaptureFormatDescriptor,
         mailbox: FrameMailbox, generation: UUID, colorMode: InputColorMode = .sdrRec709,
-        synchronizationClock: CMClock? = nil, onHealthyFrame: (@Sendable (CaptureHealthSignal) -> Void)? = nil
+        synchronizationClock: CMClock? = nil,
+        coldBlackRecoveryEnabled: Bool = AVFoundationCaptureSource.coldBlackRecoveryEnabled,
+        onHealthyFrame: (@Sendable (CaptureHealthSignal) -> Void)? = nil,
+        onColdBlackRecovery: (@Sendable (ColdStartBlackFramePolicy.TriggerSummary) -> Void)? = nil
     ) {
         self.continuation = continuation
         self.format = format
@@ -996,7 +1085,9 @@ final class CaptureDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferDeleg
         self.generation = generation
         self.colorMode = colorMode
         self.synchronizationClock.withLock { $0 = synchronizationClock }
+        self.coldBlackRecoveryEnabled = coldBlackRecoveryEnabled
         self.onHealthyFrame = onHealthyFrame
+        self.onColdBlackRecovery = onColdBlackRecovery
         self.ingest = CaptureFrameIngest(colorMode: colorMode)
     }
 
@@ -1006,6 +1097,10 @@ final class CaptureDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferDeleg
 
     func setSynchronizationClock(_ clock: CMClock?) {
         synchronizationClock.withLock { $0 = clock }
+    }
+
+    func noteColdBlackRecoveryCompleted() {
+        awaitingPostRecoveryFirstFrame.withLock { $0 = true }
     }
 
     static func classifyDropReason(attachment: String?) -> CaptureDropReason {
@@ -1108,9 +1203,44 @@ final class CaptureDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferDeleg
                     // Establish an owned immutable boundary; capture-pool aliases never cross executors.
                     // A matching SDR Rec.709 surface is copied plane by plane instead of a GPU round trip.
                     let owned = try ingest.ingest(buffer)
+                    let needsPostRecoveryLog = awaitingPostRecoveryFirstFrame.withLock { pending -> Bool in
+                        guard pending else { return false }
+                        pending = false
+                        return true
+                    }
+                    let needsStartupObservation = !loggedInitialFrameRange || coldBlackPolicy.state == .observing
+                    let resolvedSignature: PictureSignature?
+                    if needsStartupObservation || needsPostRecoveryLog {
+                        let sig =
+                            owned.signature ?? owned.pixelBuffer.withUnsafeBuffer { ContentDetector.sampleRaw($0) }
+                        resolvedSignature = sig
+                        if !loggedInitialFrameRange || needsPostRecoveryLog {
+                            let tag = needsPostRecoveryLog ? "postRecoveryFirstFrame" : "firstFrame"
+                            loggedInitialFrameRange = true
+                            let fmt = fourCC(owned.pixelBuffer.withUnsafeBuffer { CVPixelBufferGetPixelFormatType($0) })
+                            let frameSize = owned.pixelBuffer.size
+                            if let sig, let range = sig.pixelRangeSummary() {
+                                Self.lifecycleLogger.info(
+                                    "\(tag, privacy: .public) fmt=\(fmt, privacy: .public) size=\(frameSize.width, privacy: .public)x\(frameSize.height, privacy: .public) hdr10=\(owned.isHDR10PQ, privacy: .public) c0=[\(range.minX, privacy: .public)..\(range.maxX, privacy: .public)] c1=[\(range.minY, privacy: .public)..\(range.maxY, privacy: .public)] c2=[\(range.minZ, privacy: .public)..\(range.maxZ, privacy: .public)] uniformBlack=\(sig.isUniformBlack, privacy: .public)"
+                                )
+                            } else {
+                                Self.lifecycleLogger.info(
+                                    "\(tag, privacy: .public) fmt=\(fmt, privacy: .public) size=\(frameSize.width, privacy: .public)x\(frameSize.height, privacy: .public) hdr10=\(owned.isHDR10PQ, privacy: .public) signature=nil"
+                                )
+                            }
+                        }
+                        if coldBlackPolicy.state == .observing,
+                            case .triggerRecovery(let summary) = coldBlackPolicy.observe(
+                                at: arrival, signature: sig, enabled: coldBlackRecoveryEnabled)
+                        {
+                            onColdBlackRecovery?(summary)
+                        }
+                    } else {
+                        resolvedSignature = owned.signature
+                    }
                     let frame = VideoFrame(
                         pixelBuffer: owned.pixelBuffer, presentationTime: time, duration: duration,
-                        sequence: sequence, arrivalTime: arrival, pictureSignature: owned.signature)
+                        sequence: sequence, arrivalTime: arrival, pictureSignature: resolvedSignature)
                     sequence += 1
                     let warningChanged = activeWarning != warning
                     activeWarning = warning

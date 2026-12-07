@@ -625,7 +625,7 @@ final class WorkspaceModel {
             \(language.text("启动阶段（授权 / 会话启动 / 启动超时）：", "Startup (auth / session start / stalled): "))\(statistics.videoAuthSeconds.map { String(format: "%.1f ms", $0 * 1000) } ?? "—") / \(statistics.captureSessionStartSeconds.map { String(format: "%.1f ms", $0 * 1000) } ?? "—") / \(statistics.startupSessionStalled ? language.text("是", "Yes") : language.text("否", "No"))
             \(language.text("原始视频回调 / 缓冲覆盖：", "Raw video callbacks / stream overwrites: "))\(statistics.rawVideoCallbacks) / \(statistics.inputOverwrites)
             \(language.text("采集丢弃分类（didDrop / 入口过滤）：", "Capture drop breakdown (didDrop / gate): "))\(Self.formatReasonCounts(statistics.ingressDropReasons)) · \(Self.formatReasonCounts(statistics.gateDropReasons))
-            \(language.text("HDMI 重握手 / HDR 跳过 / 会话恢复：", "HDMI renegotiations / HDR skips / session recoveries: "))\(statistics.formatRehandshakes) / \(statistics.hdrFramesSkipped) / \(statistics.captureRecoveries)
+            \(language.text("HDMI 重握手 / HDR 跳过 / 会话恢复（含冷启黑屏恢复）：", "HDMI renegotiations / HDR skips / session recoveries (cold-black): "))\(statistics.formatRehandshakes) / \(statistics.hdrFramesSkipped) / \(statistics.captureRecoveries) (\(statistics.coldBlackRecoveries))
             \(language.text("信号提醒：", "Signal warning: "))\(statistics.signalWarning?.localized(in: language) ?? language.text("无", "None"))
             \(language.text("去重检测 p50 / p95：", "Duplicate detection p50 / p95: "))\(values(statistics.detectionLatency))
             \(language.text("像素确认 p50 / p95：", "Pixel confirmation p50 / p95: "))\(values(statistics.confirmationLatency))
@@ -875,6 +875,7 @@ final class WorkspaceModel {
                                 + " didDrop=\(didDropCounts) gateDrop=\(gateDropCounts)"
                                 + " authMs=\(authMs) sessionStartMs=\(startMs)"
                                 + " startupStalled=\(statistics.startupSessionStalled)"
+                                + " coldBlackRecoveries=\(statistics.coldBlackRecoveries)"
                                 + " firstCallbackMs=\(firstCallbackMs) firstPresentedMs=\(firstPresentedMs)"
                                 + " firstAudioAnchorMs=\(firstAudioMs)")
                         let encoded = statistics.previewFullRenders + statistics.previewCacheHits

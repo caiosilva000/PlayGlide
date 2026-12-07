@@ -289,6 +289,63 @@ struct CaptureSessionRecoveryPolicy: Sendable {
     }
 }
 
+/// Strictly single-shot startup policy that requests one format-preserving UVC stream re-handshake when a fresh
+/// capture session produces only uniform black frames across its initial startup window (e.g. cold-boot UVC Bulk
+/// streams stuck in FID-sync / data-error black state). Immediately disarms on the first non-black frame and never
+/// loops on legitimate persistent black sources (console powered off, HDCP, or extended loading screens).
+struct ColdStartBlackFramePolicy: Sendable {
+    static let observationWindowSeconds = 1.5
+    static let minimumBlackFrames = 20
+
+    struct TriggerSummary: Sendable, Equatable {
+        let blackFrameCount: Int
+        let elapsedSeconds: Double
+        let pixelRange: PictureSignature.PixelRangeSummary
+    }
+
+    enum State: Sendable, Equatable {
+        case observing
+        case disarmed
+        case triggered
+    }
+
+    enum Decision: Sendable, Equatable {
+        case observing
+        case disarmed
+        case triggerRecovery(TriggerSummary)
+    }
+
+    private(set) var state: State = .observing
+    private(set) var firstBlackAt: Double?
+    private(set) var blackFrameCount = 0
+
+    mutating func observe(at timestamp: Double, signature: PictureSignature?, enabled: Bool) -> Decision {
+        guard enabled else {
+            if state == .observing { state = .disarmed }
+            return .disarmed
+        }
+        guard state == .observing else { return .disarmed }
+        guard timestamp.isFinite else { return .observing }
+        guard let signature, let range = signature.pixelRangeSummary(), signature.isUniformBlack else {
+            state = .disarmed
+            return .disarmed
+        }
+        if let started = firstBlackAt, timestamp >= started {
+            blackFrameCount += 1
+        } else {
+            firstBlackAt = timestamp
+            blackFrameCount = 1
+        }
+        let elapsed = timestamp - (firstBlackAt ?? timestamp)
+        if blackFrameCount >= Self.minimumBlackFrames && elapsed >= Self.observationWindowSeconds {
+            state = .triggered
+            return .triggerRecovery(
+                TriggerSummary(blackFrameCount: blackFrameCount, elapsedSeconds: elapsed, pixelRange: range))
+        }
+        return .observing
+    }
+}
+
 func fourCC(_ value: UInt32) -> String {
     String(bytes: [24, 16, 8, 0].map { UInt8((value >> $0) & 0xff) }, encoding: .ascii) ?? String(value)
 }
