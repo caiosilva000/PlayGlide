@@ -3,6 +3,7 @@ import CoreFoundation
 import CoreGraphics
 import CoreImage
 import CoreVideo
+import Darwin
 import Dispatch
 import Metal
 import MetalFX
@@ -1516,16 +1517,22 @@ final class SystemDisplayHDRController {
     /// (`PLAYGLIDE_STRICT_HDR_DISPLAY=0` restores legacy first-HDR-display fallback for A/B).
     nonisolated static let strictDisplayMatchingEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_STRICT_HDR_DISPLAY"] != "0"
+    static let persistedManagedDisplayIDsKey = "com.eliosxie.PlayGlide.managedHDRDisplayIDs.v1"
 
     private(set) var managedDisplayIDs: Set<Int> = []
     private var bundleLoaded = false
     private let strictDisplayMatching: Bool
+    private let persistence: UserDefaults?
+    private var hasRestoredOrphanedDisplays = false
+    private var terminationSignalSources: [any DispatchSourceSignal] = []
     private var listDisplays: (@MainActor () -> [SystemDisplayHDRDescriptor])?
     private var setPreferHDRModes: (@MainActor (Int, Bool) -> Void)?
     private var fallbackDisplayID: (@MainActor () -> Int?)?
 
     private init() {
         self.strictDisplayMatching = Self.strictDisplayMatchingEnabled
+        self.persistence = .standard
+        restoreOrphanedManagedDisplays()
         NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification, object: nil, queue: .main
         ) { _ in
@@ -1533,18 +1540,70 @@ final class SystemDisplayHDRController {
                 SystemDisplayHDRController.shared.restoreManagedDisplays()
             }
         }
+        installTerminationSignalSources()
     }
 
     init(
         strictDisplayMatching: Bool = SystemDisplayHDRController.strictDisplayMatchingEnabled,
+        persistence: UserDefaults? = nil,
         listDisplays: @escaping @MainActor () -> [SystemDisplayHDRDescriptor],
         setPreferHDRModes: @escaping @MainActor (Int, Bool) -> Void,
         fallbackDisplayID: @escaping @MainActor () -> Int? = { nil }
     ) {
         self.strictDisplayMatching = strictDisplayMatching
+        self.persistence = persistence
         self.listDisplays = listDisplays
         self.setPreferHDRModes = setPreferHDRModes
         self.fallbackDisplayID = fallbackDisplayID
+        restoreOrphanedManagedDisplays()
+    }
+
+    func restoreOrphanedManagedDisplays() {
+        guard !hasRestoredOrphanedDisplays else { return }
+        hasRestoredOrphanedDisplays = true
+        guard let persistence,
+            let stored = persistence.array(forKey: Self.persistedManagedDisplayIDsKey) as? [Int],
+            !stored.isEmpty
+        else { return }
+        managedDisplayIDs.formUnion(stored)
+        restoreManagedDisplays()
+    }
+
+    private func installTerminationSignalSources() {
+        // Dispatch signal sources observe delivery without overriding the default signal
+        // disposition, so SIG_IGN is required before attaching the source
+        // (`man 3 dispatch_source_create`, `MacOSX.sdk/usr/include/dispatch/source.h`).
+        for sig in [SIGTERM, SIGINT] {
+            signal(sig, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+            source.setEventHandler {
+                MainActor.assumeIsolated {
+                    SystemDisplayHDRController.shared.cancelTerminationSignalSources()
+                    SystemDisplayHDRController.shared.restoreManagedDisplays()
+                    NSApplication.shared.terminate(nil)
+                }
+                signal(sig, SIG_DFL)
+                raise(sig)
+            }
+            source.resume()
+            terminationSignalSources.append(source)
+        }
+    }
+
+    private func cancelTerminationSignalSources() {
+        for source in terminationSignalSources {
+            source.cancel()
+        }
+        terminationSignalSources.removeAll()
+    }
+
+    private func persistManagedDisplayIDs() {
+        guard let persistence else { return }
+        if managedDisplayIDs.isEmpty {
+            persistence.removeObject(forKey: Self.persistedManagedDisplayIDsKey)
+        } else {
+            persistence.set(managedDisplayIDs.sorted(), forKey: Self.persistedManagedDisplayIDsKey)
+        }
     }
 
     func update(hdrSessionActive: Bool, policy: SystemHDRPolicy, immersive: Bool, displayID: Int? = nil) {
@@ -1645,6 +1704,7 @@ final class SystemDisplayHDRController {
         guard let target else { return }
         if !target.preferHDRModes {
             managedDisplayIDs.insert(target.displayID)
+            persistManagedDisplayIDs()
             applyPreferHDRModes(true, to: target.displayID)
         }
     }
@@ -1664,6 +1724,7 @@ final class SystemDisplayHDRController {
             }
         }
         managedDisplayIDs.subtract(toRestore)
+        persistManagedDisplayIDs()
     }
 }
 

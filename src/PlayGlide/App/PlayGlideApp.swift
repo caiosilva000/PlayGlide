@@ -52,6 +52,7 @@ struct PlayGlideApp: App {
             .preferredColorScheme(usesLightAppearance ? .light : .dark)
             .frame(minWidth: 1000, minHeight: 680)
             .task {
+                SystemDisplayHDRController.shared.restoreOrphanedManagedDisplays()
                 await workspace.checkForUpdatesIfDue()
                 #if PLAYGLIDE_DEVELOPMENT
                     if ProcessInfo.processInfo.arguments.contains("--demo-autostart") {
