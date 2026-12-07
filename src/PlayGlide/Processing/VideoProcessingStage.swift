@@ -1313,11 +1313,17 @@ actor FrameProcessor: VideoProcessingStage {
 
     private func beginPair(_ frame: VideoFrame, anchor: Double, interval: Double, plan: ProcessingPlan) {
         let learnsCaptureBursts = Self.learnsCaptureBursts(settings: settings, multiplier: plan.multiplier)
+        let now = mediaHostTime()
+        let presentationMiss =
+            (presentation.usesDecoupledPlayoutBound && learnsCaptureBursts)
+            ? mailbox.latestTargetPresentationMiss(for: generation) : nil
         activePair = presentation.beginPair(
             sequence: frame.sequence, pts: frame.presentationTime.seconds, anchor: anchor,
             interval: interval, multiplier: plan.multiplier,
-            bufferedFrames: settings.presentationMode.bufferedFrames, now: mediaHostTime(),
-            learnsCaptureBursts: learnsCaptureBursts)
+            bufferedFrames: settings.presentationMode.bufferedFrames, now: now,
+            learnsCaptureBursts: learnsCaptureBursts,
+            targetPresentationMissCount: presentationMiss?.count ?? 0,
+            lastTargetPresentationMissAt: presentationMiss?.at ?? 0)
         let effectiveMultiplier = (activePair?.evaluate == false || activePair?.probe == true) ? 1 : plan.multiplier
         mailbox.mutate(generation) {
             if $0.activeEffectiveMultiplier != effectiveMultiplier {

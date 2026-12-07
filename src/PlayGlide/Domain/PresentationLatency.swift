@@ -632,6 +632,9 @@ struct LivePresentationController: Sendable {
     private static let decoupledArrivalWindow = 2.0
     private static let decoupledComputeWindow = 4.0
     private static let decoupledSafetyMargin = 0.002
+    private static let decoupledBackoffBaseHold = 4.0
+    private static let decoupledBackoffMaxHold = 12.0
+    private static let decoupledBackoffRecoveryWindow = 6.0
     private static let maximumReadinessHold = 2.0
     private static let minimumReadinessSamples = 8
     private static let passthroughDecayConfirmationFrames = 8
@@ -660,7 +663,9 @@ struct LivePresentationController: Sendable {
 
     /// Avoid double-counting transport arrival jitter (`2 * clock.jitter`) on top of empirical `p95(requiredDelay)`
     /// by bounding `target` with a decoupled compositional upper bound:
-    /// `min(baselineTarget, max(p95 + 2 ms, p98_2s(arrival - anchor) + p98_4s(compute + phase) + 2 ms))`
+    /// `min(baselineTarget, max(p95 + 2 ms, p98_2s(arrival - anchor) + p98_4s(compute + phase) + 2 ms))`,
+    /// with closed-loop AIMD backoff toward `baselineTarget` upon observed `MTLDrawable.presentedTime` misses
+    /// relative to `CAMetalDisplayLink.Update.targetPresentationTimestamp`
     /// (`PLAYGLIDE_DECOUPLED_PLAYOUT_BOUND=1`, opt-in pending real-device ABBA and soak verification).
     static let decoupledPlayoutBoundEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_DECOUPLED_PLAYOUT_BOUND"] == "1"
@@ -670,6 +675,11 @@ struct LivePresentationController: Sendable {
     private var computeSamples: [Sample] = []
     private var fullScaleComputeSamples: [Double] = []
     private var fullScaleComputeFloor = 0.0
+    private var observedPresentationMissCount = 0
+    private var decoupledBackoffFraction = 0.0
+    private var decoupledBackoffHoldUntil = 0.0
+    private var decoupledBackoffHoldSeconds = LivePresentationController.decoupledBackoffBaseHold
+    private var lastDecoupledBackoffUpdateAt = 0.0
     private var resumeSampleWindow: (oldest: Double, expires: Double)?
     private var needsResumeSeed = false
     private var passthroughActive = false
@@ -702,6 +712,8 @@ struct LivePresentationController: Sendable {
     private(set) var clock = CaptureClock()
     var sampleCount: Int { samples.count }
     var hasLearnedDelay: Bool { selectedDelay > 0 || passthroughDelay != nil }
+    var usesDecoupledPlayoutBound: Bool { decoupledPlayoutBound }
+    var currentDecoupledBackoffFraction: Double { decoupledBackoffFraction }
 
     init(
         adaptiveShrinkCooldown: Bool = LivePresentationController.adaptiveShrinkCooldownEnabled,
@@ -759,6 +771,10 @@ struct LivePresentationController: Sendable {
         computeSamples.removeAll(keepingCapacity: true)
         fullScaleComputeSamples.removeAll(keepingCapacity: true)
         fullScaleComputeFloor = 0
+        decoupledBackoffFraction = 0
+        decoupledBackoffHoldUntil = 0
+        decoupledBackoffHoldSeconds = Self.decoupledBackoffBaseHold
+        lastDecoupledBackoffUpdateAt = 0
         resumeSampleWindow = nil
         needsResumeSeed = false
         passthroughActive = false
@@ -834,7 +850,8 @@ struct LivePresentationController: Sendable {
 
     mutating func beginPair(
         sequence: Int64, pts: Double, anchor: Double, interval: Double,
-        multiplier: Int, bufferedFrames: Double, now: Double, learnsCaptureBursts: Bool = false
+        multiplier: Int, bufferedFrames: Double, now: Double, learnsCaptureBursts: Bool = false,
+        targetPresentationMissCount: Int = 0, lastTargetPresentationMissAt: Double = 0
     ) -> LivePairTiming {
         if previousInterval > 0, abs(interval - previousInterval) > max(0.002, previousInterval * 0.3) {
             clearReadiness()
@@ -874,6 +891,11 @@ struct LivePresentationController: Sendable {
         let outputInterval = interval / Double(multiplier)
         let extra = max(0, bufferedFrames - 1) * outputInterval
         let bootstrap = samples.count < Self.minimumReadinessSamples
+        if decoupledPlayoutBound, learnsCaptureBursts {
+            updateDecoupledPresentationBackoff(
+                missCount: targetPresentationMissCount, lastMissAt: lastTargetPresentationMissAt,
+                now: now, bootstrap: bootstrap)
+        }
         let required = samples.map(\.required).sorted()
         var p95 =
             required.isEmpty
@@ -908,7 +930,8 @@ struct LivePresentationController: Sendable {
             let decoupledTarget = max(
                 p95 + Self.decoupledSafetyMargin,
                 arrivalHigh + computeHigh + Self.decoupledSafetyMargin)
-            targetBase = min(baselineTarget, decoupledTarget)
+            let decoupledBase = min(baselineTarget, decoupledTarget)
+            targetBase = decoupledBase + (baselineTarget - decoupledBase) * decoupledBackoffFraction
         } else {
             targetBase = baselineTarget
         }
@@ -975,6 +998,39 @@ struct LivePresentationController: Sendable {
             sequence: sequence, sourcePTS: pts, anchor: anchor, interval: interval,
             multiplier: multiplier, probe: probe, evaluate: !held || probe, bootstrap: bootstrap,
             delay: selectedDelay, resumesAfterHold: resumesAfterHold, learnsCaptureBursts: learnsCaptureBursts)
+    }
+
+    private mutating func updateDecoupledPresentationBackoff(
+        missCount: Int, lastMissAt: Double, now: Double, bootstrap: Bool
+    ) {
+        if lastDecoupledBackoffUpdateAt > 0, now > lastDecoupledBackoffUpdateAt, decoupledBackoffFraction > 0 {
+            if now >= decoupledBackoffHoldUntil {
+                let decayStart = max(lastDecoupledBackoffUpdateAt, decoupledBackoffHoldUntil)
+                let elapsed = max(0, now - decayStart)
+                decoupledBackoffFraction = max(
+                    0, decoupledBackoffFraction - elapsed / Self.decoupledBackoffRecoveryWindow)
+                if decoupledBackoffFraction == 0,
+                    now >= decoupledBackoffHoldUntil + Self.decoupledBackoffRecoveryWindow
+                {
+                    decoupledBackoffHoldSeconds = Self.decoupledBackoffBaseHold
+                }
+            }
+        }
+        lastDecoupledBackoffUpdateAt = now
+        guard missCount > observedPresentationMissCount else { return }
+        observedPresentationMissCount = missCount
+        guard !bootstrap, lastMissAt.isFinite, lastMissAt > 0,
+            now - lastMissAt <= 1.0, lastMissAt - now <= 0.05
+        else { return }
+        if decoupledBackoffFraction > 0
+            || (decoupledBackoffHoldUntil > 0 && now <= decoupledBackoffHoldUntil + 2.0)
+        {
+            decoupledBackoffHoldSeconds = min(Self.decoupledBackoffMaxHold, decoupledBackoffHoldSeconds * 2)
+        } else {
+            decoupledBackoffHoldSeconds = Self.decoupledBackoffBaseHold
+        }
+        decoupledBackoffFraction = 1.0
+        decoupledBackoffHoldUntil = now + decoupledBackoffHoldSeconds
     }
 
     mutating func complete(

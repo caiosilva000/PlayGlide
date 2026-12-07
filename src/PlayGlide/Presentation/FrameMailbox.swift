@@ -729,6 +729,8 @@ final class FrameMailbox: Sendable {
         var latestContentSequence: Int64?
         var lastPresentationTime: Double?
         var needsScanoutDrain = false
+        var targetPresentationMissCount = 0
+        var lastTargetPresentationMissAt: Double = 0
         var surface = PresentationSurfaceStability()
         var outputDurationFilter = MedianDurationFilter()
         var trace: FrameTrace?
@@ -1475,6 +1477,12 @@ final class FrameMailbox: Sendable {
             return true
         }
     }
+    func latestTargetPresentationMiss(for generation: UUID) -> (count: Int, at: Double)? {
+        state.withLock {
+            guard $0.accepting, $0.generation == generation else { return nil }
+            return ($0.targetPresentationMissCount, $0.lastTargetPresentationMissAt)
+        }
+    }
     func recordPresentation(
         _ frame: PresentationFrame, at time: Double, submittedAt: Double? = nil,
         attempt: FramePresentationStatus.Attempt = .first, drawable: VideoSize? = nil,
@@ -1512,6 +1520,14 @@ final class FrameMailbox: Sendable {
                     $0.needsScanoutDrain = true
                 } else if abs(offset) < refresh * 0.36 {
                     $0.needsScanoutDrain = false
+                }
+            }
+            if let targetPresentation, targetPresentation.isFinite, targetPresentation > 0 {
+                let refresh = $0.statistics.displayInterval > 0 ? $0.statistics.displayInterval : (1.0 / 120)
+                let missOffset = time - targetPresentation
+                if missOffset >= refresh * 0.5 && missOffset <= max(0.05, refresh * 4) {
+                    $0.targetPresentationMissCount &+= 1
+                    $0.lastTargetPresentationMissAt = time
                 }
             }
             $0.surface.observe(at: time, drawable: drawable)
