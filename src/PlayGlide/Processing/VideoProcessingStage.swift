@@ -240,7 +240,7 @@ struct AdaptiveFlowScaleController: Sendable {
 protocol VideoProcessingStage: Actor {
     func process(
         _ frame: VideoFrame, resetHistory: InterpolationReset, contentDuration: CMTime?, schedulingInterval: CMTime?,
-        contentWork: Double, contentHitch: Bool, phaseSlipOffset: CMTime,
+        contentWork: Double, contentHitch: Bool, phaseSlipOffset: CMTime, expiredPhaseSlipOffset: CMTime,
         emit: @escaping @Sendable (PresentationFrame) -> Void) async throws
     func reconfigure(to settings: SessionDraft) async
     func reset() async
@@ -611,7 +611,7 @@ actor FrameProcessor: VideoProcessingStage {
     func process(
         _ frame: VideoFrame, resetHistory: InterpolationReset, contentDuration: CMTime? = nil,
         schedulingInterval: CMTime? = nil, contentWork: Double = 0, contentHitch: Bool = false,
-        phaseSlipOffset: CMTime = .zero,
+        phaseSlipOffset: CMTime = .zero, expiredPhaseSlipOffset: CMTime = .zero,
         emit: @escaping @Sendable (PresentationFrame) -> Void
     ) async throws {
         guard inFlight == nil, !resetting else {
@@ -624,7 +624,7 @@ actor FrameProcessor: VideoProcessingStage {
             try await self.processFrame(
                 frame, resetHistory: resetHistory, contentDuration: contentDuration,
                 schedulingInterval: schedulingInterval, contentWork: contentWork, contentHitch: contentHitch,
-                phaseSlipOffset: phaseSlipOffset, emit: emit)
+                phaseSlipOffset: phaseSlipOffset, expiredPhaseSlipOffset: expiredPhaseSlipOffset, emit: emit)
         }
         inFlight = request
         do {
@@ -639,7 +639,7 @@ actor FrameProcessor: VideoProcessingStage {
 
     private func processFrame(
         _ frame: VideoFrame, resetHistory: InterpolationReset, contentDuration: CMTime?, schedulingInterval: CMTime?,
-        contentWork: Double, contentHitch: Bool, phaseSlipOffset: CMTime,
+        contentWork: Double, contentHitch: Bool, phaseSlipOffset: CMTime, expiredPhaseSlipOffset: CMTime,
         emit downstream: @escaping @Sendable (PresentationFrame) -> Void
     ) async throws {
         let started = mediaHostTime()
@@ -710,6 +710,11 @@ actor FrameProcessor: VideoProcessingStage {
                 fastPanGuardWasActive = false
                 mailbox.mutate(generation) { $0.fastPanGuardActive = false }
             }
+        }
+        if CaptureClock.slipExpiryRebaseEnabled, !didReset,
+            expiredPhaseSlipOffset.isNumeric, CMTimeCompare(expiredPhaseSlipOffset, .zero) != 0
+        {
+            presentation.rebaseCaptureClock(ptsShift: expiredPhaseSlipOffset.seconds)
         }
         let period = schedulingInterval?.seconds
         let anchor = presentation.anchor(

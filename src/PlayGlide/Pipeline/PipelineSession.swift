@@ -313,7 +313,8 @@ actor PipelineSession {
                         frame, resetHistory: resetHistory, contentDuration: interval,
                         schedulingInterval: cadence.schedulingInterval,
                         contentWork: duplicateWork + detection, contentHitch: cadence.contentHitch,
-                        phaseSlipOffset: cadence.phaseSlipOffset
+                        phaseSlipOffset: cadence.phaseSlipOffset,
+                        expiredPhaseSlipOffset: cadence.expiredPhaseSlipOffset
                     ) {
                         [mailbox] output in
                         mailbox.enqueue(output, countGenerated: true)

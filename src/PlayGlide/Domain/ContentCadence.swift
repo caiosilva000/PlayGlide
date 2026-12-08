@@ -271,6 +271,9 @@ struct ContentCadence: Sendable {
     private var slipFramesRemaining = 0
     /// Rational phase shift subtracted from raw capture PTS while compensating a burst-shifted transport slip.
     private(set) var phaseSlipOffset: CMTime = .zero
+    /// Synthetic PTS shift (`+expiredSlip`) introduced on this frame when an unclosed `slipOffset` expires
+    /// back to raw `AVCaptureSession.synchronizationClock` PTS on a normal content interval.
+    private(set) var expiredPhaseSlipOffset: CMTime = .zero
     /// The established content period while the current picture follows a held one or makes up for it.
     private(set) var hitchPeriod: CMTime?
     private(set) var resetReason: HistoryResetReason?
@@ -314,6 +317,7 @@ struct ContentCadence: Sendable {
         resetReason = nil
         ingressAffectedCadence = false
         hitchPeriod = nil
+        expiredPhaseSlipOffset = .zero
         let pendingCatchUp = catchUpPeriod
         catchUpPeriod = nil
         recoveredSchedulingPeriod = nil
@@ -484,7 +488,9 @@ struct ContentCadence: Sendable {
                         interval = gap
                         return .keep(reset: false, interval: gap)
                     }
-                    // No compensating short copy arrived within the horizon; return smoothly to raw PTS.
+                    // No compensating short copy arrived within the horizon; return smoothly to raw PTS
+                    // and report the synthetic PTS shift so CaptureClock can rebase without an outlier snap.
+                    expiredPhaseSlipOffset = slipOffset
                     slipOffset = .zero
                     phaseSlipOffset = .zero
                     hitchPeriod = nominalPeriod
@@ -582,8 +588,11 @@ struct ContentCadence: Sendable {
                     pendingHitchGap == nil && nominal >= tick * 1.5
                     && abs(gapSeconds - (nominal + tick)) <= tolerance
                     && (arrivalGap.map {
-                        $0 > 0 && (gapSeconds - $0) >= tick * 0.45
-                            && abs($0 - nominal) <= max(0.006, nominal * 0.25)
+                        let withinArrivalBound =
+                            CaptureClock.slipExpiryRebaseEnabled
+                            ? $0 <= nominal + max(0.006, nominal * 0.25)
+                            : abs($0 - nominal) <= max(0.006, nominal * 0.25)
+                        return $0 > 0 && (gapSeconds - $0) >= tick * 0.45 && withinArrivalBound
                     } ?? false)
                 let shortSlip =
                     pendingHitchGap == nil && nominal >= tick * 1.5

@@ -381,6 +381,10 @@ struct CaptureClock: Sendable {
     /// the zero-queue arrival floor under one-sided UVC burst sawtooth (`PLAYGLIDE_CLOCK_LOWER_ENVELOPE=1`).
     static let lowerEnvelopeEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_CLOCK_LOWER_ENVELOPE"] == "1"
+    /// Rebase `CaptureClock` seamlessly when `ContentCadence` expires an unclosed `phaseSlipOffset`
+    /// back to raw PTS on a normal content interval (`PLAYGLIDE_SLIP_EXPIRY_REBASE=0` opts out for A/B).
+    static let slipExpiryRebaseEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_SLIP_EXPIRY_REBASE"] != "0"
     private static let lockWarmupSamples = 60
     private static let transportJitterFloor = 0.011
     private let tracksLowerEnvelope: Bool
@@ -398,6 +402,15 @@ struct CaptureClock: Sendable {
     ) {
         self.tracksLowerEnvelope = tracksLowerEnvelope
         self.filtersOutlierJitter = filtersOutlierJitter
+    }
+
+    /// Applies the conjugate coordinate shift `-deltaPTS` to `offset` when `ContentCadence` expires a
+    /// synthetic `phaseSlipOffset` (`pacedPTS += deltaPTS`) without a wall-clock arrival discontinuity,
+    /// keeping `anchor = pacedPTS + offset`, `lockedSamples`, `drift`, and learned `jitter` continuous.
+    mutating func rebase(ptsShift deltaPTS: Double) {
+        guard deltaPTS.isFinite, deltaPTS != 0, let currentOffset = offset else { return }
+        offset = currentOffset - deltaPTS
+        outside = 0
     }
 
     mutating func anchor(pts: Double, arrival: Double, interval: Double) -> Double {
@@ -791,6 +804,10 @@ struct LivePresentationController: Sendable {
         settlingAfterBootstrap = false
         overrunEndedAt = nil
         hasWorkInCurrentTiming = false
+    }
+
+    mutating func rebaseCaptureClock(ptsShift deltaPTS: Double) {
+        clock.rebase(ptsShift: deltaPTS)
     }
 
     mutating func anchor(pts: Double, arrival: Double, interval: Double) -> Double {
