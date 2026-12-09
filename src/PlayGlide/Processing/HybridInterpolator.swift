@@ -314,6 +314,13 @@ final class HybridInterpolator {
     static let adaptiveFlowScaleEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_ADAPTIVE_FLOW_SCALE"] != "0"
     static let adaptiveFlowScaleSize = VideoSize(width: 1280, height: 720)
+    /// Zero-lag `3×2` tiled 2D phase-correlation fast-pan pre-switch (Kuglin & Hines 1975; Foroosh et al.
+    /// IEEE TPAMI 2002; Bolme et al. CVPR 2010 PSR; Fischler & Bolles CACM 1981 consensus): detects coherent
+    /// fast pans on the current `(previous, current)` low-res luma pair in ~0.09 ms CPU via `vDSP` 2D FFT
+    /// so onset frames enter 720p Flow Scale immediately without 1-frame lag (`PLAYGLIDE_ADAPTIVE_FLOW_PRESWITCH=0`
+    /// opts out for A/B rollback).
+    static let adaptiveFlowScalePreSwitchEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_ADAPTIVE_FLOW_PRESWITCH"] != "0"
     /// Rescues bounded small-to-medium moving structures (rotating minimap icons, 3rd-person character faces)
     /// blurred by 720p VT using diamond-refined bilateral 1080p matching and native 4K synthesis
     /// (`PLAYGLIDE_BILATERAL_FLOW_RESCUE=0` opts out for A/B rollback).
