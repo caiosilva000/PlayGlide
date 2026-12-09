@@ -44,7 +44,7 @@
   <tr>
     <td width="50%" valign="top">
       <h3>HDR10(BT.2020 PQ) &amp; MetalFX Spatial</h3>
-      <p>SDR(Rec.709), HDR10(BT.2020 PQ) 및 자동 SDR/HDR 신호 감지를 지원하며, <strong>Enhanced Contrast</strong>와 <strong>Reference(BT.2100 PQ)</strong> 두 가지 톤 스타일, 8-bit UVC 디밴딩 옵션, 디스플레이 HDR 자동 전환, 최대 4K의 10-bit <strong>MetalFX Spatial</strong> 업스케일링을 제공합니다.</p>
+      <p>SDR(Rec.709), HDR10(BT.2020 PQ) 및 자동 SDR/HDR 신호 감지를 지원하며, <strong>Enhanced Contrast</strong>와 <strong>Reference(BT.2100 PQ)</strong> 두 가지 톤 스타일, 내장 8-bit UVC 디밴딩, 디스플레이 HDR 자동 전환, 최대 4K의 10-bit <strong>MetalFX Spatial</strong> 업스케일링을 제공합니다.</p>
     </td>
     <td width="50%" valign="top">
       <h3>화면 표시 시점 동기화 HDMI 오디오</h3>
@@ -95,13 +95,34 @@
 
 1. 콘솔에서 **HDCP**를 비활성화합니다(예: PlayStation의 경우 *설정 → 시스템 → HDMI → HDCP 활성화 → 끄기*).
 2. 콘솔의 **HDMI 출력**을 캡처 카드의 **HDMI 입력**에 연결합니다.
-3. 캡처 카드를 **USB**로 Mac에 연결합니다(비압축 1080p60 또는 4K 캡처를 위해 USB 3.0 / 5 Gbps 이상 포트와 케이블 사용을 권장합니다).
+3. 캡처 카드를 **USB**로 Mac에 연결합니다(비압축 4K60 캡처에는 USB 3.2 Gen 2 / 10 Gbps 포트와 케이블을, 1080p60에는 USB 3.0 / 5 Gbps 이상을 권장합니다).
 
-### 3. 플레이 시작
+### 3. Elgato 캡처 카드 설정 (권장)
 
-1. **PlayGlide**를 실행하고 캡처 카드와 원하는 **Capture Format**을 선택(또는 **Window**로 전환해 임의의 macOS 창 보간)한 뒤 **Start Session**(`⌘ Return`)을 클릭합니다.
-2. UVC 장치에서 비디오를 캡처할 수 있도록 메시지가 표시되면 **카메라** 권한을 허용합니다.
-3. 게임 소리를 재생하려면 인스펙터의 **Audio** 스위치를 켜고, 캡처 카드의 동반 HDMI 오디오 스트림을 읽을 수 있도록 **마이크** 권한을 허용합니다.
+**Elgato** 캡처 카드(**Elgato 4K X** 등)를 사용하는 경우, Homebrew에서 **Elgato Capture Device Utility**를 설치하세요 *(macOS용 Elgato Studio에는 수동 `HDR Tonemapping` 끄기 스위치가 없습니다)*:
+
+```bash
+brew install --cask elgato-capture-device-utility
+```
+
+**Elgato Capture Device Utility**를 열고 캡처 카드를 선택한 뒤 아래 두 가지 핵심 설정을 변경하세요:
+
+- **HDR Tonemapping → 끄기(Off)**: 캡처 카드가 콘솔의 원본 **HDR10(BT.2020 PQ)** 신호를 SDR(Rec.709)로 비가역 압축하는 것을 막아, 진짜 HDR10 다이내믹 레인지와 정확한 색상을 유지하고 하드웨어 톤 매핑으로 인한 중복 프레임 지터(30 → 60 fps 보간 리듬 저하)를 방지합니다. (창 모드나 SDR 모니터에서는 PlayGlide 셰이더가 자동으로 PQ → sRGB 톤 매핑을 처리합니다.)
+- **USB 10 Gbps → 켜기(On)**: macOS에서 USB 3.2 Gen 2(10 Gbps) 모드를 활성화하여 비압축 `4K @ 59.94 fps`(`420v`) 캡처 포맷을 사용할 수 있게 합니다.
+- **Audio Input**은 **HDMI Audio**, **HDMI Color Range**는 **Bypass (same as input)**로 유지한 뒤, 설정을 마치면 **Elgato Capture Device Utility를 종료**하고 PlayGlide에서 캡처를 시작하세요.
+
+<p align="center">
+  <img src="assets/elgato-capture-device-utility.png" alt="Elgato Capture Device Utility 권장 설정: HDR Tonemapping 끄기, USB 10 Gbps 켜기" width="620" />
+  <br />
+  <sub><em>Elgato Capture Device Utility의 Elgato 4K X 권장 설정 — <strong>HDR Tonemapping 끄기</strong> 및 <strong>USB 10 Gbps 켜기</strong>.</em></sub>
+</p>
+
+### 4. 플레이 시작
+
+1. **PlayGlide**를 실행하고 캡처 카드와 원하는 **Format**을 선택(PlayStation / Xbox + Elgato 4K X 조합에서는 프레임 레이트 비트 지터를 피하기 위해 `60.00 fps`보다 비압축 **`59.94 fps` · `420v`**를 권장합니다. 또는 **Window**로 전환해 임의의 macOS 창 보간)한 뒤 **Start Session**(`⌘ Return`)을 클릭합니다.
+2. Elgato 4K X 같은 UVC 캡처 카드로 콘솔의 **HDR10**을 입력할 때는 **Color Mode**에서 **HDR10**을 수동으로 선택하세요 — macOS UVC `420v` 스트림은 Rec.709 메타데이터를 보고하므로 **Auto**에서는 HDR10을 자동 감지할 수 없습니다.
+3. UVC 장치에서 비디오를 캡처할 수 있도록 메시지가 표시되면 **카메라** 권한을 허용합니다.
+4. 게임 소리를 재생하려면 인스펙터의 **Audio** 스위치를 켜고, 캡처 카드의 동반 HDMI 오디오 스트림을 읽을 수 있도록 **마이크** 권한을 허용합니다.
 
 > [!TIP]
 > 도구 막대의 지구본 아이콘 또는 상단 메뉴 막대의 **Language / 语言**에서 캡처를 중단하지 않고도 앱 UI 언어를 **English**와 **简体中文** 간에 언제든지 전환할 수 있습니다.
@@ -236,16 +257,16 @@ Xcode IDE를 열지 않고도 Swift 툴체인으로 로컬 `.app` 번들을 직�
 <details>
 <summary><strong>HDR10 화면이 물 빠진 듯 흐릿하거나 하이라이트가 날아갑니다</strong></summary>
 
-1. 원본 BT.2020 PQ 신호가 macOS로 그대로 전달되도록 캡처 카드 전용 유틸리티에서 **하드웨어 HDR→SDR 톤 매핑**을 비활성화하세요.
-2. PlayGlide의 **Color Mode**에서 **HDR10 · BT.2020 PQ**(또는 **Auto**)를 선택하고, Mac 디스플레이에서 HDR이 활성화되어 있는지 확인하세요(또는 **Display HDR**을 *Enable in Fullscreen*으로 유지).
-3. **HDR Tone Style**에서 취향에 맞게 **Enhanced Contrast**와 **Reference (BT.2100 PQ)** 사이를 전환해 보세요.
+1. 원본 BT.2020 PQ 신호가 macOS로 그대로 전달되도록 캡처 카드 전용 유틸리티에서 **하드웨어 HDR→SDR 톤 매핑**을 비활성화하세요(Elgato 카드의 경우 **Elgato Capture Device Utility**에서 **HDR Tonemapping → 끄기**).
+2. PlayGlide의 **Color Mode**에서 **HDR10**을 수동으로 선택하고(Elgato 4K X 같은 UVC `420v` 카드는 macOS에서 Rec.709로 보고되므로 **Auto**로는 HDR10이 자동 활성화되지 않습니다), Mac 디스플레이에서 HDR이 활성화되어 있는지 확인하세요(또는 **Display HDR**을 *Enable in Fullscreen*으로 유지).
+3. **HDR Tone**에서 취향에 맞게 **Enhanced**와 **Reference** 사이를 전환해 보세요.
 
 </details>
 
 <details>
 <summary><strong>오디오가 살짝 밀리거나 앞서 나오는 문제는 어떻게 조정하나요?</strong></summary>
 
-**Play and Sync Capture Audio**를 켜고 **Audio Output** 기기를 확인한 뒤 **Audio Sync Offset** 슬라이더(`-40 ms` ~ `+150 ms`)를 조절하세요. 양수 값은 오디오를 지연시키고(지연이 큰 외부 모니터/TV에 유용), 음수 값은 오디오를 앞당깁니다. 변경 사항은 캡처를 재시작하지 않고 즉시 적용됩니다.
+인스펙터에서 **Audio** 스위치를 켜고 **Devices & Sync Offset**를 펼쳐 **Audio Output** 기기를 확인한 뒤 **Sync Offset** 슬라이더(`-40 ms` ~ `+150 ms`)를 조절하세요. 양수 값은 오디오를 지연시키고(지연이 큰 외부 모니터/TV에 유용), 음수 값은 오디오를 앞당깁니다. 변경 사항은 캡처를 재시작하지 않고 즉시 적용됩니다.
 
 </details>
 

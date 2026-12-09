@@ -44,7 +44,7 @@ Play in a window, expanded viewport, or unobstructed fullscreen with **2× real-
   <tr>
     <td width="50%" valign="top">
       <h3>HDR10 (BT.2020 PQ) &amp; MetalFX Spatial</h3>
-      <p>Supports SDR (Rec.709), HDR10 (BT.2020 PQ), and automatic SDR/HDR signal detection with two tone styles (<strong>Enhanced Contrast</strong> and <strong>Reference BT.2100 PQ</strong>), optional 8-bit UVC debanding, automatic display HDR switching, and 10-bit <strong>MetalFX Spatial</strong> upscaling up to 4K.</p>
+      <p>Supports SDR (Rec.709), HDR10 (BT.2020 PQ), and automatic SDR/HDR signal detection with two tone styles (<strong>Enhanced Contrast</strong> and <strong>Reference BT.2100 PQ</strong>), built-in 8-bit UVC debanding, automatic display HDR switching, and 10-bit <strong>MetalFX Spatial</strong> upscaling up to 4K.</p>
     </td>
     <td width="50%" valign="top">
       <h3>Presentation-Synced HDMI Audio</h3>
@@ -95,13 +95,34 @@ Play in a window, expanded viewport, or unobstructed fullscreen with **2× real-
 
 1. Disable **HDCP** on your console if applicable (for example, on PlayStation: *Settings → System → HDMI → Enable HDCP → Off*).
 2. Connect the console's **HDMI Out** to the capture card's **HDMI In**.
-3. Plug the capture card into your Mac over **USB** (use a USB 3.0 / 5 Gbps+ port and cable for uncompressed 1080p60 or 4K capture).
+3. Plug the capture card into your Mac over **USB** (use a USB 3.2 Gen 2 / 10 Gbps port and cable for uncompressed 4K60 capture, or USB 3.0 / 5 Gbps+ for 1080p60).
 
-### 3. Start Playing
+### 3. Configure Elgato Capture Cards (Recommended)
 
-1. Launch **PlayGlide**, pick your capture card and desired **Capture Format** (or switch to **Window** to interpolate any macOS window), and click **Start Session** (`⌘ Return`).
-2. Grant **Camera** permission when prompted so macOS allows video capture from the UVC device.
-3. For game audio, enable the **Audio** switch in the inspector and grant **Microphone** permission so PlayGlide can read the capture card's companion HDMI audio stream.
+If you use an **Elgato** capture card (such as **Elgato 4K X**), install **Elgato Capture Device Utility** via Homebrew *(Elgato Studio on macOS does not expose the manual `HDR Tonemapping` toggle)*:
+
+```bash
+brew install --cask elgato-capture-device-utility
+```
+
+Open **Elgato Capture Device Utility**, select your device, and configure these two key switches:
+
+- **HDR Tonemapping → Off**: Keeps the console's raw **HDR10 (BT.2020 PQ)** signal intact instead of letting the card irreversibly compress it into SDR (Rec.709), preventing double color conversion and avoiding hardware tone-mapping jitter between duplicate 30 fps frames. (PlayGlide handles PQ → sRGB tone mapping automatically in windowed mode or on SDR displays.)
+- **USB 10 Gbps → On**: Enables USB 3.2 Gen 2 (10 Gbps) mode on macOS, required to expose uncompressed `4K @ 59.94 fps` (`420v`) capture formats.
+- Leave **Audio Input** set to **HDMI Audio** and **HDMI Color Range** set to **Bypass (same as input)**, then **quit** Elgato Capture Device Utility before launching capture in PlayGlide.
+
+<p align="center">
+  <img src="docs/assets/elgato-capture-device-utility.png" alt="Elgato Capture Device Utility recommended settings: HDR Tonemapping Off, USB 10 Gbps On" width="620" />
+  <br />
+  <sub><em>Recommended Elgato 4K X settings in Elgato Capture Device Utility — <strong>HDR Tonemapping Off</strong> and <strong>USB 10 Gbps On</strong>.</em></sub>
+</p>
+
+### 4. Start Playing
+
+1. Launch **PlayGlide**, pick your capture card and desired **Format** (for PlayStation/Xbox on Elgato 4K X, prefer uncompressed **`59.94 fps` · `420v`** over `60.00 fps` to avoid frame-rate beat jitter; or switch to **Window** to interpolate any macOS window), and click **Start Session** (`⌘ Return`).
+2. If your console outputs **HDR10** through a UVC capture card (such as Elgato 4K X), select **HDR10** manually in **Color Mode** — macOS UVC `420v` streams report Rec.709 metadata, so **Auto** cannot detect HDR10 automatically.
+3. Grant **Camera** permission when prompted so macOS allows video capture from the UVC device.
+4. For game audio, enable the **Audio** switch in the inspector and grant **Microphone** permission so PlayGlide can read the capture card's companion HDMI audio stream.
 
 > [!TIP]
 > You can switch the UI language between **English** and **简体中文** at any time from the toolbar globe menu or menu bar (**Language / 语言**) without restarting capture.
@@ -236,16 +257,16 @@ Release builds currently use an ad-hoc signature and are not notarized by Apple.
 <details>
 <summary><strong>HDR10 looks washed out or clips highlights</strong></summary>
 
-1. Disable any **hardware HDR-to-SDR tone mapping** in your capture card's own utility so raw BT.2020 PQ reaches macOS.
-2. Select **HDR10 · BT.2020 PQ** (or **Auto**) in PlayGlide's **Color Mode**, and make sure your Mac display has HDR enabled (or leave **Display HDR** set to *Enable in Fullscreen*).
-3. Switch between **Enhanced Contrast** and **Reference (BT.2100 PQ)** under **HDR Tone Style** to match your preference.
+1. Disable any **hardware HDR-to-SDR tone mapping** in your capture card's own utility (for Elgato cards, turn **HDR Tonemapping → Off** in **Elgato Capture Device Utility**) so raw BT.2020 PQ reaches macOS.
+2. Select **HDR10** in PlayGlide's **Color Mode** (UVC `420v` cards like Elgato 4K X report Rec.709 metadata on macOS, so **Auto** will not trigger HDR10 automatically), and make sure your Mac display has HDR enabled (or leave **Display HDR** set to *Enable in Fullscreen*).
+3. Switch between **Enhanced** and **Reference** under **HDR Tone** to match your preference.
 
 </details>
 
 <details>
 <summary><strong>How do I fix slight audio lag or early sound?</strong></summary>
 
-Enable **Play and Sync Capture Audio**, confirm the **Audio Output** device, and adjust the **Audio Sync Offset** slider (`-40 ms` to `+150 ms`). Positive values delay audio (useful for higher-latency external displays/TVs); negative values advance audio. Changes apply immediately without restarting capture.
+Enable the **Audio** switch in the inspector, expand **Devices & Sync Offset** to confirm **Audio Output**, and adjust the **Sync Offset** slider (`-40 ms` to `+150 ms`). Positive values delay audio (useful for higher-latency external displays/TVs); negative values advance audio. Changes apply immediately without restarting capture.
 
 </details>
 

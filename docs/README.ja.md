@@ -95,13 +95,34 @@
 
 1. ゲーム機側で **HDCP** を無効にします（例：PlayStation の場合は *設定 → システム → HDMI → HDCPを有効にする → オフ*）。
 2. ゲーム機の **HDMI 出力** をキャプチャカードの **HDMI 入力** に接続します。
-3. キャプチャカードを **USB** で Mac に接続します（非圧縮の 1080p60 や 4K キャプチャには USB 3.0 / 5 Gbps 以上のポートとケーブルを使用してください）。
+3. キャプチャカードを **USB** で Mac に接続します（非圧縮の 4K60 キャプチャには USB 3.2 Gen 2 / 10 Gbps 対応ポートとケーブル、1080p60 には USB 3.0 / 5 Gbps 以上を使用してください）。
 
-### 3. プレイを開始
+### 3. Elgato キャプチャカードの設定（推奨）
 
-1. **PlayGlide** を起動し、キャプチャカードと希望の **Capture Format** を選択（または **Window** に切り替えて任意の macOS ウィンドウを補間）して **Start Session**（`⌘ Return`）をクリックします。
-2. UVC デバイスからの映像キャプチャを許可するため、プロンプトが表示されたら **カメラ** 権限を許可します。
-3. ゲーム音声を再生するにはインスペクタの **Audio** スイッチをオンにし、キャプチャカードの付属 HDMI 音声ストリームを読み取れるよう **マイク** 権限を許可します。
+**Elgato** 製キャプチャカード（**Elgato 4K X** など）をお使いの場合は、Homebrew から **Elgato Capture Device Utility** をインストールします *（macOS 版 Elgato Studio には手動の `HDR Tonemapping` オフ設定がありません）*：
+
+```bash
+brew install --cask elgato-capture-device-utility
+```
+
+**Elgato Capture Device Utility** を開いてお使いのデバイスを選択し、次の 2 つの重要設定を変更してください：
+
+- **HDR Tonemapping → オフ**：キャプチャカード側でコンソールの生の **HDR10（BT.2020 PQ）** 信号が SDR（Rec.709）へ不可逆圧縮されるのを防ぎ、本来の HDR10 表現を保ちつつ、ハードウェアトーンマッピングによる重複フレーム間のジッター（30 → 60 fps 補間リズムの乱れ）を回避します。（ウィンドウ表示や SDR ディスプレイ使用時は PlayGlide 側で自動的に PQ → sRGB マッピングを行います。）
+- **USB 10 Gbps → オン**：macOS で USB 3.2 Gen 2（10 Gbps）モードを有効にし、非圧縮の `4K @ 59.94 fps`（`420v`）フォーマットを利用できるようにします。
+- **Audio Input** は **HDMI Audio**、**HDMI Color Range** は **Bypass (same as input)** のままにし、設定後は **Elgato Capture Device Utility を終了**してから PlayGlide でキャプチャを開始してください。
+
+<p align="center">
+  <img src="assets/elgato-capture-device-utility.png" alt="Elgato Capture Device Utility の推奨設定：HDR Tonemapping オフ、USB 10 Gbps オン" width="620" />
+  <br />
+  <sub><em>Elgato Capture Device Utility での Elgato 4K X 推奨設定 — <strong>HDR Tonemapping オフ</strong>、<strong>USB 10 Gbps オン</strong>。</em></sub>
+</p>
+
+### 4. プレイを開始
+
+1. **PlayGlide** を起動し、キャプチャカードと希望の **Format** を選択（PlayStation / Xbox + Elgato 4K X では、フレームレート周期ジッターを避けるため `60.00 fps` ではなく非圧縮 **`59.94 fps` · `420v`** を推奨します。または **Window** に切り替えて任意の macOS ウィンドウを補間）して **Start Session**（`⌘ Return`）をクリックします。
+2. Elgato 4K X などの UVC キャプチャカード経由でコンソールの **HDR10** を入力する場合は、**Color Mode** で手動で **HDR10** を選択してください（macOS の UVC `420v` ストリームは Rec.709 メタデータを返すため、**Auto** では HDR10 を自動検出できません）。
+3. UVC デバイスからの映像キャプチャを許可するため、プロンプトが表示されたら **カメラ** 権限を許可します。
+4. ゲーム音声を再生するにはインスペクタの **Audio** スイッチをオンにし、キャプチャカードの付属 HDMI 音声ストリームを読み取れるよう **マイク** 権限を許可します。
 
 > [!TIP]
 > アプリ内の UI 言語は、ツールバーの地球アイコンまたはメニューバーの **Language / 语言** から **English** と **简体中文** をキャプチャを中断せずにいつでも切り替えられます。
@@ -236,16 +257,16 @@ Xcode IDE を開かずに Swift ツールチェーンから直接ローカル `.
 <details>
 <summary><strong>HDR10 の映像が白っぽい、またはハイライトが白飛びする</strong></summary>
 
-1. キャプチャカード付属ユーティリティで **ハードウェア HDR→SDR トーンマッピング** をオフにし、生の BT.2020 PQ 信号が macOS に届くようにしてください。
-2. PlayGlide の **Color Mode** で **HDR10 · BT.2020 PQ**（または **Auto**）を選択し、Mac のディスプレイで HDR が有効になっていること（または **Display HDR** が *Enable in Fullscreen* になっていること）を確認してください。
-3. **HDR Tone Style** で **Enhanced Contrast** と **Reference (BT.2100 PQ)** を好みに合わせて切り替えてみてください。
+1. キャプチャカード付属ユーティリティで **ハードウェア HDR→SDR トーンマッピング** をオフにし（Elgato 製品の場合は **Elgato Capture Device Utility** で **HDR Tonemapping** をオフ）、生の BT.2020 PQ 信号が macOS に届くようにしてください。
+2. PlayGlide の **Color Mode** で手動で **HDR10** を選択し（Elgato 4K X などの UVC `420v` カードは macOS 上で Rec.709 と通知されるため、**Auto** では HDR10 に切り替わりません）、Mac のディスプレイで HDR が有効になっていること（または **Display HDR** が *Enable in Fullscreen* になっていること）を確認してください。
+3. **HDR Tone** で **Enhanced** と **Reference** を好みに合わせて切り替えてみてください。
 
 </details>
 
 <details>
 <summary><strong>音声のわずかな遅延や先行を補正するには？</strong></summary>
 
-**Play and Sync Capture Audio** を有効にし、**Audio Output** デバイスを確認したうえで、**Audio Sync Offset** スライダー（`-40 ms` ～ `+150 ms`）を調整してください。プラスの値で音声を遅らせ（遅延が大きい外部ディスプレイ／テレビ向け）、マイナスの値で音声を早めます。変更はキャプチャを再起動することなく即座に反映されます。
+インスペクタの **Audio** スイッチをオンにし、**Devices & Sync Offset** を展開して **Audio Output** デバイスを確認したうえで、**Sync Offset** スライダー（`-40 ms` ～ `+150 ms`）を調整してください。プラスの値で音声を遅らせ（遅延が大きい外部ディスプレイ／テレビ向け）、マイナスの値で音声を早めます。変更はキャプチャを再起動することなく即座に反映されます。
 
 </details>
 
