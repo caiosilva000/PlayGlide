@@ -337,6 +337,19 @@ final class HybridInterpolator {
     /// synchronous `waitUntilCompleted()` (`PLAYGLIDE_DEFERRED_BGRA=0` opts out for A/B rollback).
     static let deferredBGRAComposeEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_DEFERRED_BGRA"] != "0"
+    /// Two-level (`1056p -> 4K`) Tikhonov-damped Symmetric Bilateral Lucas-Kanade sub-pixel MV refinement
+    /// with iso-luminant chroma guard (Bouguet 2001 §2.2-2.3 / Baker & Matthews IJCV 2004 / Park et al. ECCV 2020 BMBC;
+    /// `PLAYGLIDE_SUBPIXEL_MV_REFINE=0` opts out for A/B rollback).
+    static let subpixelMVRefineEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_SUBPIXEL_MV_REFINE"] != "0"
+    /// Scale-consistent (`1056p` vs `1056p`) VT sharpness-collapse & fast-icon bilateral rescue on `hd1080`
+    /// (Burt & Adelson IEEE TCOM 1983 / Park et al. ECCV 2020 BMBC; `PLAYGLIDE_HD1080_SHARPNESS_RESCUE=0` opts out).
+    static let hd1080SharpnessRescueEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_HD1080_SHARPNESS_RESCUE"] != "0"
+    /// Static-HUD outlined-digit disocclusion (Porter-Duff SIGGRAPH 1984 convex-combination guard) & Karis/Salvi
+    /// non-static temporal-spatial envelope dehalo (Karis SIGGRAPH 2014 / Salvi GDC 2016; `PLAYGLIDE_HUD_DEHALO_V2=0` opts out).
+    static let hudDehaloV2Enabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_HUD_DEHALO_V2"] != "0"
 
     let input: VideoSize
     let low: VideoSize
@@ -456,6 +469,9 @@ final class HybridInterpolator {
     var bilateralFlowRescueOverride: Bool?
     var vtBorderGuardOverride: Bool?
     var deferredBGRAComposeOverride: Bool?
+    var subpixelMVRefineOverride: Bool?
+    var hd1080SharpnessRescueOverride: Bool?
+    var hudDehaloV2Override: Bool?
 
     /// Queries VideoToolbox low-latency interpolation dimension limits on macOS 27+, falling back to macOS 26's
     /// 1080p / 360p bounds when running on macOS 26 or compiling with the Xcode 26 SDK.
@@ -1297,7 +1313,8 @@ final class HybridInterpolator {
         midpoint: CVReadOnlyPixelBuffer, phase: Float, motionField: MotionFields,
         isHDR10PQ: Bool, sharpenStrength: Float? = nil, lowSize: VideoSize? = nil,
         selectPreviousLow: CVReadOnlyPixelBuffer? = nil, selectCurrentLow: CVReadOnlyPixelBuffer? = nil,
-        selectLowSize: VideoSize? = nil
+        selectLowSize: VideoSize? = nil,
+        previousFull: CVReadOnlyPixelBuffer? = nil, currentFull: CVReadOnlyPixelBuffer? = nil
     ) -> PrecomputedMotionDetail? {
         guard detailMode.usesMotion else { return nil }
         let activeLow = lowSize ?? low
@@ -1312,6 +1329,21 @@ final class HybridInterpolator {
             let lowB = try? planes(selectCurrBuffer, size: activeSelectLow),
             let lowMid = try? planes(midpoint, size: activeLow)
         else { return nil }
+        var fullAView: CVMetalTexture?
+        var fullBView: CVMetalTexture?
+        let subpixelMVRefine = subpixelMVRefineOverride ?? Self.subpixelMVRefineEnabled
+        let sampledMid = selectSize != activeLow
+        let hd1080SharpnessRescue = !sampledMid && (hd1080SharpnessRescueOverride ?? Self.hd1080SharpnessRescueEnabled)
+        if subpixelMVRefine || hd1080SharpnessRescue {
+            previousFull?.withUnsafeBuffer { pixel in
+                fullAView = try? texture(pixel, format: .r8Unorm, size: input, plane: 0)
+            }
+            currentFull?.withUnsafeBuffer { pixel in
+                fullBView = try? texture(pixel, format: .r8Unorm, size: input, plane: 0)
+            }
+        }
+        let fullATexture = fullAView.flatMap { CVMetalTextureGetTexture($0) } ?? lowA.luma
+        let fullBTexture = fullBView.flatMap { CVMetalTextureGetTexture($0) } ?? lowB.luma
         var motionView: CVMetalTexture?
         var forwardMotionView: CVMetalTexture?
         motionField.backward.withUnsafeBuffer { pixel in
@@ -1332,7 +1364,6 @@ final class HybridInterpolator {
         guard let command = queue.makeCommandBuffer(), let select = command.makeComputeCommandEncoder() else {
             return nil
         }
-        let sampledMid = selectSize != activeLow
         if sampledMid {
             select.setComputePipelineState(
                 forwardMotionTexture != nil ? selectMotionBidirSampleMid : selectMotionSampleMid)
@@ -1351,11 +1382,13 @@ final class HybridInterpolator {
         let motionOOBGuard = motionOOBGuardOverride ?? Self.motionOOBGuardEnabled
         let staticContourGuard = staticContourGuardOverride ?? Self.staticContourGuardEnabled
         let bilateralFlowRescue =
-            sampledMid && (bilateralFlowRescueOverride ?? Self.bilateralFlowRescueEnabled)
-        let motionFlags =
+            (sampledMid && (bilateralFlowRescueOverride ?? Self.bilateralFlowRescueEnabled))
+            || hd1080SharpnessRescue
+        var motionFlags =
             hdrBits | (hudDehalo ? 8 : 0) | (Self.shaderSafeFiniteEnabled ? 16 : 0) | (strictFB ? 32 : 0)
             | (mvGridAlign ? 64 : 0) | (motionOOBGuard ? 256 : 0)
             | (staticContourGuard ? 512 : 0) | (bilateralFlowRescue ? 1024 : 0)
+        motionFlags |= (subpixelMVRefine ? 2048 : 0) | (hd1080SharpnessRescue ? 4096 : 0)
         var weights = SIMD4<Float>(
             phase, restoresStaticPixels ? 1 : 0, sharpenStrength ?? detailMode.sharpenStrength,
             Float(motionSize.width))
@@ -1371,6 +1404,8 @@ final class HybridInterpolator {
         select.setTexture(motionTexture, index: 5)
         select.setTexture(token.texture, index: 6)
         if let forwardMotionTexture { select.setTexture(forwardMotionTexture, index: 7) }
+        select.setTexture(fullATexture, index: 8)
+        select.setTexture(fullBTexture, index: 9)
         select.setBytes(&weights, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
         select.setBytes(&motionParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 1)
         select.dispatchThreads(
@@ -1381,6 +1416,10 @@ final class HybridInterpolator {
         var retainedList: [Any] = [
             token, selectPrevBuffer, selectCurrBuffer, midpoint, motionField.backward, lowA, lowB, lowMid,
         ]
+        if let fullAView { retainedList.append(fullAView) }
+        if let fullBView { retainedList.append(fullBView) }
+        if let previousFull { retainedList.append(previousFull) }
+        if let currentFull { retainedList.append(currentFull) }
         if let motionView { retainedList.append(motionView) }
         if let forwardMotionView { retainedList.append(forwardMotionView) }
         if let forward = motionField.forward { retainedList.append(forward) }
@@ -1506,7 +1545,8 @@ final class HybridInterpolator {
                 phase: phase, motionField: motionField, isHDR10PQ: recipeHDR10,
                 sharpenStrength: sharpenStrength, lowSize: activeLow,
                 selectPreviousLow: resolvedSelectPrev, selectCurrentLow: resolvedSelectCurr,
-                selectLowSize: resolvedSelectLowSize)
+                selectLowSize: resolvedSelectLowSize,
+                previousFull: previous.pixelBuffer, currentFull: current.pixelBuffer)
         } else {
             precomputed = nil
         }
@@ -1616,8 +1656,12 @@ final class HybridInterpolator {
                 let staticContourGuard = staticContourGuardOverride ?? Self.staticContourGuardEnabled
                 let haloSuppress = haloSuppressOverride ?? Self.haloSuppressEnabled
                 let sampledMid = selectSize != activeLow
+                let subpixelMVRefine = subpixelMVRefineOverride ?? Self.subpixelMVRefineEnabled
+                let hd1080SharpnessRescue =
+                    !sampledMid && (hd1080SharpnessRescueOverride ?? Self.hd1080SharpnessRescueEnabled)
                 let bilateralFlowRescue =
-                    sampledMid && (bilateralFlowRescueOverride ?? Self.bilateralFlowRescueEnabled)
+                    (sampledMid && (bilateralFlowRescueOverride ?? Self.bilateralFlowRescueEnabled))
+                    || hd1080SharpnessRescue
                 let vtBorderGuard = vtBorderGuardOverride ?? Self.vtBorderGuardEnabled
                 let identityLow =
                     (identityHybridSitingFixOverride ?? Self.identityHybridSitingFixEnabled) && input == activeLow
@@ -1626,19 +1670,22 @@ final class HybridInterpolator {
                 let hdrBits =
                     isHDR10
                     ? PreviewImageRenderer.hdr10ShaderModeBits(referencePQ: resolvedReferencePQ) : 0
-                let motionFlags =
+                var motionFlags =
                     hdrBits | (hudDehalo ? 8 : 0) | (Self.shaderSafeFiniteEnabled ? 16 : 0) | (strictFB ? 32 : 0)
                     | (mvGridAlign ? 64 : 0) | (motionOOBGuard ? 256 : 0)
                     | (staticContourGuard ? 512 : 0) | (bilateralFlowRescue ? 1024 : 0)
+                motionFlags |= (subpixelMVRefine ? 2048 : 0) | (hd1080SharpnessRescue ? 4096 : 0)
+                var composeFlags =
+                    hdrBits | (hudDehalo ? 4 : 0) | (stabilizesSpatialDetail ? 8 : 0)
+                    | (iconEnvelope ? 16 : 0) | (adaptiveCAS ? 32 : 0) | (identityLow ? 64 : 0)
+                    | (motionOOBGuard ? 256 : 0) | (shaderGatherOpt ? 512 : 0)
+                composeFlags |=
+                    (staticContourGuard ? 1024 : 0) | (haloSuppress ? 2048 : 0)
+                    | (bilateralFlowRescue ? 4096 : 0) | (vtBorderGuard ? 8192 : 0)
                 var weights = SIMD4<Float>(
                     phase, restoresStaticPixels ? 1 : 0,
                     sharpenStrength ?? detailMode.sharpenStrength,
-                    Float(
-                        hdrBits | (hudDehalo ? 4 : 0) | (stabilizesSpatialDetail ? 8 : 0)
-                            | (iconEnvelope ? 16 : 0) | (adaptiveCAS ? 32 : 0) | (identityLow ? 64 : 0)
-                            | (motionOOBGuard ? 256 : 0) | (shaderGatherOpt ? 512 : 0)
-                            | (staticContourGuard ? 1024 : 0) | (haloSuppress ? 2048 : 0)
-                            | (bilateralFlowRescue ? 4096 : 0) | (vtBorderGuard ? 8192 : 0)))
+                    Float(composeFlags))
                 var motionParams = SIMD4<Float>(
                     1 / Float(motionSize.width), 1 / Float(motionSize.height),
                     Float(motionSize.width) / Float(forwardMotionSize.width),
@@ -1662,6 +1709,8 @@ final class HybridInterpolator {
                     select.setTexture(motionTexture, index: 5)
                     select.setTexture(motionDetail, index: 6)
                     if let forwardMotionTexture { select.setTexture(forwardMotionTexture, index: 7) }
+                    select.setTexture(first.chroma != nil ? first.image : selectLowA.luma, index: 8)
+                    select.setTexture(second.chroma != nil ? second.image : selectLowB.luma, index: 9)
                     select.setBytes(&weights, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
                     select.setBytes(&motionParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 1)
                     select.dispatchThreads(

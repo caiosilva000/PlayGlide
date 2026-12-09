@@ -212,6 +212,15 @@ final class PreviewImageRenderer {
     /// zero-extra-fetch `gather` quad reuse in `edgeRefine` (`PLAYGLIDE_SPECIALIZED_PREVIEW_PSO=0` opts out).
     static let specializedPreviewPSOEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_SPECIALIZED_PREVIEW_PSO"] != "0"
+    /// Two-level (`1056p -> 4K`) Tikhonov-damped Symmetric Bilateral Lucas-Kanade sub-pixel MV refinement
+    /// (`PLAYGLIDE_SUBPIXEL_MV_REFINE=0` opts out for A/B rollback).
+    static let subpixelMVRefineEnabled = HybridInterpolator.subpixelMVRefineEnabled
+    /// Scale-consistent (`1056p` vs `1056p`) VT sharpness-collapse & fast-icon bilateral rescue on `hd1080`
+    /// (`PLAYGLIDE_HD1080_SHARPNESS_RESCUE=0` opts out for A/B rollback).
+    static let hd1080SharpnessRescueEnabled = HybridInterpolator.hd1080SharpnessRescueEnabled
+    /// Static-HUD outlined-digit disocclusion & Karis temporal-spatial envelope dehalo
+    /// (`PLAYGLIDE_HUD_DEHALO_V2=0` opts out for A/B rollback).
+    static let hudDehaloV2Enabled = HybridInterpolator.hudDehaloV2Enabled
 
     private let device: any MTLDevice
     private let context: CIContext
@@ -274,6 +283,9 @@ final class PreviewImageRenderer {
     var bilateralFlowRescueOverride: Bool?
     var vtBorderGuardOverride: Bool?
     var specializedPreviewPSOOverride: Bool?
+    var subpixelMVRefineOverride: Bool?
+    var hd1080SharpnessRescueOverride: Bool?
+    var hudDehaloV2Override: Bool?
     private var resolvedReferencePQ: Bool { hdr10ReferencePQOverride ?? Self.hdr10ReferencePQEnabled }
     private var resolvedSpecializedPreviewPSO: Bool {
         specializedPreviewPSOOverride ?? Self.specializedPreviewPSOEnabled
@@ -1078,9 +1090,15 @@ final class PreviewImageRenderer {
         let motionOOBGuard = motionOOBGuardOverride ?? HybridInterpolator.motionOOBGuardEnabled
         let staticContourGuard = staticContourGuardOverride ?? HybridInterpolator.staticContourGuardEnabled
         let haloSuppress = haloSuppressOverride ?? HybridInterpolator.haloSuppressEnabled
+        let subpixelMVRefine = subpixelMVRefineOverride ?? Self.subpixelMVRefineEnabled
+        let hd1080SharpnessRescue =
+            (recipe.selectSize == recipe.lowSize)
+            && (hd1080SharpnessRescueOverride ?? Self.hd1080SharpnessRescueEnabled)
+        let hudDehaloV2 = hudDehalo && staticContourGuard && (hudDehaloV2Override ?? Self.hudDehaloV2Enabled)
         let bilateralFlowRescue =
-            (recipe.selectSize != recipe.lowSize)
-            && (bilateralFlowRescueOverride ?? HybridInterpolator.bilateralFlowRescueEnabled)
+            recipe.selectSize != recipe.lowSize
+            ? (bilateralFlowRescueOverride ?? HybridInterpolator.bilateralFlowRescueEnabled)
+            : hd1080SharpnessRescue
         let vtBorderGuard = vtBorderGuardOverride ?? HybridInterpolator.vtBorderGuardEnabled
         let identityLow =
             (identityHybridSitingFixOverride ?? HybridInterpolator.identityHybridSitingFixEnabled)
@@ -1192,6 +1210,9 @@ final class PreviewImageRenderer {
                         | (motionOOBGuard ? 256 : 0)
                         | (staticContourGuard ? 512 : 0)
                         | (bilateralFlowRescue ? 1024 : 0)
+                        | (subpixelMVRefine ? 2048 : 0)
+                        | (hd1080SharpnessRescue ? 4096 : 0)
+                        | (hudDehaloV2 ? 8192 : 0)
                     var weights = SIMD4<Float>(
                         recipe.phase, recipe.restoresStaticPixels ? 1 : 0, recipe.sharpenStrength,
                         Float(recipe.motionSize.width))
@@ -1223,6 +1244,8 @@ final class PreviewImageRenderer {
                     select.setTexture(motionTexture, index: 5)
                     select.setTexture(detailTex, index: 6)
                     if let forwardMotionTexture { select.setTexture(forwardMotionTexture, index: 7) }
+                    select.setTexture(srcA.primary, index: 8)
+                    select.setTexture(srcB.primary, index: 9)
                     select.setBytes(&weights, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
                     select.setBytes(&motionParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 1)
                     select.dispatchThreads(
@@ -1257,12 +1280,13 @@ final class PreviewImageRenderer {
         guard let encoder = command.makeRenderCommandEncoder(descriptor: descriptor) else {
             throw PipelineError(AppText("无法编码融合混合预览渲染", "Could not encode fused hybrid preview rendering."))
         }
-        let qualityFlags =
+        var qualityFlags =
             (edgeRefine ? 1 : 0) | (hudDehalo ? 4 : 0)
             | (stabilizesSpatialDetail ? 8 : 0) | (iconEnvelope ? 16 : 0) | (adaptiveCAS ? 32 : 0)
             | (identityLow ? 64 : 0) | (motionOOBGuard ? 256 : 0)
-            | (shaderGatherOpt ? 512 : 0) | (staticContourGuard ? 1024 : 0) | (haloSuppress ? 2048 : 0)
-            | (bilateralFlowRescue ? 4096 : 0) | (vtBorderGuard ? 8192 : 0)
+        qualityFlags |=
+            (shaderGatherOpt ? 512 : 0) | (staticContourGuard ? 1024 : 0) | (haloSuppress ? 2048 : 0)
+            | (bilateralFlowRescue ? 4096 : 0) | (vtBorderGuard ? 8192 : 0) | (hudDehaloV2 ? 16384 : 0)
         var uniforms = HybridPreviewUniforms(
             primary: primaryUniforms,
             split: SIMD4<Float>(
@@ -1331,6 +1355,7 @@ final class PreviewImageRenderer {
         let motionOOBGuard = motionOOBGuardOverride ?? HybridInterpolator.motionOOBGuardEnabled
         let staticContourGuard = staticContourGuardOverride ?? HybridInterpolator.staticContourGuardEnabled
         let haloSuppress = haloSuppressOverride ?? HybridInterpolator.haloSuppressEnabled
+        let prewarmBilateralRescue = hd1080SharpnessRescueOverride ?? Self.hd1080SharpnessRescueEnabled
         let vtBorderGuard = vtBorderGuardOverride ?? HybridInterpolator.vtBorderGuardEnabled
         let vtBorderGuardStates = vtBorderGuard ? [false, true] : [false]
         for format in pixelFormats where seen.insert(format.rawValue).inserted {
@@ -1365,7 +1390,7 @@ final class PreviewImageRenderer {
                                 && !staticContourGuard,
                             adaptiveCAS: adaptiveCAS, identityLow: false, motionOOBGuard: motionOOBGuard,
                             staticContourGuard: staticContourGuard, haloSuppress: haloSuppress,
-                            bilateralFlowRescue: false, vtBorderGuard: borderGuard,
+                            bilateralFlowRescue: prewarmBilateralRescue, vtBorderGuard: borderGuard,
                             sameMotionLowSize: edgeRefine && shaderGatherOpt)
                         _ = try? hybridRenderPipeline(for: format, hasMotion: true, specialization: hSpec)
                     }
