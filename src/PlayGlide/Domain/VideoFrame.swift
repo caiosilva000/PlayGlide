@@ -39,6 +39,7 @@ final class MotionDetailSlotPool: @unchecked Sendable {
 
     private struct Slot {
         let texture: any MTLTexture
+        let anchorTexture: (any MTLTexture)?
         var inUse = false
     }
 
@@ -63,34 +64,51 @@ final class MotionDetailSlotPool: @unchecked Sendable {
         self.sharedEvent = event
     }
 
-    func acquire(hasForward: Bool) -> PrecomputedMotionDetail? {
-        let acquired: (index: Int, texture: any MTLTexture, signalValue: UInt64, epoch: UInt64)? = state.withLock {
-            state in
-            if let existing = state.slots.firstIndex(where: { !$0.inUse }) {
-                state.slots[existing].inUse = true
+    func acquire(
+        hasForward: Bool, wantsAnchorMap: Bool = false, anchorChromaContrast: Bool = false
+    ) -> PrecomputedMotionDetail? {
+        let acquired:
+            (
+                index: Int, texture: any MTLTexture, anchorTexture: (any MTLTexture)?, signalValue: UInt64,
+                epoch: UInt64
+            )? = state.withLock { state in
+                if let existing = state.slots.firstIndex(where: { !$0.inUse }) {
+                    state.slots[existing].inUse = true
+                    state.nextEventValue += 1
+                    return (
+                        existing, state.slots[existing].texture,
+                        wantsAnchorMap ? state.slots[existing].anchorTexture : nil,
+                        state.nextEventValue, state.epoch
+                    )
+                }
+                guard state.slots.count < Self.capacity else {
+                    state.exhaustionFallbacks += 1
+                    return nil
+                }
+                let desc = MTLTextureDescriptor.texture2DDescriptor(
+                    pixelFormat: .rgba16Float, width: selectSize.width, height: selectSize.height, mipmapped: false)
+                desc.storageMode = .private
+                desc.usage = [.shaderRead, .shaderWrite]
+                guard let texture = device.makeTexture(descriptor: desc) else {
+                    state.exhaustionFallbacks += 1
+                    return nil
+                }
+                let anchorDesc = MTLTextureDescriptor.texture2DDescriptor(
+                    pixelFormat: .r8Unorm, width: selectSize.width, height: selectSize.height, mipmapped: false)
+                anchorDesc.storageMode = .private
+                anchorDesc.usage = [.shaderRead, .shaderWrite]
+                let anchorTexture = device.makeTexture(descriptor: anchorDesc)
+                let index = state.slots.count
+                state.slots.append(Slot(texture: texture, anchorTexture: anchorTexture, inUse: true))
                 state.nextEventValue += 1
-                return (existing, state.slots[existing].texture, state.nextEventValue, state.epoch)
+                return (
+                    index, texture, wantsAnchorMap ? anchorTexture : nil, state.nextEventValue, state.epoch
+                )
             }
-            guard state.slots.count < Self.capacity else {
-                state.exhaustionFallbacks += 1
-                return nil
-            }
-            let desc = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: .rgba16Float, width: selectSize.width, height: selectSize.height, mipmapped: false)
-            desc.storageMode = .private
-            desc.usage = [.shaderRead, .shaderWrite]
-            guard let texture = device.makeTexture(descriptor: desc) else {
-                state.exhaustionFallbacks += 1
-                return nil
-            }
-            let index = state.slots.count
-            state.slots.append(Slot(texture: texture, inUse: true))
-            state.nextEventValue += 1
-            return (index, texture, state.nextEventValue, state.epoch)
-        }
         guard let acquired else { return nil }
         return PrecomputedMotionDetail(
             pool: self, slotIndex: acquired.index, texture: acquired.texture,
+            anchorTexture: acquired.anchorTexture, anchorChromaContrast: anchorChromaContrast,
             event: sharedEvent, signalValue: acquired.signalValue, epoch: acquired.epoch,
             hasForward: hasForward, deviceRegistryID: deviceRegistryID)
     }
@@ -120,6 +138,11 @@ final class PrecomputedMotionDetail: @unchecked Sendable {
     private let pool: MotionDetailSlotPool
     private let slotIndex: Int
     let texture: any MTLTexture
+    /// Optional 1-byte `r8Unorm` static HUD contrast anchor map populated by `buildStaticAnchorMap` in the
+    /// same command buffer and synchronized by `event`/`signalValue`, letting 4K `previewHybridFragment`
+    /// replace per-pixel 24-step raymarches with L2-resident 1-byte lookups.
+    let anchorTexture: (any MTLTexture)?
+    let anchorChromaContrast: Bool
     let event: any MTLSharedEvent
     let signalValue: UInt64
     let epoch: UInt64
@@ -128,12 +151,15 @@ final class PrecomputedMotionDetail: @unchecked Sendable {
 
     init(
         pool: MotionDetailSlotPool, slotIndex: Int, texture: any MTLTexture,
+        anchorTexture: (any MTLTexture)? = nil, anchorChromaContrast: Bool = false,
         event: any MTLSharedEvent, signalValue: UInt64, epoch: UInt64,
         hasForward: Bool, deviceRegistryID: UInt64
     ) {
         self.pool = pool
         self.slotIndex = slotIndex
         self.texture = texture
+        self.anchorTexture = anchorTexture
+        self.anchorChromaContrast = anchorChromaContrast
         self.event = event
         self.signalValue = signalValue
         self.epoch = epoch

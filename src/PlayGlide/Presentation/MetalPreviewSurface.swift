@@ -128,6 +128,7 @@ final class PreviewImageRenderer {
     private struct HybridPipelineKey: Hashable {
         let format: UInt
         let hasMotion: Bool
+        let hasAnchorMap: Bool
         let isBGRA: Bool
         let specialization: HybridSpecialization?
     }
@@ -221,6 +222,9 @@ final class PreviewImageRenderer {
     /// Static-HUD outlined-digit disocclusion & Karis temporal-spatial envelope dehalo
     /// (`PLAYGLIDE_HUD_DEHALO_V2=0` opts out for A/B rollback).
     static let hudDehaloV2Enabled = HybridInterpolator.hudDehaloV2Enabled
+    /// ITU-R BT.2100-2 NCL chroma-aware static contrast anchor for saturated low-luma HUD icons
+    /// (`PLAYGLIDE_CHROMA_STATIC_ANCHOR=0` restores legacy luma-only anchors for A/B rollback).
+    static let chromaStaticAnchorEnabled = HybridInterpolator.chromaStaticAnchorEnabled
 
     private let device: any MTLDevice
     private let context: CIContext
@@ -286,6 +290,7 @@ final class PreviewImageRenderer {
     var subpixelMVRefineOverride: Bool?
     var hd1080SharpnessRescueOverride: Bool?
     var hudDehaloV2Override: Bool?
+    var chromaStaticAnchorOverride: Bool?
     private var resolvedReferencePQ: Bool { hdr10ReferencePQOverride ?? Self.hdr10ReferencePQEnabled }
     private var resolvedSpecializedPreviewPSO: Bool {
         specializedPreviewPSOOverride ?? Self.specializedPreviewPSOEnabled
@@ -1095,6 +1100,7 @@ final class PreviewImageRenderer {
             (recipe.selectSize == recipe.lowSize)
             && (hd1080SharpnessRescueOverride ?? Self.hd1080SharpnessRescueEnabled)
         let hudDehaloV2 = hudDehalo && staticContourGuard && (hudDehaloV2Override ?? Self.hudDehaloV2Enabled)
+        let chromaStaticAnchor = chromaStaticAnchorOverride ?? Self.chromaStaticAnchorEnabled
         let bilateralFlowRescue =
             recipe.selectSize != recipe.lowSize
             ? (bilateralFlowRescueOverride ?? HybridInterpolator.bilateralFlowRescueEnabled)
@@ -1140,12 +1146,16 @@ final class PreviewImageRenderer {
                 sameMotionLowSize: sameMotionLowSize)
         }
         var useMotion = false
+        var activeAnchorMapTexture: (any MTLTexture)?
         if !recipe.isBGRA, let precomputed = recipe.precomputedMotionDetail,
             precomputed.isValid(forDevice: device.registryID)
         {
             command.encodeWaitForEvent(precomputed.event, value: precomputed.signalValue)
             command.addCompletedHandler { _ in withExtendedLifetime(precomputed) {} }
             activeMotionDetailTexture = precomputed.texture
+            if let anchorTex = precomputed.anchorTexture, precomputed.anchorChromaContrast == chromaStaticAnchor {
+                activeAnchorMapTexture = anchorTex
+            }
             precomputedMotionUses += 1
             useMotion = true
         } else if !recipe.isBGRA {
@@ -1213,6 +1223,7 @@ final class PreviewImageRenderer {
                         | (subpixelMVRefine ? 2048 : 0)
                         | (hd1080SharpnessRescue ? 4096 : 0)
                         | (hudDehaloV2 ? 8192 : 0)
+                        | (chromaStaticAnchor ? 16384 : 0)
                     var weights = SIMD4<Float>(
                         recipe.phase, recipe.restoresStaticPixels ? 1 : 0, recipe.sharpenStrength,
                         Float(recipe.motionSize.width))
@@ -1266,9 +1277,10 @@ final class PreviewImageRenderer {
                 }
             }
         }
+        let useAnchorMap = useMotion && activeAnchorMapTexture != nil
         guard
             let pipeline = try hybridRenderPipeline(
-                for: destination.pixelFormat, hasMotion: useMotion, isBGRA: recipe.isBGRA,
+                for: destination.pixelFormat, hasMotion: useMotion, hasAnchorMap: useAnchorMap, isBGRA: recipe.isBGRA,
                 specialization: makeHybridSpec(hasMotion: useMotion))
         else {
             return false
@@ -1287,6 +1299,7 @@ final class PreviewImageRenderer {
         qualityFlags |=
             (shaderGatherOpt ? 512 : 0) | (staticContourGuard ? 1024 : 0) | (haloSuppress ? 2048 : 0)
             | (bilateralFlowRescue ? 4096 : 0) | (vtBorderGuard ? 8192 : 0) | (hudDehaloV2 ? 16384 : 0)
+            | (chromaStaticAnchor ? 32768 : 0)
         var uniforms = HybridPreviewUniforms(
             primary: primaryUniforms,
             split: SIMD4<Float>(
@@ -1321,6 +1334,9 @@ final class PreviewImageRenderer {
             encoder.setFragmentTexture(lowMid.chroma, index: 9)
             if useMotion, let detailTex = activeMotionDetailTexture {
                 encoder.setFragmentTexture(detailTex, index: 10)
+            }
+            if useAnchorMap, let anchorTex = activeAnchorMapTexture {
+                encoder.setFragmentTexture(anchorTex, index: 11)
             }
         }
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<HybridPreviewUniforms>.stride, index: 0)
@@ -1393,6 +1409,12 @@ final class PreviewImageRenderer {
                             bilateralFlowRescue: prewarmBilateralRescue, vtBorderGuard: borderGuard,
                             sameMotionLowSize: edgeRefine && shaderGatherOpt)
                         _ = try? hybridRenderPipeline(for: format, hasMotion: true, specialization: hSpec)
+                        if HybridInterpolator.precomputeMotionDetailEnabled,
+                            HybridInterpolator.specializedSelectMotionEnabled
+                        {
+                            _ = try? hybridRenderPipeline(
+                                for: format, hasMotion: true, hasAnchorMap: true, specialization: hSpec)
+                        }
                     }
                 }
             }
@@ -1459,15 +1481,17 @@ final class PreviewImageRenderer {
     }
 
     private func hybridRenderPipeline(
-        for pixelFormat: MTLPixelFormat, hasMotion: Bool, isBGRA: Bool = false,
+        for pixelFormat: MTLPixelFormat, hasMotion: Bool, hasAnchorMap: Bool = false, isBGRA: Bool = false,
         specialization: HybridSpecialization? = nil
     ) throws -> (
         any MTLRenderPipelineState
     )? {
         let resolvedMotion = isBGRA ? false : hasMotion
+        let resolvedAnchorMap = resolvedMotion && hasAnchorMap
         let resolvedSpec = isBGRA ? nil : specialization
         let key = HybridPipelineKey(
-            format: pixelFormat.rawValue, hasMotion: resolvedMotion, isBGRA: isBGRA, specialization: resolvedSpec)
+            format: pixelFormat.rawValue, hasMotion: resolvedMotion, hasAnchorMap: resolvedAnchorMap, isBGRA: isBGRA,
+            specialization: resolvedSpec)
         if let existing = hybridRenderPipelines[key] { return existing }
         guard let renderLibrary,
             let vertex = renderLibrary.makeFunction(name: "previewVertex")
@@ -1514,6 +1538,7 @@ final class PreviewImageRenderer {
             var cBilateralFlowRescue = s?.bilateralFlowRescue ?? false
             var cVTBorderGuard = s?.vtBorderGuard ?? false
             var cSameMotionLowSize = s?.sameMotionLowSize ?? false
+            var cHasAnchorMap = resolvedAnchorMap
             constants.setConstantValue(&cEdgeRefine, type: .bool, index: 16)
             constants.setConstantValue(&cHudDehalo, type: .bool, index: 17)
             constants.setConstantValue(&cSpatial, type: .bool, index: 18)
@@ -1526,6 +1551,7 @@ final class PreviewImageRenderer {
             constants.setConstantValue(&cBilateralFlowRescue, type: .bool, index: 25)
             constants.setConstantValue(&cVTBorderGuard, type: .bool, index: 26)
             constants.setConstantValue(&cSameMotionLowSize, type: .bool, index: 27)
+            constants.setConstantValue(&cHasAnchorMap, type: .bool, index: 28)
             fragment = try renderLibrary.makeFunction(name: "previewHybridFragment", constantValues: constants)
         }
         let descriptor = MTLRenderPipelineDescriptor()

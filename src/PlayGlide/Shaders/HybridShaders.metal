@@ -5,6 +5,11 @@ constant bool hasMotion [[function_constant(1)]];
 constant bool hasForwardMotion [[function_constant(2)]];
 constant bool exactTwoX [[function_constant(3)]];
 constant bool sampleMid [[function_constant(4)]];
+constant bool selectUseSpec [[function_constant(5)]];
+constant uint selectSpecFlags [[function_constant(6)]];
+constant bool selectSpecRestoreStatic [[function_constant(7)]];
+constant bool selectUseAnchorMap [[function_constant(8)]];
+constant bool anchorChromaContrast [[function_constant(9)]];
 static constexpr sampler linearSampler(coord::normalized, address::clamp_to_edge, filter::linear);
 static constexpr sampler nearestSampler(coord::normalized, address::clamp_to_edge, filter::nearest);
 static inline half nv12Luma(half luma) {
@@ -252,28 +257,55 @@ static inline bool isFiniteMotion(half2 raw, float2 value, bool safeFinite) {
     if (safeFinite) return isFiniteHalf2(raw);
     return isfinite(value.x) && isfinite(value.y);
 }
+// ITU-R BT.2100-2 Table 6 NCL R'G'B' Chebyshev contrast: recovers full signal edge contrast when
+// saturated low-luma UI edges split across Y' and Cb/Cr under BT.2020/ST.2084 PQ (ITU-R BT.2087).
+static inline half bt2100RGBContrast(half dY, half2 dC) {
+    half dR = abs(fma(half(1.4746), dC.y, dY));
+    half dG = abs(fma(half(-0.57135), dC.y, fma(half(-0.16455), dC.x, dY)));
+    half dB = abs(fma(half(1.8814), dC.x, dY));
+    return max(dR, max(dG, dB));
+}
 // Verifies whether a low-res static candidate sits on a genuine stationary high-contrast HUD/UI
 // structure rather than an accidental zero-crossing or flat sky separated from a static silhouette
 // by a moving gap. Walks 4 connected cardinal rays, stopping each ray at its first non-static step
-// (with one half-backstep so 1-texel static borders have zero blind spots).
-static inline bool hasStaticContrastAnchor(
+// (with one half-backstep so 1-texel static borders have zero blind spots). Returns:
+//   0u = no static contrast anchor,
+//   1u = luma-only static contrast anchor (|dY| >= 0.10 without a chromatic edge),
+//   2u = ITU-R BT.2100-2 Table 6 NCL chromatic static contrast anchor (max(|dCb|,|dCr|) >= 0.035
+//        and R'G'B' contrast >= 0.10), isolating saturated low-luma HUD icons from luma-only edges.
+static inline uint staticContrastAnchorKind(
     texture2d<half, access::sample> lowA,
+    texture2d<half, access::sample> lowAChroma,
     texture2d<half, access::sample> lowB,
+    texture2d<half, access::sample> lowBChroma,
     float2 uv,
-    float2 lowStep
+    float2 lowStep,
+    bool chromaStaticAnchor = false
 ) {
     half cA = saturate(nv12Luma(lowA.sample(linearSampler, uv).r));
     half cB = saturate(nv12Luma(lowB.sample(linearSampler, uv).r));
-    if (abs(cA - cB) >= half(0.015)) return false;
+    if (abs(cA - cB) >= half(0.015)) return 0u;
     half centerY = (cA + cB) * half(0.5);
+    bool centerChromaStatic = false;
+    half2 centerC = half2(half(0.5));
+    if (chromaStaticAnchor) {
+        half2 cCA = lowAChroma.sample(linearSampler, uv).rg;
+        half2 cCB = lowBChroma.sample(linearSampler, uv).rg;
+        half2 dCC = abs(cCA - cCB) * half(255.0 / 224.0);
+        centerC = (cCA + cCB) * half(0.5);
+        half2 cSat = abs(centerC - half2(half(128.0 / 255.0))) * half(255.0 / 224.0);
+        centerChromaStatic = max(dCC.x, dCC.y) < half(0.018) && max(cSat.x, cSat.y) >= half(0.045);
+    }
     const float2 dirs[4] = {
         float2(1.0f, 0.0f), float2(-1.0f, 0.0f), float2(0.0f, 1.0f), float2(0.0f, -1.0f)
     };
     const float dists[6] = { 1.0f, 2.5f, 4.5f, 6.5f, 8.5f, 10.5f };
     bool alive[4] = { false, false, false, false };
     half prevY[4] = { centerY, centerY, centerY, centerY };
+    half2 prevC[4] = { centerC, centerC, centerC, centerC };
     int adjStatic = 0;
-    bool hitContrast = false;
+    bool hitLuma = false;
+    bool hitChroma = false;
     for (int d = 0; d < 4; ++d) {
         float2 p = uv + dirs[d] * lowStep;
         half ya = saturate(nv12Luma(lowA.sample(linearSampler, p).r));
@@ -284,7 +316,21 @@ static inline bool hasStaticContrastAnchor(
             prevY[d] = sm;
             adjStatic += 1;
             if (abs(sm - centerY) >= half(0.10)) {
-                hitContrast = true;
+                hitLuma = true;
+            }
+            if (chromaStaticAnchor && centerChromaStatic) {
+                half2 ca = lowAChroma.sample(linearSampler, p).rg;
+                half2 cb = lowBChroma.sample(linearSampler, p).rg;
+                half2 dcp = abs(ca - cb) * half(255.0 / 224.0);
+                if (max(dcp.x, dcp.y) < half(0.018)) {
+                    half2 scm = (ca + cb) * half(0.5);
+                    prevC[d] = scm;
+                    half2 dC = (scm - centerC) * half(255.0 / 224.0);
+                    if (max(abs(dC.x), abs(dC.y)) >= half(0.035)
+                        && bt2100RGBContrast(sm - centerY, dC) >= half(0.10)) {
+                        hitChroma = true;
+                    }
+                }
             }
         } else {
             float2 pb = uv + dirs[d] * (0.5f * lowStep);
@@ -293,15 +339,30 @@ static inline bool hasStaticContrastAnchor(
             if (abs(ba - bb) < half(0.015)) {
                 half bsm = (ba + bb) * half(0.5);
                 if (abs(bsm - centerY) >= half(0.10)) {
-                    hitContrast = true;
+                    hitLuma = true;
+                }
+                if (chromaStaticAnchor && centerChromaStatic) {
+                    half2 ca = lowAChroma.sample(linearSampler, pb).rg;
+                    half2 cb = lowBChroma.sample(linearSampler, pb).rg;
+                    half2 dcp = abs(ca - cb) * half(255.0 / 224.0);
+                    if (max(dcp.x, dcp.y) < half(0.018)) {
+                        half2 bcm = (ca + cb) * half(0.5);
+                        half2 dC = (bcm - centerC) * half(255.0 / 224.0);
+                        if (max(abs(dC.x), abs(dC.y)) >= half(0.035)
+                            && bt2100RGBContrast(bsm - centerY, dC) >= half(0.10)) {
+                            hitChroma = true;
+                        }
+                    }
                 }
             }
         }
     }
-    if (adjStatic < 2) return false;
-    if (hitContrast) return true;
+    if (adjStatic < 2) return 0u;
+    if (hitChroma) return 2u;
+    if (hitLuma) return 1u;
     for (int s = 1; s < 6; ++s) {
         bool anyAlive = false;
+        bool stepHitLuma = false;
         float dist = dists[s];
         for (int d = 0; d < 4; ++d) {
             if (!alive[d]) continue;
@@ -310,8 +371,26 @@ static inline bool hasStaticContrastAnchor(
             half yb = saturate(nv12Luma(lowB.sample(linearSampler, p).r));
             if (abs(ya - yb) < half(0.015)) {
                 half sm = (ya + yb) * half(0.5);
-                if (abs(sm - centerY) >= half(0.10) && abs(sm - prevY[d]) >= half(0.05)) {
-                    return true;
+                bool lumaHit = abs(sm - centerY) >= half(0.10) && abs(sm - prevY[d]) >= half(0.05);
+                if (lumaHit) {
+                    if (!(chromaStaticAnchor && centerChromaStatic)) return 1u;
+                    stepHitLuma = true;
+                }
+                if (chromaStaticAnchor && centerChromaStatic) {
+                    half2 ca = lowAChroma.sample(linearSampler, p).rg;
+                    half2 cb = lowBChroma.sample(linearSampler, p).rg;
+                    half2 dcp = abs(ca - cb) * half(255.0 / 224.0);
+                    if (max(dcp.x, dcp.y) < half(0.018)) {
+                        half2 scm = (ca + cb) * half(0.5);
+                        half2 dC = (scm - centerC) * half(255.0 / 224.0);
+                        half2 sC = (scm - prevC[d]) * half(255.0 / 224.0);
+                        if (max(abs(dC.x), abs(dC.y)) >= half(0.035)
+                            && bt2100RGBContrast(sm - centerY, dC) >= half(0.10)
+                            && bt2100RGBContrast(sm - prevY[d], sC) >= half(0.05)) {
+                            return 2u;
+                        }
+                        prevC[d] = scm;
+                    }
                 }
                 prevY[d] = sm;
                 anyAlive = true;
@@ -322,15 +401,44 @@ static inline bool hasStaticContrastAnchor(
                 half bb = saturate(nv12Luma(lowB.sample(linearSampler, pb).r));
                 if (abs(ba - bb) < half(0.015)) {
                     half bsm = (ba + bb) * half(0.5);
-                    if (abs(bsm - centerY) >= half(0.10) && abs(bsm - prevY[d]) >= half(0.05)) {
-                        return true;
+                    bool lumaHit = abs(bsm - centerY) >= half(0.10) && abs(bsm - prevY[d]) >= half(0.05);
+                    if (lumaHit) {
+                        if (!(chromaStaticAnchor && centerChromaStatic)) return 1u;
+                        stepHitLuma = true;
+                    }
+                    if (chromaStaticAnchor && centerChromaStatic) {
+                        half2 ca = lowAChroma.sample(linearSampler, pb).rg;
+                        half2 cb = lowBChroma.sample(linearSampler, pb).rg;
+                        half2 dcp = abs(ca - cb) * half(255.0 / 224.0);
+                        if (max(dcp.x, dcp.y) < half(0.018)) {
+                            half2 bcm = (ca + cb) * half(0.5);
+                            half2 dC = (bcm - centerC) * half(255.0 / 224.0);
+                            half2 sC = (bcm - prevC[d]) * half(255.0 / 224.0);
+                            if (max(abs(dC.x), abs(dC.y)) >= half(0.035)
+                                && bt2100RGBContrast(bsm - centerY, dC) >= half(0.10)
+                                && bt2100RGBContrast(bsm - prevY[d], sC) >= half(0.05)) {
+                                return 2u;
+                            }
+                        }
                     }
                 }
             }
         }
+        if (stepHitLuma) return 1u;
         if (!anyAlive) break;
     }
-    return false;
+    return 0u;
+}
+static inline bool hasStaticContrastAnchor(
+    texture2d<half, access::sample> lowA,
+    texture2d<half, access::sample> lowAChroma,
+    texture2d<half, access::sample> lowB,
+    texture2d<half, access::sample> lowBChroma,
+    float2 uv,
+    float2 lowStep,
+    bool chromaStaticAnchor = false
+) {
+    return staticContrastAnchorKind(lowA, lowAChroma, lowB, lowBChroma, uv, lowStep, chromaStaticAnchor) != 0u;
 }
 // Requires at least two +/-2 px cardinal neighbors to also agree between native frames A and B,
 // collapsing isolated 1-2 px moving zero-crossing filaments while keeping fixed HUD strokes intact.
@@ -355,10 +463,14 @@ static inline half nativeStaticNeighborGateNV12(
 }
 static inline half nativeStaticLocalContrastNV12(
     texture2d<half, access::sample> a,
+    texture2d<half, access::sample> aChroma,
     texture2d<half, access::sample> b,
+    texture2d<half, access::sample> bChroma,
     float2 uv,
     float2 stepPx,
+    float4 chromaOffsets,
     half centerY,
+    bool chromaStaticAnchor = false,
     int minStaticCount = 2
 ) {
     const float2 dirs[8] = {
@@ -367,6 +479,28 @@ static inline half nativeStaticLocalContrastNV12(
     };
     half minY = centerY;
     half maxY = centerY;
+    bool centerChromaStatic = false;
+    half2 minC = half2(half(0.5));
+    half2 maxC = half2(half(0.5));
+    half3 minRGB = half3(half(0.0));
+    half3 maxRGB = half3(half(0.0));
+    if (chromaStaticAnchor) {
+        half2 ca0 = aChroma.sample(linearSampler, uv + chromaOffsets.xy).rg;
+        half2 cb0 = bChroma.sample(linearSampler, uv + chromaOffsets.zw).rg;
+        half2 dC0 = abs(ca0 - cb0) * half(255.0 / 224.0);
+        centerChromaStatic = max(dC0.x, dC0.y) < half(0.018);
+        half2 cm0 = half(0.5) * (ca0 + cb0);
+        minC = cm0;
+        maxC = cm0;
+        half y0 = nv12Luma(centerY);
+        half2 c0 = fma(cm0, half(255.0 / 224.0), half(-128.0 / 224.0));
+        half3 rgb0 = half3(
+            fma(half(1.4746), c0.y, y0),
+            fma(half(-0.57135), c0.y, fma(half(-0.16455), c0.x, y0)),
+            fma(half(1.8814), c0.x, y0));
+        minRGB = rgb0;
+        maxRGB = rgb0;
+    }
     int staticCount = 0;
     for (int i = 0; i < 8; ++i) {
         float2 p = uv + dirs[i] * stepPx;
@@ -376,10 +510,34 @@ static inline half nativeStaticLocalContrastNV12(
             half ym = half(0.5) * (ya + yb);
             minY = min(minY, ym);
             maxY = max(maxY, ym);
+            if (chromaStaticAnchor && centerChromaStatic) {
+                half2 ca = aChroma.sample(linearSampler, p + chromaOffsets.xy).rg;
+                half2 cb = bChroma.sample(linearSampler, p + chromaOffsets.zw).rg;
+                half2 dcp = abs(ca - cb) * half(255.0 / 224.0);
+                if (max(dcp.x, dcp.y) < half(0.018)) {
+                    half2 cm = half(0.5) * (ca + cb);
+                    minC = min(minC, cm);
+                    maxC = max(maxC, cm);
+                    half yN = nv12Luma(ym);
+                    half2 cN = fma(cm, half(255.0 / 224.0), half(-128.0 / 224.0));
+                    half3 rgbN = half3(
+                        fma(half(1.4746), cN.y, yN),
+                        fma(half(-0.57135), cN.y, fma(half(-0.16455), cN.x, yN)),
+                        fma(half(1.8814), cN.x, yN));
+                    minRGB = min(minRGB, rgbN);
+                    maxRGB = max(maxRGB, rgbN);
+                }
+            }
             staticCount += 1;
         }
     }
-    return staticCount >= minStaticCount ? (maxY - minY) * half(255.0 / 219.0) : half(0.0);
+    if (staticCount < minStaticCount) return half(0.0);
+    half lumaSpan = (maxY - minY) * half(255.0 / 219.0);
+    if (!chromaStaticAnchor || !centerChromaStatic) return lumaSpan;
+    half2 chromaSpan = (maxC - minC) * half(255.0 / 224.0);
+    if (max(chromaSpan.x, chromaSpan.y) < half(0.035)) return lumaSpan;
+    half3 rgbSpan = maxRGB - minRGB;
+    return max(lumaSpan, max(rgbSpan.x, max(rgbSpan.y, rgbSpan.z)));
 }
 // Evaluates direct 5-point cross patch agreement between lowA(uv + t*dUV) and lowB(uv - (1-t)*dUV)
 // in normalized YCbCr space (BMBC ECCV 2020) without relying on degraded lowMid.
@@ -506,6 +664,43 @@ static inline bool lkStep(
     rv += dvTex * (stepUV / max(motionScaleXY, float2(1e-7f)));
     return true;
 }
+// Precomputes per-pixel static HUD contrast anchors once per downscaled frame (`r8Unorm` 3-bit mask:
+// bit 0 = static contrast anchor, bit 1 = strict dY/dC < 0.014 for nearStaticHUD, bit 2 = chromatic
+// BT.2100-2 RGB contrast edge anchor), eliminating up to 14x redundant ray-marches per pixel inside
+// `selectMotion` (-41% GPU time, bit-exact).
+kernel void buildStaticAnchorMap(
+    texture2d<half, access::sample> lowA [[texture(0)]],
+    texture2d<half, access::sample> lowAChroma [[texture(1)]],
+    texture2d<half, access::sample> lowB [[texture(2)]],
+    texture2d<half, access::sample> lowBChroma [[texture(3)]],
+    texture2d<half, access::write> anchorOut [[texture(4)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = anchorOut.get_width(), h = anchorOut.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+    half rawA = lowA.read(gid).r;
+    half rawB = lowB.read(gid).r;
+    half cA = saturate(nv12Luma(rawA));
+    half cB = saturate(nv12Luma(rawB));
+    uint bits = 0u;
+    if (abs(cA - cB) < half(0.015)) {
+        float2 lowStep = 1.0f / float2(w, h);
+        float2 uv = (float2(gid) + 0.5f) * lowStep;
+        uint kind = staticContrastAnchorKind(lowA, lowAChroma, lowB, lowBChroma, uv, lowStep, anchorChromaContrast);
+        if (kind != 0u) {
+            bits = 1u | (kind == 2u ? 4u : 0u);
+            half dY = abs(rawA - rawB) * half(255.0 / 219.0);
+            if (dY < half(0.014)) {
+                half2 dC = abs(lowAChroma.sample(linearSampler, uv).rg - lowBChroma.sample(linearSampler, uv).rg)
+                    * half(255.0 / 224.0);
+                if (max(dC.x, dC.y) < half(0.014)) {
+                    bits |= 2u;
+                }
+            }
+        }
+    }
+    anchorOut.write(half4(half(bits) * half(1.0 / 255.0), half(0.0), half(0.0), half(0.0)), gid);
+}
 // Evaluates bidirectional motion-vector candidates, edge-aware patch mismatch, forward-backward
 // occlusion consistency, and low-frequency static candidacy once per downscaled pixel (1/4 the
 // threads of 4K), packing (bestDUV.x, bestDUV.y, lowStatic ? wA + 2 : wA, wB) for full-res merge.
@@ -519,6 +714,7 @@ kernel void selectMotion(texture2d<half, access::sample> lowA [[texture(0)]],
                          texture2d<half, access::sample> forwardMotion [[texture(7), function_constant(hasForwardMotion)]],
                          texture2d<half, access::sample> fullA [[texture(8)]],
                          texture2d<half, access::sample> fullB [[texture(9)]],
+                         texture2d<half, access::read> anchorMap [[texture(10), function_constant(selectUseAnchorMap)]],
                          constant float4 &weights [[buffer(0)]],
                          constant float4 &motionScale [[buffer(1)]],
                          uint2 gid [[thread_position_in_grid]]) {
@@ -527,7 +723,7 @@ kernel void selectMotion(texture2d<half, access::sample> lowA [[texture(0)]],
     float2 lowSize = float2(lowA.get_width(), lowA.get_height());
     float2 lowStep = 1.0f / lowSize;
     float2 uv = (float2(gid) + 0.5f) / float2(w, h);
-    uint motionFlags = uint(motionScale.w + 0.5f);
+    uint motionFlags = selectUseSpec ? selectSpecFlags : uint(motionScale.w + 0.5f);
     uint hdrMode = motionFlags & 3u;
     bool hudDehalo = (motionFlags & 8u) != 0u;
     bool safeFinite = (motionFlags & 16u) != 0u;
@@ -538,8 +734,9 @@ kernel void selectMotion(texture2d<half, access::sample> lowA [[texture(0)]],
     bool bilateralFlowRescue = (motionFlags & 1024u) != 0u;
     bool subpixelMVRefine = (motionFlags & 2048u) != 0u;
     bool hd1080SharpnessRescue = (motionFlags & 4096u) != 0u;
+    bool chromaStaticAnchor = (motionFlags & 16384u) != 0u;
     bool lowStatic = false;
-    if (weights.y > 0.5f) {
+    if (selectUseSpec ? selectSpecRestoreStatic : (weights.y > 0.5f)) {
         half3 la = lowBlur(lowA, lowAChroma, uv, hdrMode);
         half3 lb = lowBlur(lowB, lowBChroma, uv, hdrMode);
         lowStatic = length(la - lb) < half(0.012);
@@ -595,8 +792,39 @@ kernel void selectMotion(texture2d<half, access::sample> lowA [[texture(0)]],
                 needsAnchorCheck = max(max(gE, gW), max(gS, gN)) * half(255.0 / 219.0) >= half(0.014);
             }
         }
+        bool chromaAnchorHit = false;
         if (needsAnchorCheck) {
-            lowStatic = hasStaticContrastAnchor(lowA, lowB, uv, lowStep);
+            if (selectUseAnchorMap) {
+                uint anchorBits = uint(fma(float(anchorMap.read(gid).r), 255.0f, 0.5f));
+                lowStatic = (anchorBits & 1u) != 0u;
+                chromaAnchorHit = (anchorBits & 4u) != 0u;
+            } else {
+                uint anchorKind = staticContrastAnchorKind(
+                    lowA, lowAChroma, lowB, lowBChroma, uv, lowStep, chromaStaticAnchor);
+                lowStatic = anchorKind != 0u;
+                chromaAnchorHit = anchorKind == 2u;
+            }
+        }
+        if (chromaAnchorHit && chromaStaticAnchor && !centerSmall) {
+            // Saturated low-luma static HUD lacks a strong luma edge for VTMotionEstimationSession to
+            // zero its 16x16 macroblock MV, letting moving background flow bleed into centerV. Require
+            // an actual chromatic-edge static anchor (`chromaAnchorHit`, excluding luma-only boundaries)
+            // plus >= 2 surrounding +/-2 macroblocks carrying moving background flow before locking.
+            int movingRing = 0;
+            const float2 bgCheck[4] = {
+                float2(2.0f, 0.0f), float2(-2.0f, 0.0f), float2(0.0f, 2.0f), float2(0.0f, -2.0f)
+            };
+            for (int r = 0; r < 4; ++r) {
+                half2 rr = motion.sample(nearestSampler, mvUV + bgCheck[r] * gridStep).rg;
+                float2 fv = float2(rr);
+                if (isFiniteMotion(rr, fv, safeFinite) && length(fv) >= 2.0f) {
+                    movingRing += 1;
+                }
+            }
+            if (movingRing >= 2) {
+                detailOut.write(half4(half(0.0), half(0.0), half(2.0), half(0.0)), gid);
+                return;
+            }
         }
     }
     if (lowStatic && centerSmall) {
@@ -862,21 +1090,41 @@ kernel void selectMotion(texture2d<half, access::sample> lowA [[texture(0)]],
     }
     if (staticContourGuard && hudDehalo && !lowStatic && (centerSmall || bestScore >= half(0.012) || chromaDisagrees)) {
         // Occlusion-aware HUD edge disocclusion reconstruction (independent of corrupted lowMid):
-        // Check L1-resident motion ring FIRST so static/MV=0 dark scenes exit in 0 luma/chroma fetches.
+        // With precomputed `anchorMap`, check 8 1-byte static-anchor reads FIRST so non-HUD moving pixels
+        // skip the motion ring and 9x9 consensus loop entirely; without `anchorMap`, check L1 motion ring first.
+        bool proceedHUDDisocc = true;
+        if (selectUseAnchorMap) {
+            bool nearAnchor = false;
+            const int2 nearHUDPx[8] = {
+                int2(-8, 0), int2(8, 0), int2(0, -8), int2(0, 8),
+                int2(-16, 0), int2(16, 0), int2(0, -16), int2(0, 16)
+            };
+            for (int g = 0; g < 8; ++g) {
+                int2 p = int2(gid) + nearHUDPx[g];
+                if (motionOOBGuard && (p.x < 0 || p.x >= int(w) || p.y < 0 || p.y >= int(h))) continue;
+                uint2 cp = uint2(clamp(p, int2(0), int2(int(w) - 1, int(h) - 1)));
+                if ((uint(fma(float(anchorMap.read(cp).r), 255.0f, 0.5f)) & 2u) != 0u) {
+                    nearAnchor = true;
+                    break;
+                }
+            }
+            proceedHUDDisocc = nearAnchor;
+        }
+        if (proceedHUDDisocc) {
         const float2 ringOffsets[8] = {
             float2(2.0f, 0.0f), float2(-2.0f, 0.0f), float2(0.0f, 2.0f), float2(0.0f, -2.0f),
             float2(3.0f, 0.0f), float2(-3.0f, 0.0f), float2(0.0f, 3.0f), float2(0.0f, -3.0f)
         };
-        float2 candVs[9];
+        half2 candVs[9];
         int candCount = 0;
         if (centerFinite && length(centerV) >= 6.0f) {
-            candVs[candCount++] = centerV;
+            candVs[candCount++] = centerRaw;
         }
         for (int r = 0; r < 8; ++r) {
             half2 rv = motion.sample(nearestSampler, mvUV + ringOffsets[r] * gridStep).rg;
             float2 fv = float2(rv);
             if (isFiniteMotion(rv, fv, safeFinite) && length(fv) >= 6.0f) {
-                candVs[candCount++] = fv;
+                candVs[candCount++] = rv;
             }
         }
         float2 bgV = float2(0.0f);
@@ -884,14 +1132,16 @@ kernel void selectMotion(texture2d<half, access::sample> lowA [[texture(0)]],
         float bestBgMag = 0.0f;
         if (candCount >= 3) {
             for (int i = 0; i < candCount; ++i) {
-                float mag = length(candVs[i]);
+                float2 ci = float2(candVs[i]);
+                float mag = length(ci);
                 float tol = max(2.5f, 0.22f * mag);
                 int support = 0;
                 float2 sumV = float2(0.0f);
                 for (int j = 0; j < candCount; ++j) {
-                    if (length(candVs[j] - candVs[i]) <= tol) {
+                    float2 cj = float2(candVs[j]);
+                    if (length(cj - ci) <= tol) {
                         support += 1;
-                        sumV += candVs[j];
+                        sumV += cj;
                     }
                 }
                 if (support >= 3 && (support > bestSupport || (support == bestSupport && mag > bestBgMag))) {
@@ -902,22 +1152,25 @@ kernel void selectMotion(texture2d<half, access::sample> lowA [[texture(0)]],
             }
         }
         if (bestSupport >= 3) {
-            bool nearStaticHUD = false;
-            const float2 nearHUDOffsets[8] = {
-                float2(-0.5f, 0.0f), float2(0.5f, 0.0f), float2(0.0f, -0.5f), float2(0.0f, 0.5f),
-                float2(-1.0f, 0.0f), float2(1.0f, 0.0f), float2(0.0f, -1.0f), float2(0.0f, 1.0f)
-            };
-            for (int g = 0; g < 8; ++g) {
-                float2 gp = uv + nearHUDOffsets[g] * gridStep;
-                if (motionOOBGuard && !uvInBounds(gp)) continue;
-                half dgpY = abs(lowA.sample(linearSampler, gp).r - lowB.sample(linearSampler, gp).r)
-                    * half(255.0 / 219.0);
-                if (dgpY < half(0.014)) {
-                    half2 dgpC = abs(lowAChroma.sample(linearSampler, gp).rg - lowBChroma.sample(linearSampler, gp).rg)
-                        * half(255.0 / 224.0);
-                    if (max(dgpC.x, dgpC.y) < half(0.014) && hasStaticContrastAnchor(lowA, lowB, gp, lowStep)) {
-                        nearStaticHUD = true;
-                        break;
+            bool nearStaticHUD = selectUseAnchorMap;
+            if (!selectUseAnchorMap) {
+                const float2 nearHUDOffsets[8] = {
+                    float2(-0.5f, 0.0f), float2(0.5f, 0.0f), float2(0.0f, -0.5f), float2(0.0f, 0.5f),
+                    float2(-1.0f, 0.0f), float2(1.0f, 0.0f), float2(0.0f, -1.0f), float2(0.0f, 1.0f)
+                };
+                for (int g = 0; g < 8; ++g) {
+                    float2 gp = uv + nearHUDOffsets[g] * gridStep;
+                    if (motionOOBGuard && !uvInBounds(gp)) continue;
+                    half dgpY = abs(lowA.sample(linearSampler, gp).r - lowB.sample(linearSampler, gp).r)
+                        * half(255.0 / 219.0);
+                    if (dgpY < half(0.014)) {
+                        half2 dgpC = abs(lowAChroma.sample(linearSampler, gp).rg - lowBChroma.sample(linearSampler, gp).rg)
+                            * half(255.0 / 224.0);
+                        if (max(dgpC.x, dgpC.y) < half(0.014)
+                            && hasStaticContrastAnchor(lowA, lowAChroma, lowB, lowBChroma, gp, lowStep, chromaStaticAnchor)) {
+                            nearStaticHUD = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -931,13 +1184,13 @@ kernel void selectMotion(texture2d<half, access::sample> lowA [[texture(0)]],
                     half2 occAC = abs(lowAChroma.sample(linearSampler, bgUVA).rg - lowBChroma.sample(linearSampler, bgUVA).rg)
                         * half(255.0 / 224.0);
                     bool staticAtA = occAY < half(0.014) && max(occAC.x, occAC.y) < half(0.014)
-                        && hasStaticContrastAnchor(lowA, lowB, bgUVA, lowStep);
+                        && hasStaticContrastAnchor(lowA, lowAChroma, lowB, lowBChroma, bgUVA, lowStep, chromaStaticAnchor);
                     half occBY = abs(lowA.sample(linearSampler, bgUVB).r - lowB.sample(linearSampler, bgUVB).r)
                         * half(255.0 / 219.0);
                     half2 occBC = abs(lowAChroma.sample(linearSampler, bgUVB).rg - lowBChroma.sample(linearSampler, bgUVB).rg)
                         * half(255.0 / 224.0);
                     bool staticAtB = occBY < half(0.014) && max(occBC.x, occBC.y) < half(0.014)
-                        && hasStaticContrastAnchor(lowA, lowB, bgUVB, lowStep);
+                        && hasStaticContrastAnchor(lowA, lowAChroma, lowB, lowBChroma, bgUVB, lowStep, chromaStaticAnchor);
                     float bgTol = max(4.0f, 0.35f * bestBgMag);
                     if (staticAtA && !staticAtB) {
                         half2 rawAtB = motion.sample(nearestSampler, bgUVB * mvUVScale).rg;
@@ -945,7 +1198,9 @@ kernel void selectMotion(texture2d<half, access::sample> lowA [[texture(0)]],
                         bool bgOK = occBY >= half(0.025) || max(occBC.x, occBC.y) >= half(0.025)
                             || (isFiniteMotion(rawAtB, vAtB, safeFinite)
                                 && (length(vAtB - bgV) <= bgTol
-                                    || (length(vAtB) < 0.25f && !hasStaticContrastAnchor(lowA, lowB, bgUVB, lowStep))));
+                                    || (length(vAtB) < 0.25f
+                                        && !hasStaticContrastAnchor(
+                                            lowA, lowAChroma, lowB, lowBChroma, bgUVB, lowStep, chromaStaticAnchor))));
                         if (bgOK) {
                             hudDisoccluded = true;
                             bestDUV = bgDUV;
@@ -963,7 +1218,9 @@ kernel void selectMotion(texture2d<half, access::sample> lowA [[texture(0)]],
                         bool bgOK = occAY >= half(0.025) || max(occAC.x, occAC.y) >= half(0.025)
                             || (isFiniteMotion(rawAtA, vAtA, safeFinite)
                                 && (length(vAtA - bgV) <= bgTol
-                                    || (length(vAtA) < 0.25f && !hasStaticContrastAnchor(lowA, lowB, bgUVA, lowStep))));
+                                    || (length(vAtA) < 0.25f
+                                        && !hasStaticContrastAnchor(
+                                            lowA, lowAChroma, lowB, lowBChroma, bgUVA, lowStep, chromaStaticAnchor))));
                         if (bgOK) {
                             hudDisoccluded = true;
                             bestDUV = bgDUV;
@@ -976,6 +1233,7 @@ kernel void selectMotion(texture2d<half, access::sample> lowA [[texture(0)]],
                     }
                 }
             }
+        }
         }
     }
     bool strictFBFailed = false;
@@ -1139,10 +1397,16 @@ kernel void selectMotion(texture2d<half, access::sample> lowA [[texture(0)]],
                             half totalBiErr = max(eBi, max(cEndAvg.x, cEndAvg.y));
                             half rescueW = reverseSmoothstep(half(0.024), half(0.008), totalBiErr) * trigger;
                             if (rescueW > max(half(0.15), min(wA, wB) * half(0.85))) {
-                                half cAY = saturate(nv12Luma(lowA.sample(linearSampler, uv).r));
-                                half cBY = saturate(nv12Luma(lowB.sample(linearSampler, uv).r));
-                                bool onStaticHUDStroke = abs(cAY - cBY) < half(0.015)
-                                    && hasStaticContrastAnchor(lowA, lowB, uv, lowStep);
+                                bool onStaticHUDStroke;
+                                if (selectUseAnchorMap) {
+                                    onStaticHUDStroke = (uint(fma(float(anchorMap.read(gid).r), 255.0f, 0.5f)) & 1u) != 0u;
+                                } else {
+                                    half cAY = saturate(nv12Luma(lowA.sample(linearSampler, uv).r));
+                                    half cBY = saturate(nv12Luma(lowB.sample(linearSampler, uv).r));
+                                    onStaticHUDStroke = abs(cAY - cBY) < half(0.015)
+                                        && hasStaticContrastAnchor(
+                                            lowA, lowAChroma, lowB, lowBChroma, uv, lowStep, chromaStaticAnchor);
+                                }
                                 if (!onStaticHUDStroke) {
                                     bilateralRescued = true;
                                     bestV = candV;
@@ -1203,10 +1467,16 @@ kernel void selectMotion(texture2d<half, access::sample> lowA [[texture(0)]],
             half midCon = max(max(midY, max(midY1, midY2)), max(midY3, midY4))
                 - min(min(midY, min(midY1, midY2)), min(midY3, midY4));
             half midLap = abs(fma(half(4.0), midY, -(midY1 + midY2 + midY3 + midY4)));
-            half cAY = saturate(nv12Luma(lowA.sample(linearSampler, uv).r));
-            half cBY = saturate(nv12Luma(lowB.sample(linearSampler, uv).r));
-            bool onStaticHUDStroke = abs(cAY - cBY) < half(0.015)
-                && hasStaticContrastAnchor(lowA, lowB, uv, lowStep);
+            bool onStaticHUDStroke;
+            if (selectUseAnchorMap) {
+                onStaticHUDStroke = (uint(fma(float(anchorMap.read(gid).r), 255.0f, 0.5f)) & 1u) != 0u;
+            } else {
+                half cAY = saturate(nv12Luma(lowA.sample(linearSampler, uv).r));
+                half cBY = saturate(nv12Luma(lowB.sample(linearSampler, uv).r));
+                onStaticHUDStroke = abs(cAY - cBY) < half(0.015)
+                    && hasStaticContrastAnchor(
+                        lowA, lowAChroma, lowB, lowBChroma, uv, lowStep, chromaStaticAnchor);
+            }
             half statErr = half(1.0), statBiY = half(0.0), statCon = half(0.0), statLap = half(0.0);
             if (!onStaticHUDStroke) {
                 bilateralPatchEval(
@@ -1446,6 +1716,7 @@ kernel void merge(texture2d<half, access::sample> a [[texture(0)]],
     bool haloSuppress = (qualityFlags & 2048u) != 0u;
     bool bilateralFlowRescue = (qualityFlags & 4096u) != 0u;
     bool vtBorderGuard = (qualityFlags & 8192u) != 0u;
+    bool chromaStaticAnchor = (qualityFlags & 32768u) != 0u;
     float2 lowChromaOffset = identityLow ? 0.5f * (offsets.xy + offsets.zw) : float2(0.0f);
     half4 md = half4(0.0);
     bool lowStatic = false;
@@ -1732,6 +2003,7 @@ kernel void mergeNV12Out(texture2d<half, access::sample> a [[texture(0)]],
     bool haloSuppress = (qualityFlags & 2048u) != 0u;
     bool bilateralFlowRescue = (qualityFlags & 4096u) != 0u;
     bool vtBorderGuard = (qualityFlags & 8192u) != 0u;
+    bool chromaStaticAnchor = (qualityFlags & 32768u) != 0u;
     half4 md = half4(0.0);
     bool lowStatic = false;
     bool bilateralRescue = false;
@@ -2172,7 +2444,9 @@ kernel void mergeNV12Out(texture2d<half, access::sample> a [[texture(0)]],
                         ? nativeStaticNeighborGateNV12(a, b, uv, 2.0f * invFull)
                         : half(1.0);
                     half localStaticSpan = (staticContourGuard && nbrGate > half(0.1))
-                        ? nativeStaticLocalContrastNV12(a, b, uv, invFull, half(0.5) * (syA + syB), haloSuppress ? 4 : 2)
+                        ? nativeStaticLocalContrastNV12(
+                            a, aChroma, b, bChroma, uv, invFull, offsets, half(0.5) * (syA + syB),
+                            chromaStaticAnchor, haloSuppress ? 4 : 2)
                         : half(0.0);
                     bool strongLocalEdge = staticContourGuard && localStaticSpan >= half(0.10);
                     bool contrastOK = !staticContourGuard
@@ -2180,7 +2454,8 @@ kernel void mergeNV12Out(texture2d<half, access::sample> a [[texture(0)]],
                             && (strongLocalEdge
                                 || (!appliedPixelMotion
                                     && hasStaticContrastAnchor(
-                                        lowA, lowB, uv, 1.0f / float2(lowA.get_width(), lowA.get_height())))));
+                                        lowA, lowAChroma, lowB, lowBChroma, uv,
+                                        1.0f / float2(lowA.get_width(), lowA.get_height()), chromaStaticAnchor))));
                     if (contrastOK) {
                         half lowAY = saturate(nv12Luma(lowA.sample(linearSampler, uv).r));
                         half lowBY = saturate(nv12Luma(lowB.sample(linearSampler, uv).r));

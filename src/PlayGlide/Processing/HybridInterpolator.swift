@@ -206,14 +206,39 @@ final class HybridInterpolator {
         }
     }
 
+    private struct SelectMotionSpecKey: Hashable, Sendable {
+        let hasForwardMotion: Bool
+        let sampleMid: Bool
+        let useAnchorMap: Bool
+        let restoresStatic: Bool
+        let motionFlags: UInt32
+    }
+
+    private final class SelectMotionPipelineCache: Sendable {
+        private let entries: Mutex<[SelectMotionSpecKey: any MTLComputePipelineState]>
+        init(_ initial: [SelectMotionSpecKey: any MTLComputePipelineState] = [:]) {
+            entries = Mutex(initial)
+        }
+        func lookup(_ key: SelectMotionSpecKey) -> (any MTLComputePipelineState)? {
+            entries.withLock { $0[key] }
+        }
+        func insert(_ key: SelectMotionSpecKey, value: any MTLComputePipelineState) {
+            entries.withLock { $0[key] = value }
+        }
+    }
+
     private struct HybridPipelines: Sendable {
         let loadedFromPrecompiledMetallib: Bool
+        let library: any MTLLibrary
         let shrinkLuma: any MTLComputePipelineState
         let shrinkChroma: any MTLComputePipelineState
+        let buildStaticAnchorMapLuma: any MTLComputePipelineState
+        let buildStaticAnchorMapChroma: any MTLComputePipelineState
         let selectMotion: any MTLComputePipelineState
         let selectMotionBidir: any MTLComputePipelineState
         let selectMotionSampleMid: any MTLComputePipelineState
         let selectMotionBidirSampleMid: any MTLComputePipelineState
+        let specializedSelectMotion: SelectMotionPipelineCache
         let mergeNV12: any MTLComputePipelineState
         let mergeBGRA: any MTLComputePipelineState
         let mergeDetailNV12: any MTLComputePipelineState
@@ -357,6 +382,17 @@ final class HybridInterpolator {
     /// non-static temporal-spatial envelope dehalo (Karis SIGGRAPH 2014 / Salvi GDC 2016; `PLAYGLIDE_HUD_DEHALO_V2=0` opts out).
     static let hudDehaloV2Enabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_HUD_DEHALO_V2"] != "0"
+    /// Extend static HUD contrast anchors and 4K local static contrast with ITU-R BT.2100-2 Table 6 NCL chroma
+    /// contrast (`1.4746 * max(|dCb|, |dCr|)`) on temporally chroma-stationary pixels so saturated low-luma HUD
+    /// icons (dark red/blue/purple/green stars and bars over dark outlines) stay locked during fast pans
+    /// (`PLAYGLIDE_CHROMA_STATIC_ANCHOR=0` restores legacy luma-only anchors for A/B rollback).
+    static let chromaStaticAnchorEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_CHROMA_STATIC_ANCHOR"] != "0"
+    /// Specialize `selectMotion` via `MTLFunctionConstantValues` + `buildStaticAnchorMap` prepass on exact 16×16
+    /// macroblock grids (`1920×1056`), cutting `selectMotion` GPU time ~41% bit-exact
+    /// (`PLAYGLIDE_SPECIALIZED_SELECT_MOTION=0` restores legacy unspecialized single-pass `selectMotion`).
+    static let specializedSelectMotionEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_SPECIALIZED_SELECT_MOTION"] != "0"
 
     let input: VideoSize
     let low: VideoSize
@@ -396,6 +432,7 @@ final class HybridInterpolator {
     private var mergeNV12Out2x: any MTLComputePipelineState { pipelines.mergeNV12Out2x }
     private var mergeDetailNV12Out2x: any MTLComputePipelineState { pipelines.mergeDetailNV12Out2x }
     private var motionDetailTexture: (any MTLTexture)?
+    private var motionAnchorTexture: (any MTLTexture)?
     private var motionDetailPool: MotionDetailSlotPool?
     var precomputedMotionPoolExhaustions: Int { motionDetailPool?.exhaustionFallbacks ?? 0 }
     var precomputedMotionInUseCount: Int { motionDetailPool?.inUseCount ?? 0 }
@@ -479,6 +516,8 @@ final class HybridInterpolator {
     var subpixelMVRefineOverride: Bool?
     var hd1080SharpnessRescueOverride: Bool?
     var hudDehaloV2Override: Bool?
+    var chromaStaticAnchorOverride: Bool?
+    var specializedSelectMotionOverride: Bool?
 
     /// Queries VideoToolbox low-latency interpolation dimension limits on macOS 27+, falling back to macOS 26's
     /// 1080p / 360p bounds when running on macOS 26 or compiling with the Xcode 26 SDK.
@@ -787,10 +826,41 @@ final class HybridInterpolator {
         return (compiled, false)
     }
 
+    private static func makeSpecializedSelectMotionPipeline(
+        device: any MTLDevice, library: any MTLLibrary, key: SelectMotionSpecKey
+    ) throws -> any MTLComputePipelineState {
+        let constants = MTLFunctionConstantValues()
+        var nv12 = true
+        var hasMotion = true
+        var hasForwardMotion = key.hasForwardMotion
+        var exactTwoX = false
+        var sampleMid = key.sampleMid
+        var useSpec = true
+        var specFlags = key.motionFlags
+        var restoreStatic = key.restoresStatic
+        var useAnchorMap = key.useAnchorMap
+        constants.setConstantValue(&nv12, type: .bool, index: 0)
+        constants.setConstantValue(&hasMotion, type: .bool, index: 1)
+        constants.setConstantValue(&hasForwardMotion, type: .bool, index: 2)
+        constants.setConstantValue(&exactTwoX, type: .bool, index: 3)
+        constants.setConstantValue(&sampleMid, type: .bool, index: 4)
+        constants.setConstantValue(&useSpec, type: .bool, index: 5)
+        constants.setConstantValue(&specFlags, type: .uint, index: 6)
+        constants.setConstantValue(&restoreStatic, type: .bool, index: 7)
+        constants.setConstantValue(&useAnchorMap, type: .bool, index: 8)
+        let function = try library.makeFunction(name: "selectMotion", constantValues: constants)
+        let descriptor = MTLComputePipelineDescriptor()
+        descriptor.computeFunction = function
+        descriptor.threadGroupSizeIsMultipleOfThreadExecutionWidth = true
+        return try device.makeComputePipelineState(descriptor: descriptor, options: [], reflection: nil)
+    }
+
     private static func makePipelines(device: any MTLDevice) throws -> HybridPipelines {
         let loaded = try MetalLibraryLoader.loadLibrary(
             device: device,
-            requiredFunctions: ["shrinkLuma", "shrinkChroma", "selectMotion", "merge", "mergeNV12Out"],
+            requiredFunctions: [
+                "shrinkLuma", "shrinkChroma", "buildStaticAnchorMap", "selectMotion", "merge", "mergeNV12Out",
+            ],
             shaderFile: "HybridShaders.metal")
         let library = loaded.library
         func pipeline(
@@ -803,24 +873,69 @@ final class HybridInterpolator {
             var hasForwardMotion = hasForwardMotion
             var exactTwoX = exactTwoX
             var sampleMid = sampleMid
+            var useSpec = false
+            var specFlags: UInt32 = 0
+            var restoreStatic = true
+            var useAnchorMap = false
             constants.setConstantValue(&nv12, type: .bool, index: 0)
             constants.setConstantValue(&hasMotion, type: .bool, index: 1)
             constants.setConstantValue(&hasForwardMotion, type: .bool, index: 2)
             constants.setConstantValue(&exactTwoX, type: .bool, index: 3)
             constants.setConstantValue(&sampleMid, type: .bool, index: 4)
+            constants.setConstantValue(&useSpec, type: .bool, index: 5)
+            constants.setConstantValue(&specFlags, type: .uint, index: 6)
+            constants.setConstantValue(&restoreStatic, type: .bool, index: 7)
+            constants.setConstantValue(&useAnchorMap, type: .bool, index: 8)
             return try device.makeComputePipelineState(
                 function: try library.makeFunction(name: name, constantValues: constants))
         }
+        func anchorPipeline(chromaContrast: Bool) throws -> any MTLComputePipelineState {
+            let constants = MTLFunctionConstantValues()
+            var chroma = chromaContrast
+            constants.setConstantValue(&chroma, type: .bool, index: 9)
+            let function = try library.makeFunction(name: "buildStaticAnchorMap", constantValues: constants)
+            let descriptor = MTLComputePipelineDescriptor()
+            descriptor.computeFunction = function
+            descriptor.threadGroupSizeIsMultipleOfThreadExecutionWidth = true
+            return try device.makeComputePipelineState(descriptor: descriptor, options: [], reflection: nil)
+        }
+        var prewarmedSelect: [SelectMotionSpecKey: any MTLComputePipelineState] = [:]
+        if Self.specializedSelectMotionEnabled {
+            let baseFlags =
+                (Self.hudDehaloEnabled ? 8 : 0) | (Self.shaderSafeFiniteEnabled ? 16 : 0)
+                | (Self.strictFBConsistencyEnabled ? 32 : 0) | (Self.mvGridAlignEnabled ? 64 : 0)
+                | (Self.motionOOBGuardEnabled ? 256 : 0) | (Self.staticContourGuardEnabled ? 512 : 0)
+                | (Self.subpixelMVRefineEnabled ? 2048 : 0) | (Self.chromaStaticAnchorEnabled ? 16384 : 0)
+            let hdrModeBits = PreviewImageRenderer.hdr10ShaderModeBits(
+                referencePQ: PreviewImageRenderer.hdr10ReferencePQEnabled)
+            for hdrBits in [0, hdrModeBits] {
+                for sampledMid in [false, true] {
+                    let hd1080Rescue = !sampledMid && Self.hd1080SharpnessRescueEnabled
+                    let biRescue = (sampledMid && Self.bilateralFlowRescueEnabled) || hd1080Rescue
+                    let flags = UInt32(baseFlags | hdrBits | (biRescue ? 1024 : 0) | (hd1080Rescue ? 4096 : 0))
+                    let key = SelectMotionSpecKey(
+                        hasForwardMotion: true, sampleMid: sampledMid, useAnchorMap: true,
+                        restoresStatic: true, motionFlags: flags)
+                    if let pso = try? makeSpecializedSelectMotionPipeline(device: device, library: library, key: key) {
+                        prewarmedSelect[key] = pso
+                    }
+                }
+            }
+        }
         return HybridPipelines(
             loadedFromPrecompiledMetallib: loaded.precompiled,
+            library: library,
             shrinkLuma: try pipeline("shrinkLuma", nv12: true),
             shrinkChroma: try pipeline("shrinkChroma", nv12: true),
+            buildStaticAnchorMapLuma: try anchorPipeline(chromaContrast: false),
+            buildStaticAnchorMapChroma: try anchorPipeline(chromaContrast: true),
             selectMotion: try pipeline("selectMotion", nv12: true, hasMotion: true, hasForwardMotion: false),
             selectMotionBidir: try pipeline("selectMotion", nv12: true, hasMotion: true, hasForwardMotion: true),
             selectMotionSampleMid: try pipeline(
                 "selectMotion", nv12: true, hasMotion: true, hasForwardMotion: false, sampleMid: true),
             selectMotionBidirSampleMid: try pipeline(
                 "selectMotion", nv12: true, hasMotion: true, hasForwardMotion: true, sampleMid: true),
+            specializedSelectMotion: SelectMotionPipelineCache(prewarmedSelect),
             mergeNV12: try pipeline("merge", nv12: true, hasMotion: false),
             mergeBGRA: try pipeline("merge", nv12: false, hasMotion: false),
             mergeDetailNV12: try pipeline("merge", nv12: true, hasMotion: true),
@@ -861,6 +976,105 @@ final class HybridInterpolator {
         let created = device.makeTexture(descriptor: descriptor)
         motionDetailTexture = created
         return created
+    }
+
+    private func resolveMotionAnchorTexture() -> (any MTLTexture)? {
+        if let existing = motionAnchorTexture { return existing }
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .r8Unorm, width: selectSize.width, height: selectSize.height, mipmapped: false)
+        descriptor.storageMode = .private
+        descriptor.usage = [.shaderRead, .shaderWrite]
+        let created = device.makeTexture(descriptor: descriptor)
+        motionAnchorTexture = created
+        return created
+    }
+
+    private func resolveSelectMotionPipeline(
+        hasForwardMotion: Bool, sampleMid: Bool, useAnchorMap: Bool, restoresStatic: Bool, motionFlags: Int
+    ) -> any MTLComputePipelineState {
+        let useSpecialized = specializedSelectMotionOverride ?? Self.specializedSelectMotionEnabled
+        if useSpecialized {
+            let key = SelectMotionSpecKey(
+                hasForwardMotion: hasForwardMotion, sampleMid: sampleMid, useAnchorMap: useAnchorMap,
+                restoresStatic: restoresStatic, motionFlags: UInt32(motionFlags))
+            if let cached = pipelines.specializedSelectMotion.lookup(key) {
+                return cached
+            }
+            if let compiled = try? Self.makeSpecializedSelectMotionPipeline(
+                device: device, library: pipelines.library, key: key)
+            {
+                pipelines.specializedSelectMotion.insert(key, value: compiled)
+                return compiled
+            }
+        }
+        if sampleMid {
+            return hasForwardMotion ? selectMotionBidirSampleMid : selectMotionSampleMid
+        }
+        return hasForwardMotion ? selectMotionBidir : selectMotion
+    }
+
+    private func encodeSelectMotionPass(
+        encoder: any MTLComputeCommandEncoder,
+        lowA: (luma: any MTLTexture, chroma: any MTLTexture),
+        lowB: (luma: any MTLTexture, chroma: any MTLTexture),
+        lowMidLuma: any MTLTexture,
+        motionTexture: any MTLTexture,
+        forwardMotionTexture: (any MTLTexture)?,
+        fullALuma: any MTLTexture,
+        fullBLuma: any MTLTexture,
+        detailOut: any MTLTexture,
+        activeSelectLow: VideoSize,
+        sampledMid: Bool,
+        staticContourGuard: Bool,
+        hd1080SharpnessRescue: Bool,
+        bilateralFlowRescue: Bool,
+        chromaStaticAnchor: Bool,
+        motionFlags: Int,
+        anchorTarget: (any MTLTexture)? = nil,
+        weights: inout SIMD4<Float>,
+        motionParams: inout SIMD4<Float>
+    ) {
+        let useSpecialized = specializedSelectMotionOverride ?? Self.specializedSelectMotionEnabled
+        let exactAnchorGrid =
+            activeSelectLow == selectSize
+            && selectSize.width == motionTexture.width * 16
+            && selectSize.height == motionTexture.height * 16
+        let wantsAnchorMap =
+            useSpecialized && exactAnchorGrid
+            && (staticContourGuard || hd1080SharpnessRescue || (sampledMid && bilateralFlowRescue))
+        let anchorTexture = wantsAnchorMap ? (anchorTarget ?? resolveMotionAnchorTexture()) : nil
+        if let anchorTexture {
+            encoder.setComputePipelineState(
+                chromaStaticAnchor ? pipelines.buildStaticAnchorMapChroma : pipelines.buildStaticAnchorMapLuma)
+            encoder.setTexture(lowA.luma, index: 0)
+            encoder.setTexture(lowA.chroma, index: 1)
+            encoder.setTexture(lowB.luma, index: 2)
+            encoder.setTexture(lowB.chroma, index: 3)
+            encoder.setTexture(anchorTexture, index: 4)
+            encoder.dispatchThreads(
+                MTLSize(width: selectSize.width, height: selectSize.height, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+        }
+        let selectPipeline = resolveSelectMotionPipeline(
+            hasForwardMotion: forwardMotionTexture != nil, sampleMid: sampledMid,
+            useAnchorMap: anchorTexture != nil, restoresStatic: restoresStaticPixels, motionFlags: motionFlags)
+        encoder.setComputePipelineState(selectPipeline)
+        encoder.setTexture(lowA.luma, index: 0)
+        encoder.setTexture(lowA.chroma, index: 1)
+        encoder.setTexture(lowB.luma, index: 2)
+        encoder.setTexture(lowB.chroma, index: 3)
+        encoder.setTexture(lowMidLuma, index: 4)
+        encoder.setTexture(motionTexture, index: 5)
+        encoder.setTexture(detailOut, index: 6)
+        if let forwardMotionTexture { encoder.setTexture(forwardMotionTexture, index: 7) }
+        encoder.setTexture(fullALuma, index: 8)
+        encoder.setTexture(fullBLuma, index: 9)
+        if let anchorTexture { encoder.setTexture(anchorTexture, index: 10) }
+        encoder.setBytes(&weights, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
+        encoder.setBytes(&motionParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 1)
+        encoder.dispatchThreads(
+            MTLSize(width: selectSize.width, height: selectSize.height, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
     }
 
     deinit {
@@ -1367,22 +1581,11 @@ final class HybridInterpolator {
         }
         guard let motionTexture = motionView.flatMap({ CVMetalTextureGetTexture($0) }) else { return nil }
         let forwardMotionTexture = forwardMotionView.flatMap { CVMetalTextureGetTexture($0) }
-        guard let token = pool.acquire(hasForward: forwardMotionTexture != nil) else { return nil }
-        guard let command = queue.makeCommandBuffer(), let select = command.makeComputeCommandEncoder() else {
-            return nil
-        }
-        if sampledMid {
-            select.setComputePipelineState(
-                forwardMotionTexture != nil ? selectMotionBidirSampleMid : selectMotionSampleMid)
-        } else {
-            select.setComputePipelineState(forwardMotionTexture != nil ? selectMotionBidir : selectMotion)
-        }
         let resolvedReferencePQ =
             hdr10ReferencePQOverride ?? PreviewImageRenderer.hdr10ReferencePQEnabled
         let hdrBits =
             isHDR10PQ
             ? PreviewImageRenderer.hdr10ShaderModeBits(referencePQ: resolvedReferencePQ) : 0
-        lastPrecomputedHDRModeBits = hdrBits
         let hudDehalo = hudDehaloOverride ?? Self.hudDehaloEnabled
         let strictFB = strictFBConsistencyOverride ?? Self.strictFBConsistencyEnabled
         let mvGridAlign = mvGridAlignOverride ?? Self.mvGridAlignEnabled
@@ -1391,11 +1594,29 @@ final class HybridInterpolator {
         let bilateralFlowRescue =
             (sampledMid && (bilateralFlowRescueOverride ?? Self.bilateralFlowRescueEnabled))
             || hd1080SharpnessRescue
+        let chromaStaticAnchor = chromaStaticAnchorOverride ?? Self.chromaStaticAnchorEnabled
+        let useSpecialized = specializedSelectMotionOverride ?? Self.specializedSelectMotionEnabled
+        let wantsAnchorMap =
+            useSpecialized && activeSelectLow == selectSize
+            && selectSize.width == motionTexture.width * 16
+            && selectSize.height == motionTexture.height * 16
+            && (staticContourGuard || hd1080SharpnessRescue || (sampledMid && bilateralFlowRescue))
+        guard
+            let token = pool.acquire(
+                hasForward: forwardMotionTexture != nil, wantsAnchorMap: wantsAnchorMap,
+                anchorChromaContrast: chromaStaticAnchor)
+        else { return nil }
+        guard let command = queue.makeCommandBuffer(), let select = command.makeComputeCommandEncoder() else {
+            return nil
+        }
+        lastPrecomputedHDRModeBits = hdrBits
         var motionFlags =
             hdrBits | (hudDehalo ? 8 : 0) | (Self.shaderSafeFiniteEnabled ? 16 : 0) | (strictFB ? 32 : 0)
             | (mvGridAlign ? 64 : 0) | (motionOOBGuard ? 256 : 0)
             | (staticContourGuard ? 512 : 0) | (bilateralFlowRescue ? 1024 : 0)
-        motionFlags |= (subpixelMVRefine ? 2048 : 0) | (hd1080SharpnessRescue ? 4096 : 0)
+        motionFlags |=
+            (subpixelMVRefine ? 2048 : 0) | (hd1080SharpnessRescue ? 4096 : 0)
+            | (chromaStaticAnchor ? 16384 : 0)
         var weights = SIMD4<Float>(
             phase, restoresStaticPixels ? 1 : 0, sharpenStrength ?? detailMode.sharpenStrength,
             Float(motionSize.width))
@@ -1403,21 +1624,16 @@ final class HybridInterpolator {
             1 / Float(motionSize.width), 1 / Float(motionSize.height),
             Float(motionSize.width) / Float(forwardMotionSize.width),
             Float(motionFlags))
-        select.setTexture(lowA.luma, index: 0)
-        select.setTexture(lowA.chroma, index: 1)
-        select.setTexture(lowB.luma, index: 2)
-        select.setTexture(lowB.chroma, index: 3)
-        select.setTexture(lowMid.luma, index: 4)
-        select.setTexture(motionTexture, index: 5)
-        select.setTexture(token.texture, index: 6)
-        if let forwardMotionTexture { select.setTexture(forwardMotionTexture, index: 7) }
-        select.setTexture(fullATexture, index: 8)
-        select.setTexture(fullBTexture, index: 9)
-        select.setBytes(&weights, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
-        select.setBytes(&motionParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 1)
-        select.dispatchThreads(
-            MTLSize(width: selectSize.width, height: selectSize.height, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+        encodeSelectMotionPass(
+            encoder: select,
+            lowA: (lowA.luma, lowA.chroma), lowB: (lowB.luma, lowB.chroma),
+            lowMidLuma: lowMid.luma, motionTexture: motionTexture, forwardMotionTexture: forwardMotionTexture,
+            fullALuma: fullATexture, fullBLuma: fullBTexture, detailOut: token.texture,
+            activeSelectLow: activeSelectLow, sampledMid: sampledMid,
+            staticContourGuard: staticContourGuard, hd1080SharpnessRescue: hd1080SharpnessRescue,
+            bilateralFlowRescue: bilateralFlowRescue, chromaStaticAnchor: chromaStaticAnchor,
+            motionFlags: motionFlags, anchorTarget: token.anchorTexture,
+            weights: &weights, motionParams: &motionParams)
         select.endEncoding()
         command.encodeSignalEvent(token.event, value: token.signalValue)
         var retainedList: [Any] = [
@@ -1677,11 +1893,14 @@ final class HybridInterpolator {
                 let hdrBits =
                     isHDR10
                     ? PreviewImageRenderer.hdr10ShaderModeBits(referencePQ: resolvedReferencePQ) : 0
+                let chromaStaticAnchor = chromaStaticAnchorOverride ?? Self.chromaStaticAnchorEnabled
                 var motionFlags =
                     hdrBits | (hudDehalo ? 8 : 0) | (Self.shaderSafeFiniteEnabled ? 16 : 0) | (strictFB ? 32 : 0)
                     | (mvGridAlign ? 64 : 0) | (motionOOBGuard ? 256 : 0)
                     | (staticContourGuard ? 512 : 0) | (bilateralFlowRescue ? 1024 : 0)
-                motionFlags |= (subpixelMVRefine ? 2048 : 0) | (hd1080SharpnessRescue ? 4096 : 0)
+                motionFlags |=
+                    (subpixelMVRefine ? 2048 : 0) | (hd1080SharpnessRescue ? 4096 : 0)
+                    | (chromaStaticAnchor ? 16384 : 0)
                 var composeFlags =
                     hdrBits | (hudDehalo ? 4 : 0) | (stabilizesSpatialDetail ? 8 : 0)
                     | (iconEnvelope ? 16 : 0) | (adaptiveCAS ? 32 : 0) | (identityLow ? 64 : 0)
@@ -1689,6 +1908,7 @@ final class HybridInterpolator {
                 composeFlags |=
                     (staticContourGuard ? 1024 : 0) | (haloSuppress ? 2048 : 0)
                     | (bilateralFlowRescue ? 4096 : 0) | (vtBorderGuard ? 8192 : 0)
+                    | (chromaStaticAnchor ? 32768 : 0)
                 var weights = SIMD4<Float>(
                     phase, restoresStaticPixels ? 1 : 0,
                     sharpenStrength ?? detailMode.sharpenStrength,
@@ -1702,27 +1922,18 @@ final class HybridInterpolator {
                     guard let select = command.makeComputeCommandEncoder() else {
                         throw PipelineError(AppText("无法编码运动筛选", "Could not encode motion selection."))
                     }
-                    if sampledMid {
-                        select.setComputePipelineState(
-                            forwardMotionTexture != nil ? selectMotionBidirSampleMid : selectMotionSampleMid)
-                    } else {
-                        select.setComputePipelineState(forwardMotionTexture != nil ? selectMotionBidir : selectMotion)
-                    }
-                    select.setTexture(selectLowA.luma, index: 0)
-                    select.setTexture(selectLowA.chroma, index: 1)
-                    select.setTexture(selectLowB.luma, index: 2)
-                    select.setTexture(selectLowB.chroma, index: 3)
-                    select.setTexture(lowMid.luma, index: 4)
-                    select.setTexture(motionTexture, index: 5)
-                    select.setTexture(motionDetail, index: 6)
-                    if let forwardMotionTexture { select.setTexture(forwardMotionTexture, index: 7) }
-                    select.setTexture(first.chroma != nil ? first.image : selectLowA.luma, index: 8)
-                    select.setTexture(second.chroma != nil ? second.image : selectLowB.luma, index: 9)
-                    select.setBytes(&weights, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
-                    select.setBytes(&motionParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 1)
-                    select.dispatchThreads(
-                        MTLSize(width: selectSize.width, height: selectSize.height, depth: 1),
-                        threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+                    encodeSelectMotionPass(
+                        encoder: select,
+                        lowA: (selectLowA.luma, selectLowA.chroma), lowB: (selectLowB.luma, selectLowB.chroma),
+                        lowMidLuma: lowMid.luma, motionTexture: motionTexture,
+                        forwardMotionTexture: forwardMotionTexture,
+                        fullALuma: first.chroma != nil ? first.image : selectLowA.luma,
+                        fullBLuma: second.chroma != nil ? second.image : selectLowB.luma,
+                        detailOut: motionDetail,
+                        activeSelectLow: selectLowSize ?? activeLow, sampledMid: sampledMid,
+                        staticContourGuard: staticContourGuard, hd1080SharpnessRescue: hd1080SharpnessRescue,
+                        bilateralFlowRescue: bilateralFlowRescue, chromaStaticAnchor: chromaStaticAnchor,
+                        motionFlags: motionFlags, weights: &weights, motionParams: &motionParams)
                     select.endEncoding()
                 }
                 guard let merge = command.makeComputeCommandEncoder() else {

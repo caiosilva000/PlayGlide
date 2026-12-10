@@ -164,6 +164,12 @@ struct ContentCadence: Sendable {
     /// (`PLAYGLIDE_120HZ_CADENCE_HYSTERESIS=0` restores legacy immediate overwrite for A/B rollback).
     static let highRefresh120HzHysteresisEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_120HZ_CADENCE_HYSTERESIS"] != "0"
+    /// Allow burst-compensated 4-tick UVC gaps while carrying a `-1` tick early `shortSlip`
+    /// (`1 -> (2)* -> 4 -> 1` conserves `2` ticks/frame on a 30-over-60 stream without resetting
+    /// interpolation history or falling into `1×` passthrough).
+    /// `PLAYGLIDE_SYMMETRIC_BURST_SLIP=0` restores legacy `slipOffset >= 0` gating for A/B rollback.
+    static let symmetricBurstSlipEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_SYMMETRIC_BURST_SLIP"] != "0"
 
     private static let maximumInterpolatableGapTicks = 2.6
     private static let sixtyToThirtyConfirmationThreshold = 8
@@ -261,6 +267,7 @@ struct ContentCadence: Sendable {
     private let slipAwareThirtyReturn: Bool
     private let highRefresh120Hz: Bool
     private let highRefresh120HzHysteresis: Bool
+    private let symmetricBurstSlip: Bool
     private var nominalPeriod: CMTime?
     private var pendingHitchGap: Double?
     private var pendingHitchRemaining = 0
@@ -298,7 +305,8 @@ struct ContentCadence: Sendable {
         interactiveSixtyGuard: Bool = ContentCadence.interactiveSixtyGuardEnabled,
         slipAwareThirtyReturn: Bool = ContentCadence.slipAwareThirtyReturnEnabled,
         highRefresh120Hz: Bool = false,
-        highRefresh120HzHysteresis: Bool = ContentCadence.highRefresh120HzHysteresisEnabled
+        highRefresh120HzHysteresis: Bool = ContentCadence.highRefresh120HzHysteresisEnabled,
+        symmetricBurstSlip: Bool = ContentCadence.symmetricBurstSlipEnabled
     ) {
         windowCadence = toleratingWindowJitter ? WindowCadence() : nil
         self.preservingRepeatedTransport = preservingRepeatedTransport
@@ -308,6 +316,7 @@ struct ContentCadence: Sendable {
         self.slipAwareThirtyReturn = slipAwareThirtyReturn
         self.highRefresh120Hz = highRefresh120Hz
         self.highRefresh120HzHysteresis = highRefresh120HzHysteresis
+        self.symmetricBurstSlip = symmetricBurstSlip
     }
 
     mutating func accept(
@@ -443,18 +452,23 @@ struct ContentCadence: Sendable {
         {
             let tolerance = max(0.002, nominal * 0.15)
             // A duplicate delivered back-to-back is direct evidence of transport batching.
-            // At 30 over 60 the card can deliver 4,1,1 as well as 3,1. Carry the
-            // outstanding timestamp displacement until the early copies pay it back.
+            // At 30 over 60 the card can deliver 4,1,1 and 1,(2)*,4,1 as well as 3,1. Carry the
+            // outstanding timestamp displacement until the early copies pay it back; genuine
+            // 30 -> 60 entry (slipOffset = -1 tick, gap = 1 tick -> displacement = -2 ticks)
+            // still fails `displacement > -tolerance` and transitions immediately below.
             if !recentContentTickGaps.isEmpty, abs(nominal - 2 * tick) <= tolerance,
-                cadenceChanged, slipOffset.seconds >= 0
+                cadenceChanged, symmetricBurstSlip || slipOffset.seconds >= 0
             {
                 let displacement = CMTimeAdd(slipOffset, CMTimeSubtract(gap, nominalPeriod))
                 if displacement.seconds > -tolerance {
                     // Preserve the excess gap when a picture is genuinely missing. Keep the
                     // established content period for the next reference pair.
-                    slipOffset = CMTimeMinimum(displacement, nominalPeriod)
-                    phaseSlipOffset = slipOffset
-                    slipFramesRemaining = Self.maximumSlipSpan
+                    let resolved =
+                        abs(displacement.seconds) <= tolerance
+                        ? CMTime.zero : CMTimeMinimum(displacement, nominalPeriod)
+                    slipOffset = resolved
+                    phaseSlipOffset = resolved
+                    slipFramesRemaining = CMTimeCompare(resolved, .zero) == 0 ? 0 : Self.maximumSlipSpan
                     hitchPeriod = nominalPeriod
                     pendingHitchGap = nil
                     pendingHitchRemaining = 0
@@ -772,7 +786,8 @@ struct ContentCadence: Sendable {
             toleratingWindowJitter: windowCadence != nil, preservingRepeatedTransport: preservingRepeatedTransport,
             toleratingContentHitches: toleratingContentHitches, adaptiveHarmonicRate: adaptiveHarmonicRate,
             interactiveSixtyGuard: interactiveSixtyGuard, slipAwareThirtyReturn: slipAwareThirtyReturn,
-            highRefresh120Hz: highRefresh120Hz, highRefresh120HzHysteresis: highRefresh120HzHysteresis)
+            highRefresh120Hz: highRefresh120Hz, highRefresh120HzHysteresis: highRefresh120HzHysteresis,
+            symmetricBurstSlip: symmetricBurstSlip)
     }
 }
 
