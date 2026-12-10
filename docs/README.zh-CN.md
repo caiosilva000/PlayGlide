@@ -99,7 +99,7 @@
 
 ### 3. 配置 Elgato 采集卡（推荐）
 
-如果使用 **Elgato** 采集卡（如 **Elgato 4K X**），请通过 Homebrew 安装 **Elgato Capture Device Utility** *（macOS 版 Elgato Studio 未提供手动关闭 `HDR Tonemapping` 的开关）*：
+如果使用 **Elgato** 采集卡（如 **Elgato 4K X**），请安装 **Elgato Capture Device Utility** *（macOS 版 Elgato Studio 未提供手动关闭 `HDR Tonemapping` 的开关）* —— 点击 [**直接下载 (.app.zip)**](https://edge.elgato.com/egc/macos/ecdu/1.3.1/ElgatoCaptureDeviceUtility-1.3.1.684.app.zip)（解压后拖入 **Applications（应用程序）**），或通过 Homebrew 安装：
 
 ```bash
 brew install --cask elgato-capture-device-utility

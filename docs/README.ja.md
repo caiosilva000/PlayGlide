@@ -99,7 +99,7 @@
 
 ### 3. Elgato キャプチャカードの設定（推奨）
 
-**Elgato** 製キャプチャカード（**Elgato 4K X** など）をお使いの場合は、Homebrew から **Elgato Capture Device Utility** をインストールします *（macOS 版 Elgato Studio には手動の `HDR Tonemapping` オフ設定がありません）*：
+**Elgato** 製キャプチャカード（**Elgato 4K X** など）をお使いの場合は、**Elgato Capture Device Utility** をインストールします *（macOS 版 Elgato Studio には手動の `HDR Tonemapping` オフ設定がありません）* — [**直接ダウンロード (.app.zip)**](https://edge.elgato.com/egc/macos/ecdu/1.3.1/ElgatoCaptureDeviceUtility-1.3.1.684.app.zip)（解凍して **Applications（アプリケーション）** へドラッグ）、または Homebrew からインストール：
 
 ```bash
 brew install --cask elgato-capture-device-utility

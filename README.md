@@ -99,7 +99,7 @@ Play in a window, expanded viewport, or unobstructed fullscreen with **2× real-
 
 ### 3. Configure Elgato Capture Cards (Recommended)
 
-If you use an **Elgato** capture card (such as **Elgato 4K X**), install **Elgato Capture Device Utility** via Homebrew *(Elgato Studio on macOS does not expose the manual `HDR Tonemapping` toggle)*:
+If you use an **Elgato** capture card (such as **Elgato 4K X**), install **Elgato Capture Device Utility** *(Elgato Studio on macOS does not expose the manual `HDR Tonemapping` toggle)* — [**Direct Download (.app.zip)**](https://edge.elgato.com/egc/macos/ecdu/1.3.1/ElgatoCaptureDeviceUtility-1.3.1.684.app.zip) (unzip and drag into **Applications**), or install via Homebrew:
 
 ```bash
 brew install --cask elgato-capture-device-utility

@@ -99,7 +99,7 @@
 
 ### 3. Elgato 캡처 카드 설정 (권장)
 
-**Elgato** 캡처 카드(**Elgato 4K X** 등)를 사용하는 경우, Homebrew에서 **Elgato Capture Device Utility**를 설치하세요 *(macOS용 Elgato Studio에는 수동 `HDR Tonemapping` 끄기 스위치가 없습니다)*:
+**Elgato** 캡처 카드(**Elgato 4K X** 등)를 사용하는 경우, **Elgato Capture Device Utility**를 설치하세요 *(macOS용 Elgato Studio에는 수동 `HDR Tonemapping` 끄기 스위치가 없습니다)* — [**직접 다운로드 (.app.zip)**](https://edge.elgato.com/egc/macos/ecdu/1.3.1/ElgatoCaptureDeviceUtility-1.3.1.684.app.zip)(압축 해제 후 **Applications(응용 프로그램)** 폴더로 드래그) 또는 Homebrew로 설치:
 
 ```bash
 brew install --cask elgato-capture-device-utility
